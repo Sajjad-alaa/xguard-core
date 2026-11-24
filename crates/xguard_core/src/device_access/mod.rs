@@ -13,6 +13,7 @@ use xguard_common::{
         models::{
             Device, DeviceConfig, DeviceError, WireguardNetwork,
             device::{DeviceNetworkInfo, WireguardNetworkDevice},
+            device_posture::DevicePosture,
             mfa_flow::MfaFlow,
             user::User,
             wireguard::{LocationMfaMode, WireguardNetworkError},
@@ -82,10 +83,12 @@ async fn build_config(
         Some(LocationMfaMode::Disabled)
     };
 
-    let posture_check_required = network
-        .has_postures(&mut *conn)
+    // One query gives both whether the location has posture policies and what their probes
+    // look for.
+    let posture_probes = DevicePosture::probe_lists_for_location(&mut *conn, network.id)
         .await
         .map_err(|err| DeviceError::Unexpected(err.to_string()))?;
+    let posture_check_required = posture_probes.has_policies;
 
     // Resolve the location's MFA flow for this user, carrying the ordered steps (methods only;
     // per-method `configured` flags are computed separately). Empty when MFA is disabled or no
@@ -116,6 +119,7 @@ async fn build_config(
         service_location_mode: network.service_location_mode.clone(),
         posture_check_required,
         steps,
+        posture_probes,
     })
 }
 

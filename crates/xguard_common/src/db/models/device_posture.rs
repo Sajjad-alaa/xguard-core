@@ -74,6 +74,11 @@ pub struct DevicePosture<I = NoId> {
     pub min_mobile_client_version: Option<String>,
     /// Whether pre-release client builds (e.g. `2.3.0-beta1`) are accepted.
     pub allow_prerelease_client: bool,
+    /// Forbidden process names (lowercase, without `.exe`); desktop systems only.
+    pub forbidden_processes: Vec<String>,
+    /// SHA-256 thumbprints (lowercase hex) of the corporate root CAs that systems with
+    /// `trust_anchor_required` must have in their machine trust store.
+    pub trusted_root_sha256: Vec<String>,
 }
 
 /// The requirements of a policy for one operating system. `None` and `Some(false)` both mean
@@ -97,6 +102,36 @@ pub struct DevicePostureOsRule {
     pub security_update_max_age: Option<i32>,
     /// Maximum age in days of the Android security patch level.
     pub android_security_patch_level_max_age: Option<i32>,
+    /// EDR agents that must be running and signed by their vendor (agent IDs).
+    pub required_edr_agents: Vec<String>,
+    /// The policy's root CA thumbprints must be in the machine trust store.
+    pub trust_anchor_required: Option<bool>,
+    /// Enrolled in device management (MDM, Fleet, work profile, managed app configuration).
+    pub mdm_enrolled_required: Option<bool>,
+    /// Expected management server host (lowercase), when enrollment is required.
+    pub mdm_server_host: Option<String>,
+    /// The XGuard binaries match the manifest embedded in the service.
+    pub client_integrity_required: Option<bool>,
+    /// No debugger attached to the XGuard service or UI.
+    pub no_debugger_required: Option<bool>,
+    /// IP forwarding (routing between interfaces) is off.
+    pub ip_forwarding_disabled_required: Option<bool>,
+    /// Expected directory domain (lowercase); implies domain membership.
+    pub ad_domain_name: Option<String>,
+    /// Android developer options and USB debugging are off.
+    pub developer_mode_disabled_required: Option<bool>,
+}
+
+/// Process watchlist and root CA thumbprints of a location's policies, merged: what the client
+/// looks for when it collects posture facts for the location.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PostureProbeLists {
+    /// Whether the location has any posture policy.
+    pub has_policies: bool,
+    /// Sorted, without duplicates.
+    pub forbidden_processes: Vec<String>,
+    /// Sorted, without duplicates.
+    pub trusted_root_sha256: Vec<String>,
 }
 
 /// A policy together with its rules and the locations it is attached to.
@@ -113,7 +148,22 @@ macro_rules! os_rule_columns {
         "posture_id, os_type, min_os_version, min_kernel_version, disk_encryption_required, \
          firewall_required, screen_lock_required, antivirus_required, \
          ad_domain_joined_required, device_integrity_required, \
-         security_update_max_age, android_security_patch_level_max_age"
+         security_update_max_age, android_security_patch_level_max_age, \
+         required_edr_agents, trust_anchor_required, mdm_enrolled_required, mdm_server_host, \
+         client_integrity_required, no_debugger_required, ip_forwarding_disabled_required, \
+         ad_domain_name, developer_mode_disabled_required"
+    };
+}
+
+/// Columns of `device_posture`, shared by the select queries below.
+macro_rules! posture_columns {
+    ($prefix:literal) => {
+        concat!(
+            $prefix, "id, ", $prefix, "name, ", $prefix, "description, ",
+            $prefix, "min_desktop_client_version, ", $prefix, "min_mobile_client_version, ",
+            $prefix, "allow_prerelease_client, ", $prefix, "forbidden_processes, ",
+            $prefix, "trusted_root_sha256"
+        )
     };
 }
 
@@ -122,11 +172,11 @@ impl DevicePosture<Id> {
     pub async fn list_with_rules(
         conn: &mut PgConnection,
     ) -> sqlx::Result<Vec<DevicePostureWithRules>> {
-        let postures: Vec<DevicePosture<Id>> = query_as(
-            "SELECT id, name, description, min_desktop_client_version, \
-             min_mobile_client_version, allow_prerelease_client \
-             FROM device_posture ORDER BY lower(name), id",
-        )
+        let postures: Vec<DevicePosture<Id>> = query_as(concat!(
+            "SELECT ",
+            posture_columns!(""),
+            " FROM device_posture ORDER BY lower(name), id"
+        ))
         .fetch_all(&mut *conn)
         .await?;
         let ids: Vec<Id> = postures.iter().map(|p| p.id).collect();
@@ -148,11 +198,11 @@ impl DevicePosture<Id> {
         executor: E,
         id: Id,
     ) -> sqlx::Result<Option<Self>> {
-        query_as(
-            "SELECT id, name, description, min_desktop_client_version, \
-             min_mobile_client_version, allow_prerelease_client \
-             FROM device_posture WHERE id = $1",
-        )
+        query_as(concat!(
+            "SELECT ",
+            posture_columns!(""),
+            " FROM device_posture WHERE id = $1"
+        ))
         .bind(id)
         .fetch_optional(executor)
         .await
@@ -163,17 +213,46 @@ impl DevicePosture<Id> {
         conn: &mut PgConnection,
         location_id: Id,
     ) -> sqlx::Result<Vec<DevicePostureWithRules>> {
-        let postures: Vec<DevicePosture<Id>> = query_as(
-            "SELECT p.id, p.name, p.description, p.min_desktop_client_version, \
-             p.min_mobile_client_version, p.allow_prerelease_client \
-             FROM device_posture p JOIN device_posture_location l ON l.posture_id = p.id \
-             WHERE l.location_id = $1 ORDER BY p.id",
-        )
+        let postures: Vec<DevicePosture<Id>> = query_as(concat!(
+            "SELECT ",
+            posture_columns!("p."),
+            " FROM device_posture p JOIN device_posture_location l ON l.posture_id = p.id \
+             WHERE l.location_id = $1 ORDER BY p.id"
+        ))
         .bind(location_id)
         .fetch_all(&mut *conn)
         .await?;
         let ids: Vec<Id> = postures.iter().map(|p| p.id).collect();
         Self::attach(conn, postures, &ids).await
+    }
+
+    /// The merged probe lists of a location's policies (one query). Also tells whether the
+    /// location has any policy, so building a device configuration needs no extra query.
+    pub async fn probe_lists_for_location<'e, E: PgExecutor<'e>>(
+        executor: E,
+        location_id: Id,
+    ) -> sqlx::Result<PostureProbeLists> {
+        let rows: Vec<(Vec<String>, Vec<String>)> = query_as(
+            "SELECT p.forbidden_processes, p.trusted_root_sha256 \
+             FROM device_posture p JOIN device_posture_location l ON l.posture_id = p.id \
+             WHERE l.location_id = $1",
+        )
+        .bind(location_id)
+        .fetch_all(executor)
+        .await?;
+        let mut lists = PostureProbeLists {
+            has_policies: !rows.is_empty(),
+            ..PostureProbeLists::default()
+        };
+        for (processes, roots) in rows {
+            lists.forbidden_processes.extend(processes);
+            lists.trusted_root_sha256.extend(roots);
+        }
+        lists.forbidden_processes.sort_unstable();
+        lists.forbidden_processes.dedup();
+        lists.trusted_root_sha256.sort_unstable();
+        lists.trusted_root_sha256.dedup();
+        Ok(lists)
     }
 
     async fn attach(
@@ -236,8 +315,13 @@ impl DevicePosture<Id> {
                  min_kernel_version, disk_encryption_required, firewall_required, \
                  screen_lock_required, antivirus_required, ad_domain_joined_required, \
                  device_integrity_required, security_update_max_age, \
-                 android_security_patch_level_max_age) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+                 android_security_patch_level_max_age, required_edr_agents, \
+                 trust_anchor_required, mdm_enrolled_required, mdm_server_host, \
+                 client_integrity_required, no_debugger_required, \
+                 ip_forwarding_disabled_required, ad_domain_name, \
+                 developer_mode_disabled_required) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, \
+                 $17, $18, $19, $20, $21)",
             )
             .bind(self.id)
             .bind(rule.os_type)
@@ -251,6 +335,15 @@ impl DevicePosture<Id> {
             .bind(rule.device_integrity_required)
             .bind(rule.security_update_max_age)
             .bind(rule.android_security_patch_level_max_age)
+            .bind(&rule.required_edr_agents)
+            .bind(rule.trust_anchor_required)
+            .bind(rule.mdm_enrolled_required)
+            .bind(&rule.mdm_server_host)
+            .bind(rule.client_integrity_required)
+            .bind(rule.no_debugger_required)
+            .bind(rule.ip_forwarding_disabled_required)
+            .bind(&rule.ad_domain_name)
+            .bind(rule.developer_mode_disabled_required)
             .execute(&mut *conn)
             .await?;
         }
@@ -261,7 +354,8 @@ impl DevicePosture<Id> {
         query(
             "UPDATE device_posture SET name = $2, description = $3, \
              min_desktop_client_version = $4, min_mobile_client_version = $5, \
-             allow_prerelease_client = $6 WHERE id = $1",
+             allow_prerelease_client = $6, forbidden_processes = $7, \
+             trusted_root_sha256 = $8 WHERE id = $1",
         )
         .bind(self.id)
         .bind(&self.name)
@@ -269,6 +363,8 @@ impl DevicePosture<Id> {
         .bind(&self.min_desktop_client_version)
         .bind(&self.min_mobile_client_version)
         .bind(self.allow_prerelease_client)
+        .bind(&self.forbidden_processes)
+        .bind(&self.trusted_root_sha256)
         .execute(conn)
         .await?;
         Ok(())
@@ -320,14 +416,16 @@ impl DevicePosture<NoId> {
     pub async fn save(self, conn: &mut PgConnection) -> sqlx::Result<DevicePosture<Id>> {
         let id: Id = query_scalar(
             "INSERT INTO device_posture (name, description, min_desktop_client_version, \
-             min_mobile_client_version, allow_prerelease_client) \
-             VALUES ($1, $2, $3, $4, $5) RETURNING id",
+             min_mobile_client_version, allow_prerelease_client, forbidden_processes, \
+             trusted_root_sha256) VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id",
         )
         .bind(&self.name)
         .bind(&self.description)
         .bind(&self.min_desktop_client_version)
         .bind(&self.min_mobile_client_version)
         .bind(self.allow_prerelease_client)
+        .bind(&self.forbidden_processes)
+        .bind(&self.trusted_root_sha256)
         .fetch_one(conn)
         .await?;
         Ok(DevicePosture {
@@ -337,6 +435,8 @@ impl DevicePosture<NoId> {
             min_desktop_client_version: self.min_desktop_client_version,
             min_mobile_client_version: self.min_mobile_client_version,
             allow_prerelease_client: self.allow_prerelease_client,
+            forbidden_processes: self.forbidden_processes,
+            trusted_root_sha256: self.trusted_root_sha256,
         })
     }
 }

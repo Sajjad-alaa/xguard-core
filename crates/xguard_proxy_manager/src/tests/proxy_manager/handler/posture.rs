@@ -33,6 +33,8 @@ async fn require_disk_encryption(pool: &sqlx::PgPool, location_id: i64) {
         min_desktop_client_version: None,
         min_mobile_client_version: None,
         allow_prerelease_client: false,
+        forbidden_processes: Vec::new(),
+        trusted_root_sha256: Vec::new(),
     }
     .save(&mut conn)
     .await

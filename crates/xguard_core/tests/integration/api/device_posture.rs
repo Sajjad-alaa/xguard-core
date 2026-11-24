@@ -6,7 +6,7 @@ use xguard_common::{
         Id,
         models::{
             Device, DeviceType,
-            device_posture::{LocationPostures, PostureSnapshot},
+            device_posture::{DevicePosture, LocationPostures, PostureSnapshot},
         },
     },
     gateway_event::GatewayCommand,
@@ -422,6 +422,146 @@ async fn test_device_posture_all_platform_checks(_: PgPoolOptions, options: PgCo
     .execute(&pool)
     .await;
     assert!(out_of_range.is_err());
+}
+
+#[sqlx::test]
+async fn test_device_posture_enterprise_probes(_: PgPoolOptions, options: PgConnectOptions) {
+    let pool = setup_pool(options).await;
+    let (mut client, _state) = make_test_client(pool.clone()).await;
+    authenticate_admin(&mut client).await;
+
+    // The catalog lists the named EDR agents and the default watchlist.
+    let catalog: Value = client
+        .get("/api/v1/device-posture/versions")
+        .send()
+        .await
+        .json()
+        .await;
+    assert_eq!(
+        catalog["probes"]["edr_agents"][0]["label"],
+        "CrowdStrike Falcon"
+    );
+    assert!(
+        catalog["probes"]["default_forbidden_processes"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("ngrok"))
+    );
+
+    let root = "AB:".repeat(31) + "AB";
+    let body = json!({
+        "name": "Enterprise",
+        "forbidden_processes": ["NGROK.exe", "chisel"],
+        "trusted_root_sha256": [root],
+        "os_rules": [
+            {"os_type": "windows", "required_edr_agents": ["crowdstrike_falcon"],
+             "trust_anchor_required": true, "mdm_enrolled_required": true,
+             "mdm_server_host": "enrollment.manage.microsoft.com",
+             "client_integrity_required": true, "no_debugger_required": true,
+             "ip_forwarding_disabled_required": true, "ad_domain_joined_required": true,
+             "ad_domain_name": "Corp.Example.com"},
+            {"os_type": "android", "mdm_enrolled_required": true,
+             "developer_mode_disabled_required": true},
+        ],
+    });
+    let response = client
+        .post("/api/v1/device-posture")
+        .json(&body)
+        .send()
+        .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let created: Value = response.json().await;
+    let id = created["id"].as_i64().unwrap();
+    assert_eq!(created["forbidden_processes"], json!(["chisel", "ngrok"]));
+    assert_eq!(created["trusted_root_sha256"], json!(["ab".repeat(32)]));
+    let windows = &created["os_rules"][0];
+    assert_eq!(
+        windows["required_edr_agents"],
+        json!(["crowdstrike_falcon"])
+    );
+    assert_eq!(windows["ad_domain_name"], "corp.example.com");
+    assert_eq!(
+        windows["mdm_server_host"],
+        "enrollment.manage.microsoft.com"
+    );
+    assert_eq!(
+        created["os_rules"][1]["developer_mode_disabled_required"],
+        true
+    );
+
+    // Reading it back gives the same policy.
+    let stored: Value = client
+        .get(format!("/api/v1/device-posture/{id}"))
+        .send()
+        .await
+        .json()
+        .await;
+    assert_eq!(stored, created);
+
+    // Invalid probe inputs are refused.
+    for invalid in [
+        json!({"name": "x", "forbidden_processes": ["/tmp/ngrok"]}),
+        json!({"name": "x", "os_rules": [{"os_type": "linux", "trust_anchor_required": true}]}),
+        json!({"name": "x", "os_rules": [{"os_type": "windows", "required_edr_agents": ["clamav"]}]}),
+    ] {
+        let response = client
+            .post("/api/v1/device-posture")
+            .json(&invalid)
+            .send()
+            .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{invalid}");
+    }
+
+    // A second policy on the same location: the client gets the merged lists.
+    let second = json!({"name": "Remote tools", "forbidden_processes": ["anydesk", "ngrok"]});
+    let second: Value = client
+        .post("/api/v1/device-posture")
+        .json(&second)
+        .send()
+        .await
+        .json()
+        .await;
+    let location: Value = make_network(&client, "office").await.json().await;
+    let location_id = location["id"].as_i64().unwrap();
+    assert!(
+        !DevicePosture::probe_lists_for_location(&pool, location_id)
+            .await
+            .unwrap()
+            .has_policies
+    );
+    for policy_id in [id, second["id"].as_i64().unwrap()] {
+        let response = client
+            .put(format!("/api/v1/device-posture/{policy_id}/locations"))
+            .json(&json!({"locations": [location_id]}))
+            .send()
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+    let lists = DevicePosture::probe_lists_for_location(&pool, location_id)
+        .await
+        .unwrap();
+    assert!(lists.has_policies);
+    assert_eq!(lists.forbidden_processes, ["anydesk", "chisel", "ngrok"]);
+    assert_eq!(lists.trusted_root_sha256, ["ab".repeat(32)]);
+
+    // Duplicating keeps the probe settings.
+    let copy: Value = client
+        .post(format!("/api/v1/device-posture/{id}/duplicate"))
+        .send()
+        .await
+        .json()
+        .await;
+    assert_eq!(copy["forbidden_processes"], created["forbidden_processes"]);
+    assert_eq!(copy["os_rules"], created["os_rules"]);
+
+    // The database refuses oversized lists and snapshots.
+    let too_many: Vec<String> = (0..65).map(|i| format!("p{i}")).collect();
+    let refused = sqlx::query("UPDATE device_posture SET forbidden_processes = $2 WHERE id = $1")
+        .bind(id)
+        .bind(&too_many)
+        .execute(&pool)
+        .await;
+    assert!(refused.is_err());
 }
 
 #[sqlx::test]

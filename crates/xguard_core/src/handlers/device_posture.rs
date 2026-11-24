@@ -210,6 +210,8 @@ pub async fn update_device_posture(
         min_desktop_client_version: policy.posture.min_desktop_client_version,
         min_mobile_client_version: policy.posture.min_mobile_client_version,
         allow_prerelease_client: policy.posture.allow_prerelease_client,
+        forbidden_processes: policy.posture.forbidden_processes,
+        trusted_root_sha256: policy.posture.trusted_root_sha256,
     };
     posture.update(&mut transaction).await?;
     posture
@@ -308,6 +310,8 @@ pub async fn duplicate_device_posture(
         min_desktop_client_version: original.posture.min_desktop_client_version.clone(),
         min_mobile_client_version: original.posture.min_mobile_client_version.clone(),
         allow_prerelease_client: original.posture.allow_prerelease_client,
+        forbidden_processes: original.posture.forbidden_processes.clone(),
+        trusted_root_sha256: original.posture.trusted_root_sha256.clone(),
     }
     .save(&mut transaction)
     .await?;

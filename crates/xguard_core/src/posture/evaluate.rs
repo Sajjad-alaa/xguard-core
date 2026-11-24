@@ -8,6 +8,9 @@
 //!   determined"): missing facts are never compliant. When the client predates the facts
 //!   revision that added the fact on its platform, the failure says the client is too old to
 //!   report it, so the user knows to update instead of fixing the device.
+//! - Each failure message maps to a reason code ([`failure_reason_code`]). Forbidden-process
+//!   matches have their own code ([`reason::FORBIDDEN_PROCESS`]) so enforcement can treat them
+//!   more strictly; they are listed first and are never cut off by the failure limit.
 
 use chrono::NaiveDate;
 use xguard_common::db::models::device_posture::{
@@ -15,9 +18,49 @@ use xguard_common::db::models::device_posture::{
 };
 
 use super::{
-    facts::{FACTS_REVISION_ALL_PLATFORMS, PostureFacts},
+    facts::{FACTS_REVISION_ALL_PLATFORMS, FACTS_REVISION_ENTERPRISE_PROBES, PostureFacts},
+    probes::{edr_agent, watchlist_digest},
     version::{DottedVersion, client_meets_minimum, dotted_meets_minimum, parse_client_version},
 };
+
+/// Machine-readable reason codes of posture failures.
+pub mod reason {
+    /// A process on the forbidden-process watchlist is running. Enforcement treats it as at
+    /// least `disconnect`.
+    pub const FORBIDDEN_PROCESS: &str = "forbidden_process";
+    /// The XGuard client binaries do not match the release manifest.
+    pub const CLIENT_MODIFIED: &str = "client_modified";
+    /// A debugger is attached to the XGuard client.
+    pub const DEBUGGER_ATTACHED: &str = "debugger_attached";
+    /// IP forwarding is on (anti-bridge).
+    pub const IP_FORWARDING: &str = "ip_forwarding";
+    /// Any other failed check.
+    pub const POSTURE_CHECK: &str = "posture_check";
+}
+
+/// Prefix of every forbidden-process failure; [`failure_reason_code`] relies on it.
+pub const FORBIDDEN_PROCESS_PREFIX: &str = "forbidden process running: ";
+const CLIENT_MODIFIED_MESSAGE: &str =
+    "the XGuard client was modified (its files do not match the release)";
+const DEBUGGER_MESSAGE: &str = "a debugger is attached to the XGuard client";
+const IP_FORWARDING_MESSAGE: &str =
+    "IP forwarding is enabled on this device (it could route other networks into the VPN)";
+
+/// The reason code of one failure message from [`evaluate`] (also for stored snapshots).
+#[must_use]
+pub fn failure_reason_code(failure: &str) -> &'static str {
+    if failure.starts_with(FORBIDDEN_PROCESS_PREFIX) {
+        reason::FORBIDDEN_PROCESS
+    } else if failure == CLIENT_MODIFIED_MESSAGE {
+        reason::CLIENT_MODIFIED
+    } else if failure == DEBUGGER_MESSAGE {
+        reason::DEBUGGER_ATTACHED
+    } else if failure == IP_FORWARDING_MESSAGE {
+        reason::IP_FORWARDING
+    } else {
+        reason::POSTURE_CHECK
+    }
+}
 
 /// At most this many failure messages are reported (the rest are summarised).
 const MAX_FAILURES: usize = 16;
@@ -42,6 +85,27 @@ impl PostureResult {
             Self::Fail(failures) => failures,
         }
     }
+
+    /// The distinct reason codes of the failures, sorted (empty when the device passed).
+    #[must_use]
+    pub fn reason_codes(&self) -> Vec<&'static str> {
+        let mut codes: Vec<&'static str> = self
+            .failures()
+            .iter()
+            .map(|failure| failure_reason_code(failure))
+            .collect();
+        codes.sort_unstable();
+        codes.dedup();
+        codes
+    }
+
+    /// Whether a process on the forbidden-process watchlist is running.
+    #[must_use]
+    pub fn has_forbidden_process(&self) -> bool {
+        self.failures()
+            .iter()
+            .any(|failure| failure.starts_with(FORBIDDEN_PROCESS_PREFIX))
+    }
 }
 
 /// Evaluates `facts` against all `policies`. `today` is used for patch-level ages.
@@ -59,10 +123,27 @@ pub fn evaluate(
             "the client did not report device posture (update the XGuard client)".into(),
         ]);
     };
+    // The client compares with the merged watchlist of all the location's policies, as sent in
+    // its device configuration.
+    let mut watchlist: Vec<String> = policies
+        .iter()
+        .flat_map(|policy| policy.posture.forbidden_processes.iter().cloned())
+        .collect();
+    watchlist.sort_unstable();
+    watchlist.dedup();
+    let expected_digest = (!watchlist.is_empty()).then(|| watchlist_digest(&watchlist));
     let mut failures = Vec::new();
     for policy in policies {
-        evaluate_policy(policy, facts, today, &mut failures);
+        evaluate_policy(
+            policy,
+            facts,
+            today,
+            expected_digest.as_deref(),
+            &mut failures,
+        );
     }
+    // Forbidden processes first, so the limit below never hides them.
+    failures.sort_by_key(|failure| !failure.starts_with(FORBIDDEN_PROCESS_PREFIX));
     failures.dedup();
     let mut unique = Vec::with_capacity(failures.len());
     for failure in failures {
@@ -86,6 +167,7 @@ fn evaluate_policy(
     policy: &DevicePostureWithRules,
     facts: &PostureFacts,
     today: NaiveDate,
+    expected_digest: Option<&str>,
     failures: &mut Vec<String>,
 ) {
     let posture = &policy.posture;
@@ -126,6 +208,15 @@ fn evaluate_policy(
         failures.push(format!("pre-release XGuard client {actual} is not allowed"));
     }
 
+    if !os.is_mobile() && !posture.forbidden_processes.is_empty() {
+        evaluate_watchlist(
+            &posture.forbidden_processes,
+            facts,
+            expected_digest,
+            failures,
+        );
+    }
+
     if policy.os_rules.is_empty() {
         return;
     }
@@ -138,6 +229,198 @@ fn evaluate_policy(
         return;
     };
     evaluate_rule(rule, facts, today, failures);
+    evaluate_probes(rule, &posture.trusted_root_sha256, facts, failures);
+}
+
+/// The forbidden-process watchlist of one policy (desktop systems).
+fn evaluate_watchlist(
+    watchlist: &[String],
+    facts: &PostureFacts,
+    expected_digest: Option<&str>,
+    failures: &mut Vec<String>,
+) {
+    if facts.predates(FACTS_REVISION_ENTERPRISE_PROBES) {
+        failures.push(too_old(
+            "running processes against the forbidden-process watchlist",
+        ));
+        return;
+    }
+    // A match is a match even when the device compared with an older list.
+    let mut matched = false;
+    for found in &facts.forbidden_processes {
+        if watchlist.contains(&found.name) {
+            matched = true;
+            failures.push(match &found.path {
+                Some(path) => format!("{FORBIDDEN_PROCESS_PREFIX}{} ({path})", found.name),
+                None => format!("{FORBIDDEN_PROCESS_PREFIX}{}", found.name),
+            });
+        }
+    }
+    if matched {
+        return;
+    }
+    if facts.process_watchlist_checked != Some(true) {
+        failures.push("running processes could not be checked against the watchlist".into());
+    } else if facts.process_watchlist_digest.as_deref() != expected_digest {
+        failures.push(
+            "the process watchlist on this device is out of date; connect again in a minute".into(),
+        );
+    }
+}
+
+/// How a missing fact of the enterprise probes is reported.
+fn probes_missing(facts: &PostureFacts) -> Missing {
+    if facts.predates(FACTS_REVISION_ENTERPRISE_PROBES) {
+        Missing::ClientTooOld
+    } else {
+        Missing::Unknown
+    }
+}
+
+/// Fails when a condition that must be off is on (or unknown).
+fn require_false(
+    needed: Option<bool>,
+    actual: Option<bool>,
+    on_message: &str,
+    what: &str,
+    missing: Missing,
+    failures: &mut Vec<String>,
+) {
+    if !required(needed) {
+        return;
+    }
+    match (actual, missing) {
+        (Some(false), _) => {}
+        (Some(true), _) => failures.push(on_message.to_owned()),
+        (None, Missing::Unknown) => failures.push(format!("{what} could not be determined")),
+        (None, Missing::ClientTooOld) => failures.push(too_old(what)),
+    }
+}
+
+/// EDR agents, root CAs, MDM, self-integrity, debugger, IP forwarding, the expected domain and
+/// Android developer options.
+fn evaluate_probes(
+    rule: &DevicePostureOsRule,
+    trusted_roots: &[String],
+    facts: &PostureFacts,
+    failures: &mut Vec<String>,
+) {
+    let missing = probes_missing(facts);
+    for id in &rule.required_edr_agents {
+        let label = edr_agent(id).map_or(id.as_str(), |agent| agent.label);
+        if missing == Missing::ClientTooOld {
+            failures.push(too_old(&format!("the {label} agent status")));
+            continue;
+        }
+        match facts.edr_agents.iter().find(|agent| agent.id == *id) {
+            None if facts.edr_agents.is_empty() => {
+                failures.push(format!("the {label} agent status could not be determined"));
+            }
+            None => failures.push(format!("{label} is not running")),
+            Some(agent) if !agent.running => failures.push(format!("{label} is not running")),
+            Some(agent) => match agent.vendor_signed {
+                Some(true) => {}
+                Some(false) => failures.push(format!("{label} is not signed by its vendor")),
+                None => failures.push(format!("the {label} signature could not be verified")),
+            },
+        }
+    }
+
+    if required(rule.trust_anchor_required) {
+        if missing == Missing::ClientTooOld {
+            failures.push(too_old("corporate root CAs"));
+        } else if facts.trust_store_checked != Some(true) {
+            failures.push("the machine trust store could not be read".into());
+        } else {
+            for root in trusted_roots {
+                if !facts.trusted_roots_present.contains(root) {
+                    failures.push(format!(
+                        "corporate root CA {}… is not in the machine trust store",
+                        &root[..root.len().min(16)]
+                    ));
+                }
+            }
+        }
+    }
+
+    require_true(
+        rule.mdm_enrolled_required,
+        facts.mdm_enrolled,
+        "device management enrollment",
+        missing,
+        failures,
+    );
+    if let Some(expected) = &rule.mdm_server_host
+        && facts.mdm_enrolled == Some(true)
+    {
+        match &facts.mdm_server_host {
+            Some(host) if host.eq_ignore_ascii_case(expected) => {}
+            Some(host) => failures.push(format!(
+                "the device is managed by {host}, not by the required {expected}"
+            )),
+            None => failures.push("the management server could not be determined".into()),
+        }
+    }
+
+    if required(rule.client_integrity_required) {
+        match (facts.client_integrity_ok, missing) {
+            (Some(true), _) => {}
+            (Some(false), _) => failures.push(CLIENT_MODIFIED_MESSAGE.into()),
+            (None, Missing::Unknown) => failures.push(
+                "XGuard client integrity could not be verified (development build, or the \
+                 XGuard service is not running)"
+                    .into(),
+            ),
+            (None, Missing::ClientTooOld) => failures.push(too_old("client integrity")),
+        }
+    }
+    require_false(
+        rule.no_debugger_required,
+        facts.debugger_attached,
+        DEBUGGER_MESSAGE,
+        "debugger status",
+        missing,
+        failures,
+    );
+    require_false(
+        rule.ip_forwarding_disabled_required,
+        facts.ip_forwarding_enabled,
+        IP_FORWARDING_MESSAGE,
+        "IP forwarding status",
+        missing,
+        failures,
+    );
+
+    // A device that is not joined at all already fails the membership check.
+    if let Some(expected) = &rule.ad_domain_name
+        && facts.domain_joined == Some(true)
+    {
+        match (&facts.domain_name, missing) {
+            (Some(domain), _) if domain.eq_ignore_ascii_case(expected) => {}
+            (Some(domain), _) => failures.push(format!(
+                "the device is joined to domain {domain}, not to the required {expected}"
+            )),
+            (None, Missing::Unknown) => {
+                failures.push("the directory domain name could not be determined".into());
+            }
+            (None, Missing::ClientTooOld) => failures.push(too_old("the directory domain name")),
+        }
+    }
+
+    if required(rule.developer_mode_disabled_required) {
+        let developer = facts.developer_options_enabled;
+        let adb = facts.adb_enabled;
+        if adb == Some(true) {
+            failures.push("USB debugging (ADB) is on".into());
+        } else if developer == Some(true) {
+            failures.push("developer options are on".into());
+        } else if developer.is_none() || adb.is_none() {
+            failures.push(match missing {
+                Missing::Unknown => "developer options status could not be determined".into(),
+                Missing::ClientTooOld => too_old("developer options status"),
+            });
+        }
+    }
 }
 
 fn required(flag: Option<bool>) -> bool {
