@@ -1196,9 +1196,24 @@ export type ClientSettings = SettingsEnterprise;
 /** A partial update; `group_client_traffic_policies` replaces every group override. */
 export type ClientSettingsPatch = Partial<ClientSettings>;
 
+/** Enterprise probe settings of a Windows, macOS or Linux rule (facts revision 3). */
+export interface DesktopProbeRule {
+  /** Named EDR agents (IDs from the catalog) that must run, signed by their vendor. */
+  required_edr_agents?: string[];
+  trust_anchor_required?: boolean | null;
+  mdm_enrolled_required?: boolean | null;
+  /** Expected management server host; needs `mdm_enrolled_required`. */
+  mdm_server_host?: string | null;
+  client_integrity_required?: boolean | null;
+  no_debugger_required?: boolean | null;
+  ip_forwarding_disabled_required?: boolean | null;
+  /** Expected directory domain; needs `ad_domain_joined_required`. */
+  ad_domain_name?: string | null;
+}
+
 /** Requirements for one operating system. Versions are dotted numbers such as `14.5`. */
 export type ApiDevicePostureOsRule =
-  | {
+  | ({
       os_type: 'windows';
       min_os_version: string | null;
       disk_encryption_required: boolean | null;
@@ -1207,8 +1222,8 @@ export type ApiDevicePostureOsRule =
       antivirus_required: boolean | null;
       ad_domain_joined_required: boolean | null;
       windows_security_update_max_age: number | null;
-    }
-  | {
+    } & DesktopProbeRule)
+  | ({
       os_type: 'macos';
       min_os_version: string | null;
       disk_encryption_required: boolean | null;
@@ -1218,8 +1233,8 @@ export type ApiDevicePostureOsRule =
       antivirus_required?: boolean | null;
       ad_domain_joined_required?: boolean | null;
       security_update_max_age?: number | null;
-    }
-  | {
+    } & DesktopProbeRule)
+  | ({
       os_type: 'linux';
       min_kernel_version: string | null;
       disk_encryption_required: boolean | null;
@@ -1228,12 +1243,14 @@ export type ApiDevicePostureOsRule =
       antivirus_required?: boolean | null;
       ad_domain_joined_required?: boolean | null;
       security_update_max_age?: number | null;
-    }
+    } & DesktopProbeRule)
   | {
       os_type: 'ios';
       min_os_version: string | null;
       screen_lock_required?: boolean | null;
       disk_encryption_required?: boolean | null;
+      /** Managed app configuration present. */
+      mdm_enrolled_required?: boolean | null;
     }
   | {
       os_type: 'android';
@@ -1242,6 +1259,10 @@ export type ApiDevicePostureOsRule =
       android_security_patch_level_max_age: number | null;
       screen_lock_required?: boolean | null;
       disk_encryption_required?: boolean | null;
+      /** Work profile or device owner. */
+      mdm_enrolled_required?: boolean | null;
+      /** Developer options and USB debugging off. */
+      developer_mode_disabled_required?: boolean | null;
     };
 
 export type DevicePostureOsType = ApiDevicePostureOsRule['os_type'];
@@ -1255,6 +1276,10 @@ export interface ApiDevicePosture {
   min_desktop_client_version: string | null;
   min_mobile_client_version: string | null;
   allow_prerelease_client: boolean;
+  /** Forbidden process names (desktop systems). */
+  forbidden_processes?: string[];
+  /** SHA-256 thumbprints of the corporate root CAs. */
+  trusted_root_sha256?: string[];
   os_rules: ApiDevicePostureOsRule[];
   locations: number[];
 }
@@ -1265,6 +1290,8 @@ export interface EditDevicePostureRequest {
   min_desktop_client_version: string | null;
   min_mobile_client_version: string | null;
   allow_prerelease_client: boolean;
+  forbidden_processes: string[];
+  trusted_root_sha256: string[];
   os_rules: EditDevicePostureOsRule[];
 }
 
@@ -1284,6 +1311,20 @@ export interface DevicePostureVersionCatalog {
   desktop_client?: DevicePostureVersionOption[];
   /** XGuard mobile app releases. */
   mobile_client?: DevicePostureVersionOption[];
+  /** Named EDR agents and the default forbidden-process watchlist. */
+  probes?: DevicePostureProbeCatalog;
+}
+
+export interface DevicePostureEdrAgent {
+  id: string;
+  label: string;
+  platforms: DevicePostureOsType[];
+}
+
+export interface DevicePostureProbeCatalog {
+  edr_agents: DevicePostureEdrAgent[];
+  default_forbidden_processes: string[];
+  remote_access_tools: string[];
 }
 
 /** Facts a client reported about its device: an attestation, not proof. */
@@ -1304,6 +1345,25 @@ export interface DevicePostureFacts {
   collected_at: number | null;
   /** Which set of facts the client knows how to report; missing for older clients. */
   facts_revision?: number | null;
+  // Enterprise probes (facts revision 3); left out when unknown.
+  edr_agents?: {
+    id: string;
+    running: boolean;
+    vendor_signed?: boolean | null;
+    signer?: string | null;
+  }[];
+  process_watchlist_checked?: boolean | null;
+  forbidden_processes?: { name: string; path?: string | null; signer?: string | null }[];
+  trust_store_checked?: boolean | null;
+  trusted_roots_present?: string[];
+  mdm_enrolled?: boolean | null;
+  mdm_server_host?: string | null;
+  client_integrity_ok?: boolean | null;
+  debugger_attached?: boolean | null;
+  ip_forwarding_enabled?: boolean | null;
+  domain_name?: string | null;
+  developer_options_enabled?: boolean | null;
+  adb_enabled?: boolean | null;
 }
 
 export interface DevicePostureSnapshot {

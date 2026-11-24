@@ -18,6 +18,72 @@ const text = (value: string | number | null | undefined) =>
 const isDesktop = (os: DevicePostureFacts['os'] | undefined) =>
   os === 'windows' || os === 'macos' || os === 'linux';
 
+/** Rows for the enterprise probes, shown only for clients that report them (revision 3). */
+const probeRows = (facts: Partial<DevicePostureFacts>): FactRow[] => {
+  if ((facts.facts_revision ?? 0) < 3) return [];
+  const mobile = facts.os === 'ios' || facts.os === 'android';
+  const management = facts.mdm_server_host
+    ? `${flag(facts.mdm_enrolled)} (${facts.mdm_server_host})`
+    : flag(facts.mdm_enrolled);
+  if (mobile) {
+    return [
+      { label: m.posture_device_fact_mdm(), value: management },
+      ...(facts.os === 'android'
+        ? [
+            {
+              label: m.posture_device_fact_developer_options(),
+              value: flag(facts.developer_options_enabled),
+            },
+            { label: m.posture_device_fact_adb(), value: flag(facts.adb_enabled) },
+          ]
+        : []),
+    ];
+  }
+  const agents = (facts.edr_agents ?? [])
+    .filter((agent) => agent.running)
+    .map((agent) =>
+      agent.vendor_signed === true
+        ? agent.id
+        : `${agent.id} (${m.posture_device_fact_unsigned()})`,
+    );
+  const matches = (facts.forbidden_processes ?? []).map((found) => found.name);
+  return [
+    {
+      label: m.posture_device_fact_edr_agents(),
+      value: agents.length > 0 ? agents.join(', ') : m.posture_device_fact_none(),
+    },
+    ...(facts.process_watchlist_checked === true
+      ? [
+          {
+            label: m.posture_device_fact_forbidden_processes(),
+            value: matches.length > 0 ? matches.join(', ') : m.posture_device_fact_none(),
+          },
+        ]
+      : []),
+    ...(facts.trust_store_checked === true
+      ? [
+          {
+            label: m.posture_device_fact_root_cas(),
+            value: String((facts.trusted_roots_present ?? []).length),
+          },
+        ]
+      : []),
+    { label: m.posture_device_fact_mdm(), value: management },
+    {
+      label: m.posture_device_fact_client_integrity(),
+      value: flag(facts.client_integrity_ok),
+    },
+    { label: m.posture_device_fact_debugger(), value: flag(facts.debugger_attached) },
+    {
+      label: m.posture_device_fact_ip_forwarding(),
+      value: flag(facts.ip_forwarding_enabled),
+    },
+    ...(facts.domain_name
+      ? [{ label: m.posture_device_fact_domain_name(), value: facts.domain_name }]
+      : []),
+  ];
+};
+
 /** Readable rows for the facts a client reported. */
 export const factRows = (facts: Partial<DevicePostureFacts>): FactRow[] => [
   { label: m.posture_device_fact_os(), value: text(facts.os_name ?? facts.os) },
@@ -55,4 +121,5 @@ export const factRows = (facts: Partial<DevicePostureFacts>): FactRow[] => [
         },
       ]
     : []),
+  ...probeRows(facts),
 ];

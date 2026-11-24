@@ -48,8 +48,54 @@ const AGE_FIELDS = [
 export type AgeField = (typeof AGE_FIELDS)[number];
 
 const choice = z.string();
-const customText = z.string().max(64).nullable();
+const customText = z.string().max(253).nullable();
+const hostText = z.string().max(253).nullable();
 const customAge = z.number().nullable();
+
+/** A process name for the watchlist: a file name, not a path (`.exe` is ignored). */
+export const PROCESS_NAME = /^[A-Za-z0-9 _+-][A-Za-z0-9 ._+-]{0,63}$/;
+/** A host name (or IP address) of a management server. */
+export const HOST_NAME =
+  /^(?=.{1,253}$)([A-Za-z0-9_]([A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?)(\.[A-Za-z0-9_]([A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?)*\.?$/;
+/** A DNS domain with at least two labels, such as `corp.example.com`. */
+export const DOMAIN_NAME =
+  /^(?=.{1,253}$)([A-Za-z0-9_]([A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?)(\.[A-Za-z0-9_]([A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?)+\.?$/;
+export const MAX_FORBIDDEN_PROCESSES = 64;
+export const MAX_TRUSTED_ROOTS = 16;
+
+/** Remote-management tools, an optional group of the watchlist (mirrors Core's catalog). */
+export const REMOTE_ACCESS_TOOLS = ['anydesk', 'rustdesk', 'teamviewer'] as const;
+/** The default watchlist (mirrors Core's catalog). */
+export const DEFAULT_FORBIDDEN_PROCESSES = [
+  'chisel',
+  'frpc',
+  'ligolo',
+  'ligolo-ng',
+  'mimikatz',
+  'ngrok',
+] as const;
+
+/** Splits a list typed as lines or comma-separated values. */
+export const splitList = (text: string | null): string[] =>
+  (text ?? '')
+    .split(/[\n,;]+/)
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0);
+
+/** The canonical watchlist entry: lowercase, without `.exe`. */
+export const canonicalProcess = (name: string) => {
+  const lower = name.trim().toLowerCase();
+  return lower.endsWith('.exe') && lower.length > 4 ? lower.slice(0, -4) : lower;
+};
+
+/** A SHA-256 thumbprint without separators, lowercase; null when it is not one. */
+export const canonicalThumbprint = (value: string): string | null => {
+  const hex = value.replace(/[\s:-]/g, '').toLowerCase();
+  return /^[0-9a-f]{64}$/.test(hex) ? hex : null;
+};
+
+const DESKTOP_SYSTEMS = ['windows', 'macos', 'linux'] as const;
+type DesktopSystem = (typeof DESKTOP_SYSTEMS)[number];
 
 export const formSchema = z
   .object({
@@ -71,6 +117,14 @@ export const formSchema = z
     windows_domain: z.boolean(),
     windows_update_age_choice: choice,
     windows_update_age: customAge,
+    windows_edr: z.set(z.string()),
+    windows_root_ca: z.boolean(),
+    windows_mdm: z.boolean(),
+    windows_mdm_host: customText,
+    windows_client_integrity: z.boolean(),
+    windows_no_debugger: z.boolean(),
+    windows_no_forwarding: z.boolean(),
+    windows_domain_name: hostText,
     macos: z.boolean(),
     macos_version_choice: choice,
     macos_version: customText,
@@ -82,6 +136,14 @@ export const formSchema = z
     macos_domain: z.boolean(),
     macos_update_age_choice: choice,
     macos_update_age: customAge,
+    macos_edr: z.set(z.string()),
+    macos_root_ca: z.boolean(),
+    macos_mdm: z.boolean(),
+    macos_mdm_host: customText,
+    macos_client_integrity: z.boolean(),
+    macos_no_debugger: z.boolean(),
+    macos_no_forwarding: z.boolean(),
+    macos_domain_name: hostText,
     linux: z.boolean(),
     linux_kernel_choice: choice,
     linux_kernel: customText,
@@ -92,11 +154,20 @@ export const formSchema = z
     linux_domain: z.boolean(),
     linux_update_age_choice: choice,
     linux_update_age: customAge,
+    linux_edr: z.set(z.string()),
+    linux_root_ca: z.boolean(),
+    linux_mdm: z.boolean(),
+    linux_mdm_host: customText,
+    linux_client_integrity: z.boolean(),
+    linux_no_debugger: z.boolean(),
+    linux_no_forwarding: z.boolean(),
+    linux_domain_name: hostText,
     ios: z.boolean(),
     ios_version_choice: choice,
     ios_version: customText,
     ios_screen_lock: z.boolean(),
     ios_disk_encryption: z.boolean(),
+    ios_mdm: z.boolean(),
     android: z.boolean(),
     android_version_choice: choice,
     android_version: customText,
@@ -105,8 +176,81 @@ export const formSchema = z
     android_disk_encryption: z.boolean(),
     android_patch_age_choice: choice,
     android_patch_age: customAge,
+    android_mdm: z.boolean(),
+    android_developer_off: z.boolean(),
+    watchlist_enabled: z.boolean(),
+    forbidden_processes: z.string().max(4096).nullable(),
+    block_remote_tools: z.boolean(),
+    trusted_roots: z.string().max(4096).nullable(),
   })
   .superRefine((values, ctx) => {
+    if (values.watchlist_enabled) {
+      const names = splitList(values.forbidden_processes);
+      const bad = names.find((name) => !PROCESS_NAME.test(name));
+      if (bad !== undefined) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['forbidden_processes'],
+          message: m.posture_checks_form_error_process({ name: bad.slice(0, 64) }),
+        });
+      } else if (names.length === 0 && !values.block_remote_tools) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['forbidden_processes'],
+          message: m.form_error_required(),
+        });
+      } else if (names.length > MAX_FORBIDDEN_PROCESSES) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['forbidden_processes'],
+          message: m.posture_checks_form_error_process_count({
+            max: MAX_FORBIDDEN_PROCESSES,
+          }),
+        });
+      }
+    }
+    const roots = splitList(values.trusted_roots);
+    if (roots.some((root) => canonicalThumbprint(root) === null)) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['trusted_roots'],
+        message: m.posture_checks_form_error_thumbprint(),
+      });
+    } else if (roots.length > MAX_TRUSTED_ROOTS) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['trusted_roots'],
+        message: m.posture_checks_form_error_thumbprint_count({ max: MAX_TRUSTED_ROOTS }),
+      });
+    } else if (
+      roots.length === 0 &&
+      DESKTOP_SYSTEMS.some((os) => values[os] && values[`${os}_root_ca`])
+    ) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['trusted_roots'],
+        message: m.posture_checks_form_error_thumbprint_required(),
+      });
+    }
+    for (const os of DESKTOP_SYSTEMS) {
+      if (!values[os]) continue;
+      const host = values[`${os}_mdm_host`]?.trim() ?? '';
+      if (values[`${os}_mdm`] && host.length > 0 && !HOST_NAME.test(host)) {
+        ctx.addIssue({
+          code: 'custom',
+          path: [`${os}_mdm_host`],
+          message: m.posture_checks_form_error_host(),
+        });
+      }
+      const domain = values[`${os}_domain_name`]?.trim() ?? '';
+      if (values[`${os}_domain`] && domain.length > 0 && !DOMAIN_NAME.test(domain)) {
+        ctx.addIssue({
+          code: 'custom',
+          path: [`${os}_domain_name`],
+          message: m.posture_checks_form_error_domain(),
+        });
+      }
+    }
     for (const [field, pattern] of Object.entries(VERSION_FIELDS) as [
       VersionField,
       RegExp,
@@ -157,6 +301,14 @@ export const emptyForm = (): FormFields => ({
   windows_domain: false,
   windows_update_age_choice: CHOICE_ANY,
   windows_update_age: null,
+  windows_edr: new Set<string>(),
+  windows_root_ca: false,
+  windows_mdm: false,
+  windows_mdm_host: null,
+  windows_client_integrity: false,
+  windows_no_debugger: false,
+  windows_no_forwarding: false,
+  windows_domain_name: null,
   macos: false,
   macos_version_choice: CHOICE_ANY,
   macos_version: null,
@@ -168,6 +320,14 @@ export const emptyForm = (): FormFields => ({
   macos_domain: false,
   macos_update_age_choice: CHOICE_ANY,
   macos_update_age: null,
+  macos_edr: new Set<string>(),
+  macos_root_ca: false,
+  macos_mdm: false,
+  macos_mdm_host: null,
+  macos_client_integrity: false,
+  macos_no_debugger: false,
+  macos_no_forwarding: false,
+  macos_domain_name: null,
   linux: false,
   linux_kernel_choice: CHOICE_ANY,
   linux_kernel: null,
@@ -178,11 +338,20 @@ export const emptyForm = (): FormFields => ({
   linux_domain: false,
   linux_update_age_choice: CHOICE_ANY,
   linux_update_age: null,
+  linux_edr: new Set<string>(),
+  linux_root_ca: false,
+  linux_mdm: false,
+  linux_mdm_host: null,
+  linux_client_integrity: false,
+  linux_no_debugger: false,
+  linux_no_forwarding: false,
+  linux_domain_name: null,
   ios: false,
   ios_version_choice: CHOICE_ANY,
   ios_version: null,
   ios_screen_lock: false,
   ios_disk_encryption: false,
+  ios_mdm: false,
   android: false,
   android_version_choice: CHOICE_ANY,
   android_version: null,
@@ -191,7 +360,39 @@ export const emptyForm = (): FormFields => ({
   android_disk_encryption: false,
   android_patch_age_choice: CHOICE_ANY,
   android_patch_age: null,
+  android_mdm: false,
+  android_developer_off: false,
+  watchlist_enabled: false,
+  // Shown when the admin turns the watchlist on.
+  forbidden_processes: DEFAULT_FORBIDDEN_PROCESSES.join(', '),
+  block_remote_tools: false,
+  trusted_roots: null,
 });
+
+/** The enterprise probe settings of a stored desktop rule. */
+const setDesktopProbes = (
+  form: FormFields,
+  os: DesktopSystem,
+  rule: {
+    required_edr_agents?: string[] | null;
+    trust_anchor_required?: boolean | null;
+    mdm_enrolled_required?: boolean | null;
+    mdm_server_host?: string | null;
+    client_integrity_required?: boolean | null;
+    no_debugger_required?: boolean | null;
+    ip_forwarding_disabled_required?: boolean | null;
+    ad_domain_name?: string | null;
+  },
+) => {
+  form[`${os}_edr`] = new Set(rule.required_edr_agents ?? []);
+  form[`${os}_root_ca`] = rule.trust_anchor_required === true;
+  form[`${os}_mdm`] = rule.mdm_enrolled_required === true;
+  form[`${os}_mdm_host`] = rule.mdm_server_host ?? null;
+  form[`${os}_client_integrity`] = rule.client_integrity_required === true;
+  form[`${os}_no_debugger`] = rule.no_debugger_required === true;
+  form[`${os}_no_forwarding`] = rule.ip_forwarding_disabled_required === true;
+  form[`${os}_domain_name`] = rule.ad_domain_name ?? null;
+};
 
 /** Puts a stored value into its dropdown: a catalog entry, or "custom" with the value. */
 const setVersion = (
@@ -236,6 +437,19 @@ export const postureToForm = (
   );
   form.allow_prerelease_client = posture.allow_prerelease_client;
   form.locations = [...posture.locations];
+  const watchlist = posture.forbidden_processes ?? [];
+  if (watchlist.length > 0) {
+    const tools: readonly string[] = REMOTE_ACCESS_TOOLS;
+    form.watchlist_enabled = true;
+    form.block_remote_tools = REMOTE_ACCESS_TOOLS.every((tool) =>
+      watchlist.includes(tool),
+    );
+    form.forbidden_processes = watchlist
+      .filter((name) => !form.block_remote_tools || !tools.includes(name))
+      .join(', ');
+  }
+  const roots = posture.trusted_root_sha256 ?? [];
+  form.trusted_roots = roots.length > 0 ? roots.join('\n') : null;
   for (const rule of posture.os_rules) {
     switch (rule.os_type) {
       case 'windows':
@@ -247,6 +461,7 @@ export const postureToForm = (
         form.windows_antivirus = rule.antivirus_required === true;
         form.windows_domain = rule.ad_domain_joined_required === true;
         setAge(form, 'windows_update_age', rule.windows_security_update_max_age);
+        setDesktopProbes(form, 'windows', rule);
         break;
       case 'macos':
         form.macos = true;
@@ -258,6 +473,7 @@ export const postureToForm = (
         form.macos_antivirus = rule.antivirus_required === true;
         form.macos_domain = rule.ad_domain_joined_required === true;
         setAge(form, 'macos_update_age', rule.security_update_max_age);
+        setDesktopProbes(form, 'macos', rule);
         break;
       case 'linux':
         form.linux = true;
@@ -268,12 +484,14 @@ export const postureToForm = (
         form.linux_antivirus = rule.antivirus_required === true;
         form.linux_domain = rule.ad_domain_joined_required === true;
         setAge(form, 'linux_update_age', rule.security_update_max_age);
+        setDesktopProbes(form, 'linux', rule);
         break;
       case 'ios':
         form.ios = true;
         setVersion(form, 'ios_version', rule.min_os_version, versions?.ios);
         form.ios_screen_lock = rule.screen_lock_required === true;
         form.ios_disk_encryption = rule.disk_encryption_required === true;
+        form.ios_mdm = rule.mdm_enrolled_required === true;
         break;
       case 'android':
         form.android = true;
@@ -282,6 +500,8 @@ export const postureToForm = (
         form.android_screen_lock = rule.screen_lock_required === true;
         form.android_disk_encryption = rule.disk_encryption_required === true;
         setAge(form, 'android_patch_age', rule.android_security_patch_level_max_age);
+        form.android_mdm = rule.mdm_enrolled_required === true;
+        form.android_developer_off = rule.developer_mode_disabled_required === true;
         break;
     }
   }
@@ -302,6 +522,34 @@ const version = (values: FormFields, field: VersionField) =>
 const age = (values: FormFields, field: AgeField) =>
   choiceToAge(values[`${field}_choice`], values[field]);
 
+/**
+ * The enterprise probe settings of a desktop rule. Only checks that are on are sent (the
+ * server treats a missing one as off); a server or domain only goes with its check.
+ */
+const desktopProbes = (values: FormFields, os: DesktopSystem) => {
+  const agents = [...values[`${os}_edr`]].sort();
+  const host = values[`${os}_mdm`] ? text(values[`${os}_mdm_host`]) : null;
+  const domain = values[`${os}_domain`] ? text(values[`${os}_domain_name`]) : null;
+  return {
+    ...(agents.length > 0 && { required_edr_agents: agents }),
+    ...(values[`${os}_root_ca`] && { trust_anchor_required: true }),
+    ...(values[`${os}_mdm`] && { mdm_enrolled_required: true }),
+    ...(host !== null && { mdm_server_host: host }),
+    ...(values[`${os}_client_integrity`] && { client_integrity_required: true }),
+    ...(values[`${os}_no_debugger`] && { no_debugger_required: true }),
+    ...(values[`${os}_no_forwarding`] && { ip_forwarding_disabled_required: true }),
+    ...(domain !== null && { ad_domain_name: domain }),
+  };
+};
+
+/** The watchlist to store: the typed names plus, when chosen, the remote-management tools. */
+export const watchlistFromForm = (values: FormFields): string[] => {
+  if (!values.watchlist_enabled) return [];
+  const names = splitList(values.forbidden_processes).map(canonicalProcess);
+  if (values.block_remote_tools) names.push(...REMOTE_ACCESS_TOOLS);
+  return [...new Set(names)].sort();
+};
+
 export const formToRequest = (values: FormFields): EditDevicePostureRequest => {
   const os_rules: ApiDevicePostureOsRule[] = [];
   if (values.windows) {
@@ -314,6 +562,7 @@ export const formToRequest = (values: FormFields): EditDevicePostureRequest => {
       antivirus_required: flag(values.windows_antivirus),
       ad_domain_joined_required: flag(values.windows_domain),
       windows_security_update_max_age: age(values, 'windows_update_age'),
+      ...desktopProbes(values, 'windows'),
     });
   }
   if (values.macos) {
@@ -327,6 +576,7 @@ export const formToRequest = (values: FormFields): EditDevicePostureRequest => {
       antivirus_required: flag(values.macos_antivirus),
       ad_domain_joined_required: flag(values.macos_domain),
       security_update_max_age: age(values, 'macos_update_age'),
+      ...desktopProbes(values, 'macos'),
     });
   }
   if (values.linux) {
@@ -339,6 +589,7 @@ export const formToRequest = (values: FormFields): EditDevicePostureRequest => {
       antivirus_required: flag(values.linux_antivirus),
       ad_domain_joined_required: flag(values.linux_domain),
       security_update_max_age: age(values, 'linux_update_age'),
+      ...desktopProbes(values, 'linux'),
     });
   }
   if (values.ios) {
@@ -347,6 +598,7 @@ export const formToRequest = (values: FormFields): EditDevicePostureRequest => {
       min_os_version: version(values, 'ios_version'),
       screen_lock_required: flag(values.ios_screen_lock),
       disk_encryption_required: flag(values.ios_disk_encryption),
+      ...(values.ios_mdm && { mdm_enrolled_required: true }),
     });
   }
   if (values.android) {
@@ -357,6 +609,8 @@ export const formToRequest = (values: FormFields): EditDevicePostureRequest => {
       android_security_patch_level_max_age: age(values, 'android_patch_age'),
       screen_lock_required: flag(values.android_screen_lock),
       disk_encryption_required: flag(values.android_disk_encryption),
+      ...(values.android_mdm && { mdm_enrolled_required: true }),
+      ...(values.android_developer_off && { developer_mode_disabled_required: true }),
     });
   }
   return {
@@ -365,6 +619,14 @@ export const formToRequest = (values: FormFields): EditDevicePostureRequest => {
     min_desktop_client_version: version(values, 'min_desktop_client_version'),
     min_mobile_client_version: version(values, 'min_mobile_client_version'),
     allow_prerelease_client: values.allow_prerelease_client,
+    forbidden_processes: watchlistFromForm(values),
+    trusted_root_sha256: [
+      ...new Set(
+        splitList(values.trusted_roots)
+          .map(canonicalThumbprint)
+          .filter((root): root is string => root !== null),
+      ),
+    ].sort(),
     os_rules,
   };
 };

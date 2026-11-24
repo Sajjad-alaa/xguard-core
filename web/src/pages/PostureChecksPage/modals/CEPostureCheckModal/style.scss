@@ -32,4 +32,28 @@
     font-size: 13px;
     line-height: 1.4;
   }
+
+  .probe-group {
+    display: flex;
+    flex-direction: column;
+    gap: var(--spacing-md, 12px);
+    padding-top: var(--spacing-md, 12px);
+    border-top: 1px solid var(--border-primary);
+  }
+
+  .probe-group-label {
+    margin: 0;
+    font-weight: 600;
+    font-size: 13px;
+  }
+
+  .probe-agents {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: var(--spacing-sm, 8px);
+
+    @media (width <= 640px) {
+      grid-template-columns: 1fr;
+    }
+  }
 }

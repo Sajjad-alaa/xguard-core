@@ -6,6 +6,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { m } from '../../../../paraglide/messages';
 import api from '../../../../shared/api/api';
 import type {
+  DevicePostureEdrAgent,
   DevicePostureVersionCatalog,
   DevicePostureVersionOption,
 } from '../../../../shared/api/types';
@@ -34,9 +35,30 @@ import {
   formSchema,
   formToRequest,
   MAX_AGE_DAYS,
+  MAX_FORBIDDEN_PROCESSES,
   postureToForm,
   type VersionField,
 } from './form';
+
+type DesktopSystem = 'windows' | 'macos' | 'linux';
+
+/** Agents offered when the catalog is unavailable (mirrors Core's catalog). */
+const FALLBACK_AGENTS: DevicePostureEdrAgent[] = [
+  {
+    id: 'crowdstrike_falcon',
+    label: 'CrowdStrike Falcon',
+    platforms: ['windows', 'macos', 'linux'],
+  },
+  { id: 'sentinelone', label: 'SentinelOne', platforms: ['windows', 'macos', 'linux'] },
+  {
+    id: 'defender_endpoint',
+    label: 'Microsoft Defender for Endpoint',
+    platforms: ['windows', 'macos', 'linux'],
+  },
+  { id: 'wazuh', label: 'Wazuh agent', platforms: ['windows', 'macos', 'linux'] },
+  { id: 'osquery', label: 'osquery', platforms: ['windows', 'macos', 'linux'] },
+  { id: 'clamav', label: 'ClamAV daemon', platforms: ['linux'] },
+];
 
 const modalName = ModalName.CEPostureCheck;
 
@@ -105,7 +127,12 @@ type BoolField =
   | 'ios_disk_encryption'
   | 'android_integrity'
   | 'android_screen_lock'
-  | 'android_disk_encryption';
+  | 'android_disk_encryption'
+  | 'ios_mdm'
+  | 'android_mdm'
+  | 'android_developer_off'
+  | 'block_remote_tools'
+  | `${DesktopSystem}_${'root_ca' | 'mdm' | 'client_integrity' | 'no_debugger' | 'no_forwarding'}`;
 
 const ModalContent = ({
   posture,
@@ -185,6 +212,17 @@ const ModalContent = ({
     linux_update_age_choice: s.values.linux_update_age_choice,
     android_patch_age_choice: s.values.android_patch_age_choice,
   }));
+  // Inputs that only show with their check.
+  const shown = useStore(form.store, (s) => ({
+    watchlist_enabled: s.values.watchlist_enabled,
+    windows_mdm: s.values.windows_mdm,
+    macos_mdm: s.values.macos_mdm,
+    linux_mdm: s.values.linux_mdm,
+    windows_domain: s.values.windows_domain,
+    macos_domain: s.values.macos_domain,
+    linux_domain: s.values.linux_domain,
+  }));
+  const agents = versions.probes?.edr_agents ?? FALLBACK_AGENTS;
 
   const checkbox = (name: BoolField, text: string) => (
     <form.AppField name={name}>
@@ -248,6 +286,47 @@ const ModalContent = ({
     </div>
   );
   const help = (text: string) => <p className="os-rule-help">{text}</p>;
+  /** The enterprise probes of a desktop system, below its other checks. */
+  const desktopProbes = (os: DesktopSystem, mdmLabel: string, helpText: string) => (
+    <div className="probe-group">
+      <p className="probe-group-label">{m.posture_checks_form_label_edr_agents()}</p>
+      <div className="probe-agents">
+        {agents
+          .filter((agent) => agent.platforms.includes(os))
+          .map((agent) => (
+            <form.AppField key={agent.id} name={`${os}_edr`}>
+              {(field) => <field.FormCheckbox value={agent.id} text={agent.label} />}
+            </form.AppField>
+          ))}
+      </div>
+      {shown[`${os}_domain`] && (
+        <form.AppField name={`${os}_domain_name`}>
+          {(field) => (
+            <field.FormInput
+              label={m.posture_checks_form_label_domain_name()}
+              helper={m.posture_checks_form_helper_domain_name()}
+            />
+          )}
+        </form.AppField>
+      )}
+      {checkbox(`${os}_root_ca`, m.posture_checks_condition_root_ca())}
+      {checkbox(`${os}_mdm`, mdmLabel)}
+      {shown[`${os}_mdm`] && (
+        <form.AppField name={`${os}_mdm_host`}>
+          {(field) => (
+            <field.FormInput
+              label={m.posture_checks_form_label_mdm_host()}
+              helper={m.posture_checks_form_helper_mdm_host()}
+            />
+          )}
+        </form.AppField>
+      )}
+      {checkbox(`${os}_client_integrity`, m.posture_checks_condition_client_integrity())}
+      {checkbox(`${os}_no_debugger`, m.posture_checks_condition_no_debugger())}
+      {checkbox(`${os}_no_forwarding`, m.posture_checks_condition_no_forwarding())}
+      {help(helpText)}
+    </div>
+  );
   const clientHelper = m.posture_checks_form_helper_custom_client_version();
   const osHelper = m.posture_checks_form_helper_custom_version();
   const antivirus = m.posture_checks_condition_antivirus_edr();
@@ -336,6 +415,11 @@ const ModalContent = ({
               m.posture_checks_wizard_operating_systems_condition_active_directory(),
             )}
             {ageSelect('windows_update_age', updateAge)}
+            {desktopProbes(
+              'windows',
+              m.posture_checks_condition_mdm(),
+              m.posture_checks_form_help_probes_windows(),
+            )}
           </div>
         )}
 
@@ -359,6 +443,11 @@ const ModalContent = ({
             {checkbox('macos_domain', directory)}
             {ageSelect('macos_update_age', updateAge)}
             {help(m.posture_checks_form_help_macos())}
+            {desktopProbes(
+              'macos',
+              m.posture_checks_condition_mdm(),
+              m.posture_checks_form_help_probes_macos(),
+            )}
           </div>
         )}
 
@@ -384,6 +473,11 @@ const ModalContent = ({
               m.posture_checks_form_label_linux_update_age(),
             )}
             {help(m.posture_checks_form_help_linux())}
+            {desktopProbes(
+              'linux',
+              m.posture_checks_condition_mdm_linux(),
+              m.posture_checks_form_help_probes_linux(),
+            )}
           </div>
         )}
 
@@ -404,6 +498,7 @@ const ModalContent = ({
               'ios_disk_encryption',
               m.posture_checks_condition_ios_data_protection(),
             )}
+            {checkbox('ios_mdm', m.posture_checks_condition_mdm_ios())}
             {help(m.posture_checks_form_help_ios())}
           </div>
         )}
@@ -426,10 +521,50 @@ const ModalContent = ({
               m.posture_checks_condition_android_encryption(),
             )}
             {checkbox('android_integrity', integrity)}
+            {checkbox('android_mdm', m.posture_checks_condition_mdm_android())}
+            {checkbox(
+              'android_developer_off',
+              m.posture_checks_condition_developer_off(),
+            )}
             {ageSelect('android_patch_age', m.posture_checks_form_label_patch_age())}
             {help(m.posture_checks_form_help_android())}
           </div>
         )}
+
+        <Divider spacing={ThemeSpacing.Xl} />
+        <DescriptionBlock title={m.posture_checks_form_section_enterprise()}>
+          <p>{m.posture_checks_form_section_enterprise_text()}</p>
+        </DescriptionBlock>
+        <SizedBox height={ThemeSpacing.Lg} />
+        <form.AppField name="watchlist_enabled">
+          {(field) => (
+            <field.FormToggle label={m.posture_checks_form_label_watchlist()} />
+          )}
+        </form.AppField>
+        {shown.watchlist_enabled && (
+          <div className="os-rule">
+            <form.AppField name="forbidden_processes">
+              {(field) => (
+                <field.FormTextarea
+                  label={m.posture_checks_form_label_forbidden_processes()}
+                  helper={m.posture_checks_form_helper_forbidden_processes({
+                    max: MAX_FORBIDDEN_PROCESSES,
+                  })}
+                />
+              )}
+            </form.AppField>
+            {checkbox('block_remote_tools', m.posture_checks_form_label_remote_tools())}
+          </div>
+        )}
+        <SizedBox height={ThemeSpacing.Lg} />
+        <form.AppField name="trusted_roots">
+          {(field) => (
+            <field.FormTextarea
+              label={m.posture_checks_form_label_trusted_roots()}
+              helper={m.posture_checks_form_helper_trusted_roots()}
+            />
+          )}
+        </form.AppField>
 
         <Divider spacing={ThemeSpacing.Xl} />
         <DescriptionBlock title={m.posture_checks_form_section_locations()} />
