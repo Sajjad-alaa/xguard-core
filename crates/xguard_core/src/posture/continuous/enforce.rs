@@ -8,6 +8,9 @@
 //! - `quarantine`: like `disconnect`, and the device is recorded in
 //!   `device_posture_quarantine`, which the connection paths refuse until a compliant report
 //!   lifts it.
+//! - A running forbidden process (reason [`reason::FORBIDDEN_PROCESS`]) is always at least a
+//!   `disconnect`, also where the policies only `alert` ([`enforced_action`]); the escalation
+//!   is logged as its own event.
 
 use std::net::IpAddr;
 
@@ -26,8 +29,22 @@ use crate::{
     events::{BidiRequestContext, BidiStreamEvent, BidiStreamEventType, DesktopClientMfaEvent},
     grpc::GatewayCommand,
     mfa_engine::authorize::{EventChannels, SessionDisconnectReason, disconnect_session},
-    posture::PostureFacts,
+    posture::{
+        PostureFacts,
+        evaluate::{FORBIDDEN_PROCESS_PREFIX, has_forbidden_process, reason},
+    },
 };
+
+/// The action to apply for `checks` when the location's policies choose `configured`: the
+/// one place that escalates a running forbidden process from `alert` to `disconnect`.
+#[must_use]
+pub fn enforced_action(configured: PostureAction, checks: &[String]) -> PostureAction {
+    if has_forbidden_process(checks) {
+        configured.max(PostureAction::Disconnect)
+    } else {
+        configured
+    }
+}
 
 /// The device, its user and the location, loaded only when something must be enforced.
 struct Subject {
@@ -81,6 +98,8 @@ pub struct Outcome {
     pub session_ended: bool,
     /// The device is quarantined in the location.
     pub quarantined: bool,
+    /// The action was raised to `disconnect` because a forbidden process runs.
+    pub escalated: bool,
 }
 
 /// A failing device.
@@ -107,7 +126,7 @@ pub async fn failed(
     let Some(subject) = load(pool, failure.device_id, failure.location_id).await? else {
         return Ok(Outcome {
             session_ended: true,
-            quarantined: false,
+            ..Outcome::default()
         });
     };
     let Subject {
@@ -115,10 +134,12 @@ pub async fn failed(
         user,
         location,
     } = &subject;
-    let outcome = match failure.action {
+    let action = enforced_action(failure.action, failure.checks);
+    let escalated = action != failure.action;
+    let outcome = match action {
         PostureAction::Alert => Outcome::default(),
         PostureAction::Disconnect | PostureAction::Quarantine => {
-            let quarantine = failure.action == PostureAction::Quarantine;
+            let quarantine = action == PostureAction::Quarantine;
             let mut transaction = pool.begin().await?;
             if quarantine {
                 PostureQuarantine {
@@ -167,6 +188,7 @@ pub async fn failed(
             Outcome {
                 session_ended: true,
                 quarantined: quarantine,
+                escalated,
             }
         }
     };
@@ -174,9 +196,29 @@ pub async fn failed(
         "Connected device {device} of {} no longer meets the posture policies of location \
          {location} (action: {:?}): {}",
         user.username,
-        failure.action,
+        action,
         failure.checks.join("; ")
     );
+    if failure.log && escalated {
+        let processes = failure
+            .checks
+            .iter()
+            .filter(|check| failure_is_forbidden_process(check))
+            .map(|check| check[FORBIDDEN_PROCESS_PREFIX.len()..].to_owned())
+            .collect();
+        emit(
+            channels,
+            &subject,
+            failure.ip,
+            DesktopClientMfaEvent::PostureForbiddenProcessDisconnect {
+                device: device.clone(),
+                location: location.clone(),
+                processes,
+                configured_action: failure.action,
+                hardware_key_fingerprint: failure.hardware_key_fingerprint.clone(),
+            },
+        );
+    }
     if failure.log {
         emit(
             channels,
@@ -186,7 +228,7 @@ pub async fn failed(
                 device: device.clone(),
                 location: location.clone(),
                 failed_checks: failure.checks.to_vec(),
-                action: failure.action,
+                action,
                 reports_stopped: failure.reports_stopped,
                 facts: failure.facts,
                 hardware_key_fingerprint: failure.hardware_key_fingerprint,
@@ -210,7 +252,7 @@ pub async fn restored(
     let Some(subject) = load(pool, device_id, location_id).await? else {
         return Ok(Outcome {
             session_ended: true,
-            quarantined: false,
+            ..Outcome::default()
         });
     };
     info!(
@@ -233,6 +275,10 @@ pub async fn restored(
     Ok(Outcome {
         // A quarantined device was not connected; it reconnects now.
         session_ended: lifted,
-        quarantined: false,
+        ..Outcome::default()
     })
+}
+
+fn failure_is_forbidden_process(check: &str) -> bool {
+    crate::posture::evaluate::failure_reason_code(check) == reason::FORBIDDEN_PROCESS
 }

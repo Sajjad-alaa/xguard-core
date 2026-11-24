@@ -853,6 +853,18 @@ async fn test_device_hardware_key_view_and_admin_revoke(
     .save(&pool)
     .await
     .unwrap();
+    sqlx::query(
+        "INSERT INTO vpn_client_mfa_session \
+         (token_hash, location_id, device_id, user_id, steps_snapshot, current_step, \
+          ephemeral_state, flow_kind, failed_attempts, created_at, expires_at) \
+         VALUES ('revoke-test-hash', $1, $2, $3, '{}'::jsonb, 0, NULL, 'multi_step'::vpn_mfa_flow_kind, 0, NOW(), NOW() + interval '5 minutes')",
+    )
+    .bind(location_id)
+    .bind(device.id)
+    .bind(user.id)
+    .execute(&pool)
+    .await
+    .unwrap();
 
     let spki = vec![0x30u8; 91];
     let fingerprint = "a".repeat(64);
@@ -905,6 +917,13 @@ async fn test_device_hardware_key_view_and_admin_revoke(
         .await
         .unwrap();
     assert_eq!(tokens_left, 0);
+    let mfa_sessions_left: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM vpn_client_mfa_session WHERE device_id = $1")
+            .bind(device.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(mfa_sessions_left, 0);
     let updated_device = Device::find_by_id(&pool, device.id).await.unwrap().unwrap();
     assert!(!updated_device.configured);
     let active_sessions =

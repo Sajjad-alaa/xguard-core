@@ -155,6 +155,7 @@ export const ActivityLogEventType = {
   DevicePostureCheckFailed: 'device_posture_check_failed',
   DevicePostureComplianceLost: 'device_posture_compliance_lost',
   DevicePostureComplianceRestored: 'device_posture_compliance_restored',
+  DevicePostureForbiddenProcessDisconnect: 'device_posture_forbidden_process_disconnect',
   DevicePostureQuarantineReleased: 'device_posture_quarantine_released',
   DeviceHardwareKeyRegistered: 'device_hardware_key_registered',
   DeviceHardwareKeySignatureFailed: 'device_hardware_key_signature_failed',

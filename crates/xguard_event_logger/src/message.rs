@@ -81,6 +81,7 @@ impl EventLoggerMessage {
                 | DesktopClientMfaEvent::PostureCheckPassed { location, .. }
                 | DesktopClientMfaEvent::PostureCheckFailed { location, .. }
                 | DesktopClientMfaEvent::PostureComplianceLost { location, .. }
+                | DesktopClientMfaEvent::PostureForbiddenProcessDisconnect { location, .. }
                 | DesktopClientMfaEvent::PostureComplianceRestored { location, .. } => {
                     Some(location.clone())
                 }

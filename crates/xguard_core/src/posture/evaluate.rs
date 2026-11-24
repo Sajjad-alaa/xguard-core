@@ -116,10 +116,16 @@ impl PostureResult {
     /// Whether a process on the forbidden-process watchlist is running.
     #[must_use]
     pub fn has_forbidden_process(&self) -> bool {
-        self.failures()
-            .iter()
-            .any(|failure| failure.starts_with(FORBIDDEN_PROCESS_PREFIX))
+        has_forbidden_process(self.failures())
     }
+}
+
+/// Whether any of `failures` is a running forbidden process.
+#[must_use]
+pub fn has_forbidden_process(failures: &[String]) -> bool {
+    failures
+        .iter()
+        .any(|failure| failure_reason_code(failure) == reason::FORBIDDEN_PROCESS)
 }
 
 /// Evaluates `facts` against all `policies`. `today` is used for patch-level ages.

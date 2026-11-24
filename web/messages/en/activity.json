@@ -113,6 +113,7 @@
   "activity_event_device_posture_check_failed": "Posture check failed",
   "activity_event_device_posture_compliance_lost": "Connected device stopped complying",
   "activity_event_device_posture_compliance_restored": "Connected device complies again",
+  "activity_event_device_posture_forbidden_process_disconnect": "Forbidden process: device disconnected",
   "activity_event_device_posture_quarantine_released": "Posture quarantine released",
   "activity_event_device_hardware_key_registered": "Hardware device key registered",
   "activity_event_device_hardware_key_signature_failed": "Hardware key signature failed",

@@ -518,6 +518,10 @@ pub async fn revoke_device_hardware_key(
         .bind(device_id)
         .execute(&mut *transaction)
         .await?;
+    sqlx::query("DELETE FROM vpn_client_mfa_session WHERE device_id = $1")
+        .bind(device_id)
+        .execute(&mut *transaction)
+        .await?;
     sqlx::query("UPDATE device SET configured = FALSE WHERE id = $1")
         .bind(device_id)
         .execute(&mut *transaction)

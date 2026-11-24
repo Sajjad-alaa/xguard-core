@@ -605,6 +605,17 @@ pub enum DesktopClientMfaEvent {
         facts: Option<crate::posture::PostureFacts>,
         hardware_key_fingerprint: Option<String>,
     },
+    /// Continuous posture: a forbidden process runs on a connected device of a location whose
+    /// policies only alert, so Core disconnected it anyway (always at least a disconnect).
+    PostureForbiddenProcessDisconnect {
+        device: Device<Id>,
+        location: WireguardNetwork<Id>,
+        /// The matched processes (name and, when known, path).
+        processes: Vec<String>,
+        /// The action the policies chose (`alert`).
+        configured_action: xguard_common::db::models::device_posture::PostureAction,
+        hardware_key_fingerprint: Option<String>,
+    },
     /// Continuous posture: a non-compliant device complies again.
     PostureComplianceRestored {
         device: Device<Id>,

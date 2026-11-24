@@ -16,3 +16,4 @@ mod password_reset;
 mod polling;
 mod posture;
 mod posture_continuous;
+mod posture_enforcement;

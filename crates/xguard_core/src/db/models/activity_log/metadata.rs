@@ -780,6 +780,19 @@ pub struct DevicePostureComplianceMetadata {
     pub hardware_key_fingerprint: Option<String>,
 }
 
+/// Continuous posture: a forbidden process ran on a connected device of an `alert` location,
+/// so Core disconnected it (`configured_action` is what the policies chose).
+#[derive(Serialize)]
+pub struct DevicePostureForbiddenProcessMetadata {
+    pub location: WireguardNetwork<Id>,
+    pub device: Device<Id>,
+    pub processes: Vec<String>,
+    pub configured_action: xguard_common::db::models::device_posture::PostureAction,
+    pub action: xguard_common::db::models::device_posture::PostureAction,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hardware_key_fingerprint: Option<String>,
+}
+
 /// Hardware-bound P-256 identity key registered for a device.
 #[derive(Serialize)]
 pub struct DeviceHardwareKeyRegisteredMetadata {
