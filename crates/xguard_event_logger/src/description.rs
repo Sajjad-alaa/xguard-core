@@ -385,6 +385,9 @@ pub fn get_api_event_description(event: &ApiEventType) -> Option<String> {
             "Assigned {} posture policy(ies) to location '{location_name}'",
             posture_ids.len()
         )),
+        ApiEventType::DevicePostureQuarantineReleased { device, location } => Some(format!(
+            "Released the posture quarantine of device {device} in location {location}"
+        )),
     }
 }
 

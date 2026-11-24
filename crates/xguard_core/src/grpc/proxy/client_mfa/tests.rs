@@ -1923,7 +1923,8 @@ mod posture {
         NoId,
         models::{
             device_posture::{
-                DevicePosture, DevicePostureOsRule, LocationPostures, OsType, PostureSnapshot,
+                DevicePosture, DevicePostureOsRule, LocationPostures, OsType, PostureAction,
+                PostureSnapshot,
             },
             polling_token::PollingToken,
         },
@@ -1946,6 +1947,9 @@ mod posture {
             min_desktop_client_version: Some("2.2.0".into()),
             min_mobile_client_version: None,
             allow_prerelease_client: false,
+            scan_interval: 5,
+            grace_reports: 2,
+            action: PostureAction::Disconnect,
         }
         .save(&mut conn)
         .await

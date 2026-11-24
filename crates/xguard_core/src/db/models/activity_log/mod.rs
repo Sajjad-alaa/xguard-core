@@ -169,6 +169,9 @@ pub enum EventType {
     LocationAclAllowedIpsChanged,
     DevicePostureCheckPassed,
     DevicePostureCheckFailed,
+    DevicePostureComplianceLost,
+    DevicePostureComplianceRestored,
+    DevicePostureQuarantineReleased,
     // LDAP sync events
     LdapSyncUserCreated,
     LdapSyncUserDeleted,

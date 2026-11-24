@@ -153,6 +153,9 @@ export const ActivityLogEventType = {
   LocationAclAllowedIpsChanged: 'location_acl_allowed_ips_changed',
   DevicePostureCheckPassed: 'device_posture_check_passed',
   DevicePostureCheckFailed: 'device_posture_check_failed',
+  DevicePostureComplianceLost: 'device_posture_compliance_lost',
+  DevicePostureComplianceRestored: 'device_posture_compliance_restored',
+  DevicePostureQuarantineReleased: 'device_posture_quarantine_released',
 
   LdapSyncUserCreated: 'ldap_sync_user_created',
   LdapSyncUserDeleted: 'ldap_sync_user_deleted',

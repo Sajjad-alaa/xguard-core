@@ -16,6 +16,11 @@ import {
   choiceToVersion,
   versionToChoice,
 } from './choices';
+import {
+  continuousDefaults,
+  continuousFromPosture,
+  continuousSchema,
+} from './continuous';
 
 /** A dotted version: 1 to 4 numbers, e.g. `14.5` or `10.0.22631`. */
 export const DOTTED_VERSION = /^\d{1,5}(\.\d{1,5}){0,3}$/;
@@ -105,6 +110,8 @@ export const formSchema = z
     android_disk_encryption: z.boolean(),
     android_patch_age_choice: choice,
     android_patch_age: customAge,
+    // Continuous checking (see ./continuous.ts).
+    ...continuousSchema,
   })
   .superRefine((values, ctx) => {
     for (const [field, pattern] of Object.entries(VERSION_FIELDS) as [
@@ -191,6 +198,7 @@ export const emptyForm = (): FormFields => ({
   android_disk_encryption: false,
   android_patch_age_choice: CHOICE_ANY,
   android_patch_age: null,
+  ...continuousDefaults(),
 });
 
 /** Puts a stored value into its dropdown: a catalog entry, or "custom" with the value. */
@@ -236,6 +244,7 @@ export const postureToForm = (
   );
   form.allow_prerelease_client = posture.allow_prerelease_client;
   form.locations = [...posture.locations];
+  Object.assign(form, continuousFromPosture(posture));
   for (const rule of posture.os_rules) {
     switch (rule.os_type) {
       case 'windows':
@@ -366,5 +375,8 @@ export const formToRequest = (values: FormFields): EditDevicePostureRequest => {
     min_mobile_client_version: version(values, 'min_mobile_client_version'),
     allow_prerelease_client: values.allow_prerelease_client,
     os_rules,
+    scan_interval: values.scan_interval,
+    grace_reports: values.grace_reports,
+    action: values.action,
   };
 };

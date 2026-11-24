@@ -17,7 +17,7 @@ use xguard_common::db::{
     Id,
     models::{
         Device, User, WireguardNetwork,
-        device_posture::{DevicePosture, LocationPostures, PostureSnapshot},
+        device_posture::{DevicePosture, LocationPostures, PostureQuarantine, PostureSnapshot},
     },
 };
 
@@ -210,6 +210,9 @@ pub async fn update_device_posture(
         min_desktop_client_version: policy.posture.min_desktop_client_version,
         min_mobile_client_version: policy.posture.min_mobile_client_version,
         allow_prerelease_client: policy.posture.allow_prerelease_client,
+        scan_interval: policy.posture.scan_interval,
+        grace_reports: policy.posture.grace_reports,
+        action: policy.posture.action,
     };
     posture.update(&mut transaction).await?;
     posture
@@ -308,6 +311,9 @@ pub async fn duplicate_device_posture(
         min_desktop_client_version: original.posture.min_desktop_client_version.clone(),
         min_mobile_client_version: original.posture.min_mobile_client_version.clone(),
         allow_prerelease_client: original.posture.allow_prerelease_client,
+        scan_interval: original.posture.scan_interval,
+        grace_reports: original.posture.grace_reports,
+        action: original.posture.action,
     }
     .save(&mut transaction)
     .await?;
@@ -422,6 +428,9 @@ pub struct DevicePostureView {
     pub device_name: String,
     /// `None` when the device never reported posture.
     pub snapshot: Option<PostureSnapshot>,
+    /// Locations where continuous posture quarantined the device (new connections refused
+    /// until it sends a compliant report or an admin releases it).
+    pub quarantines: Vec<PostureQuarantine>,
 }
 
 /// Get the last posture report of a device
@@ -447,14 +456,59 @@ pub async fn get_device_posture_snapshot(
         .await?
         .ok_or_else(|| WebError::ObjectNotFound(format!("device id {device_id} not found")))?;
     let snapshot = PostureSnapshot::find(&appstate.pool, device_id).await?;
+    let quarantines = PostureQuarantine::for_device(&appstate.pool, device_id).await?;
     Ok(ApiResponse::json(
         DevicePostureView {
             device_id,
             device_name: device.name,
             snapshot,
+            quarantines,
         },
         StatusCode::OK,
     ))
+}
+
+/// Release a device from a continuous posture quarantine
+///
+/// The device may connect to the location again (its posture is still checked when it
+/// connects).
+#[cfg_attr(feature = "openapi", utoipa::path(
+    delete,
+    path = "/api/v1/device/{device_id}/posture/quarantine/{location_id}",
+    tag = "device posture",
+    params(
+        ("device_id" = Id, Path, description = "Device ID"),
+        ("location_id" = Id, Path, description = "Location ID"),
+    ),
+    responses(
+        (status = 200, description = "Quarantine lifted."),
+        (status = 404, description = "The device is not quarantined there.", body = ApiErrorResponse),
+    ),
+    security(("cookie" = []), ("api_token" = []))
+))]
+pub async fn release_device_posture_quarantine(
+    _admin: AdminRole,
+    context: ApiRequestContext,
+    State(appstate): State<AppState>,
+    Path((device_id, location_id)): Path<(Id, Id)>,
+) -> ApiResult {
+    let device = Device::find_by_id(&appstate.pool, device_id)
+        .await?
+        .ok_or_else(|| WebError::ObjectNotFound(format!("device id {device_id} not found")))?;
+    let location = WireguardNetwork::find_by_id(&appstate.pool, location_id)
+        .await?
+        .ok_or_else(|| WebError::ObjectNotFound(format!("location {location_id} not found")))?;
+    if !PostureQuarantine::delete(&appstate.pool, device_id, location_id).await? {
+        return Err(WebError::ObjectNotFound(format!(
+            "device {device_id} is not quarantined in location {location_id}"
+        )));
+    }
+    info!("Released the posture quarantine of device {device} in location {location}");
+    appstate.emit_event(ApiEvent {
+        context,
+        event: Box::new(ApiEventType::DevicePostureQuarantineReleased { device, location }),
+    })?;
+    Ok(ApiResponse::new(serde_json::Value::Null, StatusCode::OK))
 }
 
 /// Get the last posture reports of a user's devices

@@ -57,6 +57,7 @@ rust-ini.workspace = true
 rustls.workspace = true
 rustls-native-certs = "0.8"
 rustls-pki-types.workspace = true
+sha2.workspace = true
 secrecy.workspace = true
 semver.workspace = true
 serde.workspace = true

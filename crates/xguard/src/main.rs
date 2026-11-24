@@ -331,6 +331,8 @@ async fn main() -> Result<(), anyhow::Error> {
     let (proxy_control_tx, proxy_control_rx) = channel::<ProxyControlMessage>(100);
     let (web_reload_tx, _web_reload_rx) = tokio::sync::broadcast::channel::<()>(8);
     let proxy_secret_key = settings.secret_key_required()?;
+    // Continuous posture: shared by every Edge connection and its deadline task.
+    let continuous_posture = Arc::new(xguard_core::posture::continuous::ContinuousPosture::new());
     let proxy_manager = ProxyManager::new(
         pool.clone(),
         ProxyTxSet::new(
@@ -340,7 +342,8 @@ async fn main() -> Result<(), anyhow::Error> {
             dirsync_tx.clone(),
             api_event_tx.clone(),
         )
-        .with_connection_events(proxy_connection_event_tx),
+        .with_connection_events(proxy_connection_event_tx)
+        .with_continuous_posture(Arc::clone(&continuous_posture)),
         Arc::clone(&incompatible_components),
         proxy_control_rx,
         proxy_secret_key,
@@ -423,6 +426,13 @@ async fn main() -> Result<(), anyhow::Error> {
             gateway_tx.clone(),
             bidi_event_tx.clone()
         ) => bail!("Posture re-evaluation worker returned early"),
+        () = continuous_posture.run(
+            pool.clone(),
+            xguard_core::mfa_engine::authorize::EventChannels::new(
+                gateway_tx.clone(),
+                bidi_event_tx.clone()
+            )
+        ) => bail!("Continuous posture deadline task returned early"),
         () = xguard_core::dirsync::worker::run_worker(
             pool.clone(),
             dirsync_tx.clone(),

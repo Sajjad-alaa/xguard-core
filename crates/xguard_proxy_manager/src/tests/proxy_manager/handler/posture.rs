@@ -33,6 +33,9 @@ async fn require_disk_encryption(pool: &sqlx::PgPool, location_id: i64) {
         min_desktop_client_version: None,
         min_mobile_client_version: None,
         allow_prerelease_client: false,
+        scan_interval: 5,
+        grace_reports: 2,
+        action: xguard_common::db::models::device_posture::PostureAction::Disconnect,
     }
     .save(&mut conn)
     .await

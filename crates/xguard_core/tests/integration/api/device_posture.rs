@@ -6,7 +6,7 @@ use xguard_common::{
         Id,
         models::{
             Device, DeviceType,
-            device_posture::{LocationPostures, PostureSnapshot},
+            device_posture::{LocationPostures, PostureAction, PostureQuarantine, PostureSnapshot},
         },
     },
     gateway_event::GatewayCommand,
@@ -494,4 +494,172 @@ async fn test_device_posture_snapshot_view(_: PgPoolOptions, options: PgConnectO
         .send()
         .await;
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[sqlx::test]
+async fn test_device_posture_continuous_settings_and_quarantine(
+    _: PgPoolOptions,
+    options: PgConnectOptions,
+) {
+    let pool = setup_pool(options).await;
+    let (mut client, _state) = make_test_client(pool.clone()).await;
+    authenticate_admin(&mut client).await;
+
+    // Defaults when left out: every 5 minutes, 2 missed reports, disconnect.
+    let response = client
+        .post("/api/v1/device-posture")
+        .json(&policy("Defaults"))
+        .send()
+        .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let created: Value = response.json().await;
+    assert_eq!(created["scan_interval"], 5);
+    assert_eq!(created["grace_reports"], 2);
+    assert_eq!(created["action"], "disconnect");
+
+    // Set, read back and audited.
+    let mut body = policy("Strict");
+    body["scan_interval"] = json!(1);
+    body["grace_reports"] = json!(3);
+    body["action"] = json!("quarantine");
+    let response = client
+        .post("/api/v1/device-posture")
+        .json(&body)
+        .send()
+        .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let strict: Value = response.json().await;
+    let id = strict["id"].as_i64().unwrap();
+    let response = client
+        .get(format!("/api/v1/device-posture/{id}"))
+        .send()
+        .await;
+    let read: Value = response.json().await;
+    assert_eq!(read["scan_interval"], 1);
+    assert_eq!(read["grace_reports"], 3);
+    assert_eq!(read["action"], "quarantine");
+    client.drain_all_events();
+    body["action"] = json!("alert");
+    let response = client
+        .put(format!("/api/v1/device-posture/{id}"))
+        .json(&body)
+        .send()
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let events = client.drain_all_events();
+    assert!(matches!(
+        &events[..],
+        [(ApiEventType::DevicePostureUpdated { before, after }, _, _)]
+            if before.action == PostureAction::Quarantine && after.action == PostureAction::Alert
+    ));
+    // Duplicates keep the settings.
+    let response = client
+        .post(format!("/api/v1/device-posture/{id}/duplicate"))
+        .send()
+        .await;
+    let copy: Value = response.json().await;
+    assert_eq!(copy["scan_interval"], 1);
+    assert_eq!(copy["action"], "alert");
+
+    // Invalid values are refused.
+    for (field, value) in [
+        ("scan_interval", json!(2)),
+        ("scan_interval", json!(60)),
+        ("grace_reports", json!(0)),
+        ("grace_reports", json!(11)),
+    ] {
+        let mut invalid = policy("Invalid");
+        invalid[field] = value.clone();
+        let response = client
+            .post("/api/v1/device-posture")
+            .json(&invalid)
+            .send()
+            .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_REQUEST,
+            "{field} {value}"
+        );
+    }
+    let mut invalid = policy("Invalid");
+    invalid["action"] = json!("reboot");
+    let response = client
+        .post("/api/v1/device-posture")
+        .json(&invalid)
+        .send()
+        .await;
+    assert!(response.status().is_client_error());
+    // The database refuses them as well.
+    assert!(
+        sqlx::query("UPDATE device_posture SET scan_interval = 7")
+            .execute(&pool)
+            .await
+            .is_err()
+    );
+
+    // Quarantine: shown in the device view, released by an admin (audited).
+    let response = make_network(&client, "quarantine-net").await;
+    let location: Value = response.json().await;
+    let location_id = location["id"].as_i64().unwrap();
+    let user = get_db_user(&pool, "hpotter").await;
+    let device = Device::new(
+        "laptop".into(),
+        "kQRWxvJkSRvfxxpDEkPYRnimpvX1ZqmBzmxeocBpi14=".into(),
+        user.id,
+        DeviceType::User,
+        None,
+        true,
+    )
+    .save(&pool)
+    .await
+    .unwrap();
+    PostureQuarantine {
+        device_id: device.id,
+        location_id,
+        since: chrono::Utc::now().naive_utc(),
+        failed_checks: vec!["firewall is required".into()],
+    }
+    .upsert(&pool)
+    .await
+    .unwrap();
+    let view: Value = client
+        .get(format!("/api/v1/device/{}/posture", device.id))
+        .send()
+        .await
+        .json()
+        .await;
+    assert_eq!(view["quarantines"][0]["location_id"], location_id);
+    assert_eq!(
+        view["quarantines"][0]["failed_checks"],
+        json!(["firewall is required"])
+    );
+    client.drain_all_events();
+    let path = format!(
+        "/api/v1/device/{}/posture/quarantine/{location_id}",
+        device.id
+    );
+    client.login_user("hpotter", "pass123").await;
+    assert_eq!(
+        client.delete(&path).send().await.status(),
+        StatusCode::FORBIDDEN
+    );
+    authenticate_admin(&mut client).await;
+    client.drain_all_events();
+    assert_eq!(client.delete(&path).send().await.status(), StatusCode::OK);
+    let events = client.drain_all_events();
+    assert!(matches!(
+        &events[..],
+        [(ApiEventType::DevicePostureQuarantineReleased { device: released, .. }, _, _)]
+            if released.id == device.id
+    ));
+    assert!(
+        PostureQuarantine::find(&pool, device.id, location_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        client.delete(&path).send().await.status(),
+        StatusCode::NOT_FOUND
+    );
 }

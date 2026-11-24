@@ -107,14 +107,13 @@ use crate::{
             webauthn_init, webauthn_start,
         },
         client_settings::{get_client_settings, patch_client_settings},
-        radius::{get_radius_settings, test_radius_settings, update_radius_settings},
         component_setup::{adopt_gateway, setup_gateway_tls_stream},
         core_certs::{get_ca, get_certs, set_external_url_settings, set_internal_url_settings},
         device_posture::{
             create_device_posture, delete_device_posture, device_posture_versions,
             duplicate_device_posture, get_device_posture, get_device_posture_snapshot,
-            list_device_postures, list_user_device_postures, set_device_posture_locations,
-            update_device_posture,
+            list_device_postures, list_user_device_postures, release_device_posture_quarantine,
+            set_device_posture_locations, update_device_posture,
         },
         directory::{preview_directory_sync, sync_directory, test_directory},
         dirsync::{
@@ -148,6 +147,7 @@ use crate::{
         },
         provisioning::create_provisioning_file,
         proxy::{delete_proxy, proxy_details, proxy_list, update_proxy},
+        radius::{get_radius_settings, test_radius_settings, update_radius_settings},
         resource_display::get_locations_display,
         settings::{
             get_settings, get_settings_essentials, patch_settings, set_default_branding,
@@ -620,6 +620,10 @@ pub fn build_webapp(
             .route(
                 "/device/{device_id}/posture",
                 get(get_device_posture_snapshot),
+            )
+            .route(
+                "/device/{device_id}/posture/quarantine/{location_id}",
+                delete(release_device_posture_quarantine),
             )
             .route(
                 "/user/{username}/device-posture",

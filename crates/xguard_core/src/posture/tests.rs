@@ -2,7 +2,7 @@
 
 use chrono::NaiveDate;
 use xguard_common::db::models::device_posture::{
-    DevicePosture, DevicePostureOsRule, DevicePostureWithRules, OsType,
+    DevicePosture, DevicePostureOsRule, DevicePostureWithRules, OsType, PostureAction,
 };
 
 use super::{PostureFacts, PostureResult, evaluate};
@@ -20,6 +20,9 @@ fn policy(name: &str, rules: Vec<DevicePostureOsRule>) -> DevicePostureWithRules
             min_desktop_client_version: None,
             min_mobile_client_version: None,
             allow_prerelease_client: false,
+            scan_interval: 5,
+            grace_reports: 2,
+            action: PostureAction::Disconnect,
         },
         os_rules: rules,
         locations: vec![1],

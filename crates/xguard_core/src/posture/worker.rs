@@ -29,8 +29,10 @@ use crate::{
 
 static QUEUE: OnceLock<UnboundedSender<Id>> = OnceLock::new();
 
-/// Queues re-evaluation of the given locations. Does nothing before the worker runs.
+/// Queues re-evaluation of the given locations (does nothing before the worker runs), and asks
+/// every connected device for full facts in its next continuous report.
 pub fn policies_changed<I: IntoIterator<Item = Id>>(locations: I) {
+    super::continuous::request_full_reports();
     if let Some(queue) = QUEUE.get() {
         for location in locations {
             if queue.send(location).is_err() {

@@ -760,6 +760,29 @@ pub struct DevicePostureCheckMetadata {
     pub failed_checks: Vec<String>,
 }
 
+/// Continuous posture: a connected device's compliance changed. `action` is what Core did
+/// (`alert`, `disconnect` or `quarantine`); it is absent when the device complies again.
+#[derive(Serialize)]
+pub struct DevicePostureComplianceMetadata {
+    pub location: WireguardNetwork<Id>,
+    pub device: Device<Id>,
+    pub compliant: bool,
+    pub failed_checks: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action: Option<xguard_common::db::models::device_posture::PostureAction>,
+    pub reports_stopped: bool,
+    pub quarantine_lifted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub facts: Option<crate::posture::PostureFacts>,
+}
+
+/// An admin lifted a device's continuous-posture quarantine in a location.
+#[derive(Serialize)]
+pub struct DevicePostureQuarantineMetadata {
+    pub location: WireguardNetwork<Id>,
+    pub device: Device<Id>,
+}
+
 #[derive(Serialize)]
 pub struct SmtpOAuthConnectedMetadata {
     pub provider: String,

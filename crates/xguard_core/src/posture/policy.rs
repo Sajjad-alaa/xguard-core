@@ -7,7 +7,9 @@ use xguard_common::{
     db::{
         Id, NoId,
         models::device_posture::{
-            DevicePosture, DevicePostureOsRule, DevicePostureWithRules, OsType,
+            DEFAULT_POSTURE_GRACE_REPORTS, DEFAULT_POSTURE_SCAN_INTERVAL, DevicePosture,
+            DevicePostureOsRule, DevicePostureWithRules, MAX_POSTURE_GRACE_REPORTS, OsType,
+            POSTURE_SCAN_INTERVALS, PostureAction,
         },
     },
     names::is_safe_name,
@@ -152,6 +154,12 @@ pub struct ApiDevicePosture {
     pub os_rules: Vec<ApiOsRule>,
     /// IDs of the locations this policy is attached to.
     pub locations: Vec<Id>,
+    /// Continuous checking: minutes between scans of a connected device (1, 5 or 15).
+    pub scan_interval: i32,
+    /// Continuous checking: consecutive reports a connected device may miss (1-10).
+    pub grace_reports: i32,
+    /// Continuous checking: what happens when a connected device stops complying.
+    pub action: PostureAction,
 }
 
 /// Body for creating or updating a posture policy.
@@ -169,6 +177,41 @@ pub struct EditDevicePosture {
     pub allow_prerelease_client: bool,
     #[serde(default)]
     pub os_rules: Vec<ApiOsRule>,
+    /// Continuous checking: minutes between scans (1, 5 or 15; default 5).
+    #[serde(default = "default_scan_interval")]
+    pub scan_interval: i32,
+    /// Continuous checking: consecutive reports a device may miss (1-10; default 2).
+    #[serde(default = "default_grace_reports")]
+    pub grace_reports: i32,
+    /// Continuous checking: `alert`, `disconnect` (default) or `quarantine`.
+    #[serde(default)]
+    pub action: PostureAction,
+}
+
+const fn default_scan_interval() -> i32 {
+    DEFAULT_POSTURE_SCAN_INTERVAL
+}
+
+const fn default_grace_reports() -> i32 {
+    DEFAULT_POSTURE_GRACE_REPORTS
+}
+
+fn validate_scan_interval(minutes: i32) -> Result<i32, PolicyError> {
+    if POSTURE_SCAN_INTERVALS.contains(&minutes) {
+        Ok(minutes)
+    } else {
+        Err(invalid("The scan interval must be 1, 5 or 15 minutes."))
+    }
+}
+
+fn validate_grace_reports(reports: i32) -> Result<i32, PolicyError> {
+    if (1..=MAX_POSTURE_GRACE_REPORTS).contains(&reports) {
+        Ok(reports)
+    } else {
+        Err(invalid(format!(
+            "The number of missed reports must be between 1 and {MAX_POSTURE_GRACE_REPORTS}."
+        )))
+    }
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -452,6 +495,9 @@ impl EditDevicePosture {
                     "The minimum mobile client version",
                 )?,
                 allow_prerelease_client: self.allow_prerelease_client,
+                scan_interval: validate_scan_interval(self.scan_interval)?,
+                grace_reports: validate_grace_reports(self.grace_reports)?,
+                action: self.action,
             },
             os_rules,
         })
@@ -474,6 +520,9 @@ impl From<DevicePostureWithRules> for ApiDevicePosture {
             allow_prerelease_client: posture.allow_prerelease_client,
             os_rules: os_rules.iter().map(ApiOsRule::from_db_rule).collect(),
             locations,
+            scan_interval: posture.scan_interval,
+            grace_reports: posture.grace_reports,
+            action: posture.action,
         }
     }
 }
@@ -741,6 +790,57 @@ mod tests {
         let json = serde_json::to_value(&catalog).unwrap();
         assert_eq!(json["desktop_client"][2]["value"], "2.3.1");
         assert_eq!(json["mobile_client"][0]["label"], "2.2.0");
+    }
+
+    #[test]
+    fn continuous_settings_are_validated() {
+        let parse = |extra: serde_json::Value| {
+            let mut body = json!({"name": "Laptops"});
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            serde_json::from_value::<EditDevicePosture>(body)
+        };
+        // Defaults: every 5 minutes, 2 missed reports, disconnect.
+        let policy = parse(json!({})).unwrap().validate().unwrap();
+        assert_eq!(policy.posture.scan_interval, 5);
+        assert_eq!(policy.posture.grace_reports, 2);
+        assert_eq!(policy.posture.action, PostureAction::Disconnect);
+
+        let policy =
+            parse(json!({"scan_interval": 1, "grace_reports": 10, "action": "quarantine"}))
+                .unwrap()
+                .validate()
+                .unwrap();
+        assert_eq!(policy.posture.scan_interval, 1);
+        assert_eq!(policy.posture.grace_reports, 10);
+        assert_eq!(policy.posture.action, PostureAction::Quarantine);
+        let policy = parse(json!({"scan_interval": 15, "action": "alert"}))
+            .unwrap()
+            .validate()
+            .unwrap();
+        assert_eq!(policy.posture.action, PostureAction::Alert);
+
+        for interval in [0, 2, 10, 60, -5] {
+            assert!(
+                parse(json!({"scan_interval": interval}))
+                    .unwrap()
+                    .validate()
+                    .is_err(),
+                "{interval}"
+            );
+        }
+        for grace in [0, 11, -1] {
+            assert!(
+                parse(json!({"grace_reports": grace}))
+                    .unwrap()
+                    .validate()
+                    .is_err(),
+                "{grace}"
+            );
+        }
+        assert!(parse(json!({"action": "reboot"})).is_err());
+        assert!(parse(json!({"scan_interval": "5"})).is_err());
     }
 
     #[test]

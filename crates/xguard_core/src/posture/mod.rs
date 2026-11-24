@@ -14,10 +14,14 @@
 //!   affected locations against the stored snapshots and disconnects devices that no longer
 //!   comply.
 //!
+//! - While connected, devices report their posture every scan interval ([`continuous`]); Core
+//!   acts (alert, disconnect, quarantine) when they stop complying or stop reporting.
+//!
 //! Posture facts are an attestation by the client, not proof. A modified client can report
 //! anything; posture checks keep honest-but-misconfigured devices out, they do not stop an
 //! attacker who controls the device.
 
+pub mod continuous;
 pub mod evaluate;
 pub mod facts;
 pub mod policy;
@@ -107,6 +111,10 @@ pub async fn commit_and_check_facts(
         return Ok(None);
     }
     let facts = PostureFacts::from_json(facts_json);
+    if let Some(result) = continuous::quarantine_failure(&mut *conn, device_id, location_id).await?
+    {
+        return Ok(Some(PostureCheck { result, facts }));
+    }
     let now = Utc::now();
     if now.naive_utc() - reported_at > SNAPSHOT_MAX_AGE {
         return Ok(Some(PostureCheck {
@@ -143,6 +151,12 @@ pub async fn check_connection(
         return Ok(None);
     }
     let facts = reported.map(PostureFacts::from_proto);
+    if let Some(result) = continuous::quarantine_failure(&mut *conn, device_id, location_id).await?
+    {
+        // Quarantined: refused whatever the facts say, and the stored snapshot (the last
+        // continuous report) is kept.
+        return Ok(Some(PostureCheck { result, facts }));
+    }
     let now = Utc::now();
     let result = evaluate(&policies, facts.as_ref(), now.date_naive());
     save_snapshot(
@@ -169,6 +183,10 @@ pub async fn check_stored_snapshot(
     let policies = DevicePosture::find_for_location(&mut *conn, location_id).await?;
     if policies.is_empty() {
         return Ok(PostureResult::Pass);
+    }
+    if let Some(result) = continuous::quarantine_failure(&mut *conn, device_id, location_id).await?
+    {
+        return Ok(result);
     }
     let now = Utc::now();
     let Some(snapshot) = PostureSnapshot::find(&mut *conn, device_id).await? else {

@@ -430,6 +430,10 @@ pub(crate) struct HandlerTestContext {
     pub(crate) connection_events_rx: mpsc::UnboundedReceiver<ProxyConnectionEvent>,
     pub(crate) mock_proxy: Option<MockProxyHarness>,
     remote_mfa_responses: RemoteAuthWaiters,
+    /// The continuous posture state the handler uses, and channels into the same receivers,
+    /// so tests can drive its deadline task.
+    pub(crate) continuous: Arc<xguard_core::posture::continuous::ContinuousPosture>,
+    pub(crate) channels: xguard_core::mfa_engine::authorize::EventChannels,
     handler_task: Option<JoinHandle<Result<(), crate::error::ProxyError>>>,
     /// Keep-alive handle: holds the sender so the handler's shutdown receiver
     /// does not see a premature cancellation.
@@ -465,8 +469,14 @@ impl HandlerTestContext {
         let (dirsync_tx, _dirsync_rx) = mpsc::unbounded_channel();
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let (connection_events_tx, connection_events_rx) = mpsc::unbounded_channel();
+        let continuous = Arc::new(xguard_core::posture::continuous::ContinuousPosture::new());
+        let channels = xguard_core::mfa_engine::authorize::EventChannels::new(
+            gateway_tx.clone(),
+            bidi_events_tx.clone(),
+        );
         let tx_set = ProxyTxSet::new(gateway_tx, bidi_events_tx, ldap_tx, dirsync_tx, event_tx)
-            .with_connection_events(connection_events_tx);
+            .with_connection_events(connection_events_tx)
+            .with_continuous_posture(Arc::clone(&continuous));
 
         let (_, certs_rx) = watch::channel(Arc::new(HashMap::new()));
         let incompatible_components = Arc::new(std::sync::RwLock::new(
@@ -513,6 +523,8 @@ impl HandlerTestContext {
             connection_events_rx,
             mock_proxy: Some(mock_proxy),
             remote_mfa_responses,
+            continuous,
+            channels,
             handler_task: Some(handler_task),
             _shutdown_tx: Some(shutdown_tx),
         }

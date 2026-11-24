@@ -36,10 +36,11 @@ use xguard_proto::{
         MfaFlowRemoteResponse, MfaFlowStartAccepted, MfaFlowStartRejected, MfaFlowStartRequest,
         MfaFlowStartResponse, MfaFlowStepFinishRequest, MfaFlowStepFinishResponse,
         MfaFlowStepStartRequest, MfaFlowStepStartResponse, MfaMethod, MfaRadiusChallenge,
-        MfaRemoteRejectionReason,
-        MfaSignatureChallenge, MfaStartRejectionReason, MfaStepRejection, MfaStepResult,
-        MfaStepStarted, PostureConnectRequest, PostureConnectResponse, mfa_flow_remote_response,
-        mfa_flow_start_response, mfa_flow_step_finish_request, mfa_step_result, mfa_step_started,
+        MfaRemoteRejectionReason, MfaSignatureChallenge, MfaStartRejectionReason, MfaStepRejection,
+        MfaStepResult, MfaStepStarted, PostureChallenge, PostureChallengeRequest,
+        PostureConnectRequest, PostureConnectResponse, PostureReportRequest, PostureReportResponse,
+        mfa_flow_remote_response, mfa_flow_start_response, mfa_flow_step_finish_request,
+        mfa_step_result, mfa_step_started,
     },
     posture_rejected_status,
     proxy::{
@@ -68,7 +69,7 @@ use crate::{
         oidc::OidcMfaError,
         types::{FinishOutcome, LegacyFinishOutcome, LegacyStartOutcome, MultiStepStartOutcome},
     },
-    posture::{self, PostureCheck, PostureResult},
+    posture::{self, PostureCheck, PostureResult, continuous::ContinuousPosture},
     sso::{constant_time_eq, edge::VpnMfaTarget, flow::Identity},
 };
 
@@ -116,6 +117,8 @@ pub struct ClientMfaServer {
     channels: EventChannels,
     remote_mfa_responses: RemoteAuthWaiters,
     engine: MfaEngine,
+    /// Continuous posture state, shared by every Edge connection.
+    continuous: Arc<ContinuousPosture>,
 }
 
 /// Acquire a pooled connection, mapping a pool error to an internal status.
@@ -485,7 +488,37 @@ impl ClientMfaServer {
             channels: EventChannels::new(gateway_tx, bidi_event_tx),
             remote_mfa_responses,
             engine,
+            continuous: Arc::new(ContinuousPosture::new()),
         }
+    }
+
+    /// Shares the continuous posture state of the process (one for all Edge connections).
+    #[must_use]
+    pub fn with_continuous_posture(mut self, continuous: Arc<ContinuousPosture>) -> Self {
+        self.continuous = continuous;
+        self
+    }
+
+    /// Continuous posture: issues a scan schedule and nonce to a connected device.
+    #[instrument(skip_all)]
+    pub async fn posture_challenge(
+        &self,
+        request: PostureChallengeRequest,
+    ) -> Result<PostureChallenge, Status> {
+        self.continuous.challenge(&self.pool, &request).await
+    }
+
+    /// Continuous posture: handles a device's posture report.
+    #[instrument(skip_all)]
+    pub async fn posture_report(
+        &self,
+        request: PostureReportRequest,
+        info: Option<proxy::DeviceInfo>,
+    ) -> Result<PostureReportResponse, Status> {
+        let ip = parse_client_ip_agent(&info).ok().map(|(ip, _)| ip);
+        self.continuous
+            .report(&self.pool, &self.channels, request, ip)
+            .await
     }
 
     pub(crate) fn emit_event(&self, event: BidiStreamEvent) -> Result<(), ClientMfaServerError> {
@@ -782,7 +815,9 @@ impl ClientMfaServer {
 
         // Fail fast, before the user is asked for a code, without mutating posture snapshots or
         // revoking existing sessions before MFA proves identity.
-        let posture_facts = self.evaluate_start_posture(&location, posture).await?;
+        let posture_facts = self
+            .evaluate_start_posture(&location, &device, posture)
+            .await?;
 
         user.verify_mfa_state(&self.pool).await.map_err(|err| {
             error!(
@@ -804,6 +839,7 @@ impl ClientMfaServer {
     async fn evaluate_start_posture(
         &self,
         location: &WireguardNetwork<Id>,
+        device: &Device<Id>,
         posture: Option<&DevicePostureFacts>,
     ) -> Result<Option<serde_json::Value>, Status> {
         let mut conn = self.acquire_conn().await?;
@@ -816,6 +852,17 @@ impl ClientMfaServer {
         else {
             return Ok(None);
         };
+        if let Some(PostureResult::Fail(failed_checks)) =
+            posture::continuous::quarantine_failure(&mut *conn, device.id, location.id)
+                .await
+                .map_err(|err| {
+                    error!("Failed to check the posture quarantine of {device}: {err}");
+                    Status::internal("unexpected error")
+                })?
+        {
+            info!("Refusing MFA start of quarantined device {device} in {location}");
+            return Err(posture_rejected_status(&failed_checks));
+        }
         match check.result {
             PostureResult::Pass => Ok(check.facts.map(|facts| facts.to_json())),
             PostureResult::Fail(failed_checks) => Err(posture_rejected_status(&failed_checks)),
