@@ -487,6 +487,16 @@ impl MfaEngine {
                 })?;
                 (result, None, false)
             };
+        let hwkey = xguard_common::db::models::device_hardware_key::DeviceHardwareKey::find_by_device(
+            &mut *transaction,
+            ctx.device.id,
+        )
+        .await
+        .map_err(|err| {
+            error!("Failed to load hardware key for {}: {err}", ctx.device);
+            FinishCoreError::Internal
+        })?;
+        let hwkey_fp = hwkey.filter(|k| k.is_active()).map(|k| k.fingerprint);
         let posture_event = match posture_result {
             crate::posture::PostureResult::Pass => emit_passed.then(|| BidiStreamEvent {
                 context: context.clone(),
@@ -495,6 +505,7 @@ impl MfaEngine {
                         device: ctx.device.clone(),
                         location: ctx.location.clone(),
                         facts: posture_facts,
+                        hardware_key_fingerprint: hwkey_fp.clone(),
                     },
                 )),
             }),
@@ -571,6 +582,7 @@ impl MfaEngine {
                             location: ctx.location.clone(),
                             facts: posture_facts,
                             failed_checks: failed_checks.clone(),
+                            hardware_key_fingerprint: hwkey_fp,
                         },
                     )),
                 });

@@ -227,6 +227,7 @@ Errors are returned as a JSON object with a `msg` field and, for some of them, a
         device_posture::get_device_posture_snapshot,
         device_posture::release_device_posture_quarantine,
         device_posture::list_user_device_postures,
+        device_posture::revoke_device_hardware_key,
         // settings
         settings::get_settings,
         settings::patch_settings,
@@ -332,6 +333,9 @@ Errors are returned as a JSON object with a `msg` field and, for some of them, a
             xguard_common::db::models::device_posture::PostureAction,
             xguard_common::db::models::device_posture::PostureQuarantine,
             device_posture::AssignLocations, device_posture::DevicePostureView,
+            xguard_common::db::models::device_hardware_key::DeviceHardwareKeyView,
+            xguard_common::db::models::device_hardware_key::HardwareKeyBacking,
+            xguard_common::db::models::device_hardware_key::HardwareKeyAttestationStatus,
             crate::mail::xoauth2::Provider, crate::mail::xoauth2::StartRequest,
             mail::SmtpOAuthStartResponse, mail::SmtpOAuthCallbackRequest,
             mail::SmtpOAuthCallbackResponse

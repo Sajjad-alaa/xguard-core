@@ -2,9 +2,10 @@ use std::{
     collections::{HashMap, HashSet, hash_map::Entry},
     net::IpAddr,
     sync::{Arc, Mutex, RwLock},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
+use chrono::Utc;
 use sqlx::{PgPool, Postgres, pool::PoolConnection};
 use tokio::{
     sync::{mpsc::UnboundedSender, oneshot},
@@ -17,6 +18,9 @@ use xguard_common::{
         models::{
             Device, ThrottleScope, User, WireguardNetwork,
             device::WireguardNetworkDevice,
+            device_hardware_key::{
+                DeviceHardwareKey, HardwareKeyAttestationStatus, HardwareKeyBacking,
+            },
             mfa_flow::{MfaFlow, MfaFlowStep},
             polling_token::polling_token_digest,
             vpn_client_mfa_session::{VpnClientMfaSession, VpnMfaFlowKind, hash_token},
@@ -30,19 +34,23 @@ use xguard_common::{
 use xguard_proto::{
     client_types::{
         ClientMfaFinishRequest, ClientMfaFinishResponse, ClientMfaStartRequest,
-        ClientMfaStartResponse, DevicePostureFacts, MfaAdvanced, MfaAwaitingExternal,
-        MfaBiometricSignature, MfaCodeCredential, MfaCompleted, MfaFido2Assertion,
-        MfaFido2Challenge, MfaFlowApproveRequest, MfaFlowRemoteRejected, MfaFlowRemoteRequest,
-        MfaFlowRemoteResponse, MfaFlowStartAccepted, MfaFlowStartRejected, MfaFlowStartRequest,
-        MfaFlowStartResponse, MfaFlowStepFinishRequest, MfaFlowStepFinishResponse,
-        MfaFlowStepStartRequest, MfaFlowStepStartResponse, MfaMethod, MfaRadiusChallenge,
-        MfaRemoteRejectionReason, MfaSignatureChallenge, MfaStartRejectionReason, MfaStepRejection,
-        MfaStepResult, MfaStepStarted, PostureChallenge, PostureChallengeRequest,
-        PostureConnectRequest, PostureConnectResponse, PostureReportRequest, PostureReportResponse,
-        mfa_flow_remote_response, mfa_flow_start_response, mfa_flow_step_finish_request,
-        mfa_step_result, mfa_step_started,
+        ClientMfaStartResponse, DeviceKeyChallengeRequest, DeviceKeyChallengeResponse,
+        DeviceKeyRegisterRequest, DeviceKeyRegisterResponse, DevicePostureFacts,
+        HardwareKeyAttestationStatus as ProtoHardwareKeyAttestationStatus,
+        HardwareKeyBacking as ProtoHardwareKeyBacking, HardwareKeySignature, MfaAdvanced,
+        MfaAwaitingExternal, MfaBiometricSignature, MfaCodeCredential, MfaCompleted,
+        MfaFido2Assertion, MfaFido2Challenge, MfaFlowApproveRequest, MfaFlowRemoteRejected,
+        MfaFlowRemoteRequest, MfaFlowRemoteResponse, MfaFlowStartAccepted, MfaFlowStartRejected,
+        MfaFlowStartRequest, MfaFlowStartResponse, MfaFlowStepFinishRequest,
+        MfaFlowStepFinishResponse, MfaFlowStepStartRequest, MfaFlowStepStartResponse, MfaMethod,
+        MfaRadiusChallenge, MfaRemoteRejectionReason, MfaSignatureChallenge,
+        MfaStartRejectionReason, MfaStepRejection, MfaStepResult, MfaStepStarted,
+        PostureChallenge, PostureChallengeRequest, PostureConnectRequest, PostureConnectResponse,
+        PostureReportRequest, PostureReportResponse, mfa_flow_remote_response,
+        mfa_flow_start_response, mfa_flow_step_finish_request, mfa_step_result, mfa_step_started,
     },
-    posture_rejected_status,
+    device_key_already_registered_status, device_revoked_status, posture_rejected_status,
+    posture_signature_invalid_status,
     proxy::{
         self, AwaitRemoteMfaFinishRequest, AwaitRemoteMfaFinishResponse,
         ClientMfaTokenValidationRequest, ClientMfaTokenValidationResponse, CoreError,
@@ -69,7 +77,7 @@ use crate::{
         oidc::OidcMfaError,
         types::{FinishOutcome, LegacyFinishOutcome, LegacyStartOutcome, MultiStepStartOutcome},
     },
-    posture::{self, PostureCheck, PostureResult, continuous::ContinuousPosture},
+    posture::{self, PostureCheck, PostureResult, continuous::ContinuousPosture, hwkey},
     sso::{constant_time_eq, edge::VpnMfaTarget, flow::Identity},
 };
 
@@ -570,6 +578,7 @@ impl ClientMfaServer {
                 request.location_id,
                 &request.pubkey,
                 request.posture.as_ref(),
+                request.hardware_signature.as_ref(),
                 info,
             )
             .await?;
@@ -622,6 +631,7 @@ impl ClientMfaServer {
                 request.location_id,
                 &request.pubkey,
                 request.posture.as_ref(),
+                request.hardware_signature.as_ref(),
                 info,
             )
             .await?;
@@ -753,6 +763,7 @@ impl ClientMfaServer {
         location_id: Id,
         pubkey: &str,
         posture: Option<&DevicePostureFacts>,
+        hardware_signature: Option<&HardwareKeySignature>,
         info: Option<proxy::DeviceInfo>,
     ) -> Result<ClientMfaStartContext, Status> {
         let location = WireguardNetwork::find_by_id(&self.pool, location_id)
@@ -813,10 +824,22 @@ impl ClientMfaServer {
             return Err(Status::from(InitiateError::TooManyRequests));
         }
 
+        let hwkey = self
+            .verify_connect_or_mfa_hwkey(
+                &device,
+                &user,
+                Some(&location),
+                Some(ip),
+                hardware_signature,
+                posture,
+                true,
+            )
+            .await?;
+
         // Fail fast, before the user is asked for a code, without mutating posture snapshots or
         // revoking existing sessions before MFA proves identity.
         let posture_facts = self
-            .evaluate_start_posture(&location, &device, posture)
+            .evaluate_start_posture(&location, &device, posture, hwkey.as_ref())
             .await?;
 
         user.verify_mfa_state(&self.pool).await.map_err(|err| {
@@ -841,14 +864,16 @@ impl ClientMfaServer {
         location: &WireguardNetwork<Id>,
         device: &Device<Id>,
         posture: Option<&DevicePostureFacts>,
+        hwkey: Option<&DeviceHardwareKey>,
     ) -> Result<Option<serde_json::Value>, Status> {
         let mut conn = self.acquire_conn().await?;
-        let Some(check) = posture::evaluate_connection(&mut conn, location.id, posture)
-            .await
-            .map_err(|err| {
-                error!("Failed to evaluate posture for {location}: {err}");
-                Status::internal("unexpected error")
-            })?
+        let Some(check) =
+            posture::evaluate_connection_with_hwkey(&mut conn, location.id, posture, hwkey)
+                .await
+                .map_err(|err| {
+                    error!("Failed to evaluate posture for {location}: {err}");
+                    Status::internal("unexpected error")
+                })?
         else {
             return Ok(None);
         };
@@ -880,6 +905,7 @@ impl ClientMfaServer {
         user: &User<Id>,
         ip: IpAddr,
         posture: Option<&DevicePostureFacts>,
+        hardware_key_fingerprint: Option<String>,
     ) -> Result<(), Status> {
         let mut conn = self.acquire_conn().await?;
         let Some(check) = posture::check_connection(&mut conn, location.id, device.id, posture)
@@ -906,6 +932,7 @@ impl ClientMfaServer {
                             device: device.clone(),
                             location: location.clone(),
                             facts,
+                            hardware_key_fingerprint,
                         },
                     )),
                 }) {
@@ -927,6 +954,7 @@ impl ClientMfaServer {
                             location: location.clone(),
                             facts,
                             failed_checks: failed_checks.clone(),
+                            hardware_key_fingerprint,
                         },
                     )),
                 }) {
@@ -974,6 +1002,320 @@ impl ClientMfaServer {
         Ok(())
     }
 
+    async fn authenticate_device_polling_token(
+        &self,
+        pubkey: &str,
+        token: &str,
+    ) -> Result<Device<Id>, Status> {
+        if token.is_empty() || token.len() > 256 || pubkey.is_empty() || pubkey.len() > 128 {
+            return Err(Status::unauthenticated("unauthorized"));
+        }
+        let device = match Device::find_by_pubkey(&self.pool, pubkey).await {
+            Ok(Some(device)) => device,
+            Ok(None) => {
+                warn!("Device request for an unknown public key");
+                return Err(Status::unauthenticated("unauthorized"));
+            }
+            Err(err) => {
+                error!("Failed to load device for polling token auth: {err}");
+                return Err(Status::internal("unexpected error"));
+            }
+        };
+        // Stored tokens are digests; compare the digest of the presented one.
+        let presented = polling_token_digest(token);
+        let tokens: Vec<String> =
+            sqlx::query_scalar("SELECT token FROM pollingtoken WHERE device_id = $1")
+                .bind(device.id)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|err| {
+                    error!("Failed to load polling token: {err}");
+                    Status::internal("unexpected error")
+                })?;
+        if !tokens
+            .iter()
+            .any(|digest| constant_time_eq(digest.as_bytes(), presented.as_bytes()))
+        {
+            warn!("Polling token mismatch for device {device}");
+            return Err(Status::unauthenticated("unauthorized"));
+        }
+        Ok(device)
+    }
+
+    fn emit_hwkey_signature_failed(
+        &self,
+        user: &User<Id>,
+        device: &Device<Id>,
+        location: Option<&WireguardNetwork<Id>>,
+        ip: Option<IpAddr>,
+        key_fingerprint: Option<String>,
+        reason: String,
+    ) {
+        let context =
+            BidiRequestContext::new(user.id, user.username.clone(), ip, device.name.clone());
+        if let Err(err) = self.emit_event(BidiStreamEvent {
+            context,
+            event: BidiStreamEventType::DesktopClientMfa(Box::new(
+                DesktopClientMfaEvent::HardwareKeySignatureFailed {
+                    device: device.clone(),
+                    location: location.cloned(),
+                    key_fingerprint,
+                    reason,
+                },
+            )),
+        }) {
+            error!("Failed to emit hardware key signature failure event: {err}");
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn verify_connect_or_mfa_hwkey(
+        &self,
+        device: &Device<Id>,
+        user: &User<Id>,
+        location: Option<&WireguardNetwork<Id>>,
+        ip: Option<IpAddr>,
+        hw_sig: Option<&HardwareKeySignature>,
+        posture: Option<&DevicePostureFacts>,
+        is_mfa_start: bool,
+    ) -> Result<Option<DeviceHardwareKey>, Status> {
+        let hwkey = DeviceHardwareKey::find_by_device(&self.pool, device.id)
+            .await
+            .map_err(|err| {
+                error!("Failed to load hardware key for {device}: {err}");
+                Status::internal("unexpected error")
+            })?;
+        let Some(ref key_row) = hwkey else {
+            return Ok(None);
+        };
+        if !key_row.is_active() {
+            self.continuous.remove_device(device.id);
+            return Err(device_revoked_status());
+        }
+
+        let fail = |reason: String| {
+            self.emit_hwkey_signature_failed(
+                user,
+                device,
+                location,
+                ip,
+                Some(key_row.fingerprint.clone()),
+                reason.clone(),
+            );
+            Err(posture_signature_invalid_status(&reason))
+        };
+
+        let Some(sig) = hw_sig else {
+            return fail("missing hardware key signature".to_owned());
+        };
+        if sig.key_fingerprint.is_empty()
+            || !constant_time_eq(
+                sig.key_fingerprint.as_bytes(),
+                key_row.fingerprint.as_bytes(),
+            )
+        {
+            return fail("hardware key fingerprint mismatch".to_owned());
+        }
+        let location_id = location.map_or(0, |l| l.id);
+        let facts_digest = posture
+            .map(crate::posture::continuous::digest::facts_digest)
+            .unwrap_or_default();
+        let msg = if is_mfa_start {
+            hwkey::mfa_start_message(
+                location_id,
+                &device.wireguard_pubkey,
+                sig.timestamp,
+                &sig.nonce,
+                &facts_digest,
+            )
+        } else {
+            hwkey::connect_message(
+                location_id,
+                &device.wireguard_pubkey,
+                sig.timestamp,
+                &sig.nonce,
+                &facts_digest,
+            )
+        };
+        if let Err(err) = hwkey::verify_signature(&key_row.public_key_spki, &msg, &sig.signature)
+        {
+            return fail(err.to_string());
+        }
+        if let Err(err) = self
+            .continuous
+            .hwkey_store()
+            .check_and_record_connect_nonce(
+                device.id,
+                &sig.nonce,
+                sig.timestamp,
+                Utc::now().timestamp(),
+                Instant::now(),
+            )
+        {
+            return fail(err.to_string());
+        }
+        if let Err(err) = DeviceHardwareKey::touch_verified(&self.pool, device.id).await {
+            warn!("Failed to update last_verified_at for {device}: {err}");
+        }
+        Ok(hwkey)
+    }
+
+    /// Issues a single-use 256-bit registration challenge for a device's hardware key.
+    #[instrument(skip_all)]
+    pub async fn device_key_challenge(
+        &self,
+        request: DeviceKeyChallengeRequest,
+    ) -> Result<DeviceKeyChallengeResponse, Status> {
+        let device = self
+            .authenticate_device_polling_token(&request.pubkey, &request.token)
+            .await?;
+        let existing = DeviceHardwareKey::find_by_device(&self.pool, device.id)
+            .await
+            .map_err(|err| {
+                error!("Device key challenge: failed to load hardware key: {err}");
+                Status::internal("unexpected error")
+            })?;
+        if let Some(key) = existing {
+            return Err(if key.is_active() {
+                device_key_already_registered_status()
+            } else {
+                device_revoked_status()
+            });
+        }
+        let nonce = self
+            .continuous
+            .hwkey_store()
+            .issue_challenge(device.id, Instant::now())
+            .map_err(hwkey_error_to_status)?;
+        Ok(DeviceKeyChallengeResponse {
+            nonce,
+            expires_in_secs: u32::try_from(hwkey::CHALLENGE_TTL.as_secs()).unwrap_or(300),
+        })
+    }
+
+    /// Registers a non-exportable P-256 hardware key for an enrolled device (write-once).
+    #[instrument(skip_all)]
+    pub async fn device_key_register(
+        &self,
+        request: DeviceKeyRegisterRequest,
+        info: Option<proxy::DeviceInfo>,
+    ) -> Result<DeviceKeyRegisterResponse, Status> {
+        let device = self
+            .authenticate_device_polling_token(&request.pubkey, &request.token)
+            .await?;
+        let user = User::find_by_id(&self.pool, device.user_id)
+            .await
+            .map_err(|err| {
+                error!("Device key register: failed to load user: {err}");
+                Status::internal("unexpected error")
+            })?
+            .ok_or_else(|| Status::internal("unexpected error"))?;
+        let (ip, _user_agent) = parse_client_ip_agent(&info).map_err(Status::internal)?;
+
+        let existing = DeviceHardwareKey::find_by_device(&self.pool, device.id)
+            .await
+            .map_err(|err| {
+                error!("Device key register: failed to load hardware key: {err}");
+                Status::internal("unexpected error")
+            })?;
+        if let Some(key) = existing {
+            return Err(if key.is_active() {
+                device_key_already_registered_status()
+            } else {
+                device_revoked_status()
+            });
+        }
+
+        let backing = parse_proto_backing(request.backing)?;
+        let (canonical_spki, _, fingerprint) = hwkey::parse_spki_p256(&request.public_key_spki_b64)
+            .map_err(|err| Status::invalid_argument(err.to_string()))?;
+
+        self.continuous
+            .hwkey_store()
+            .consume_challenge(device.id, &request.nonce, Instant::now())
+            .map_err(hwkey_error_to_status)?;
+
+        let reg_msg = hwkey::register_message(&request.pubkey, &request.nonce, backing, &fingerprint);
+        if let Err(err) =
+            hwkey::verify_signature(&canonical_spki, &reg_msg, &request.proof_signature)
+        {
+            self.emit_hwkey_signature_failed(
+                &user,
+                &device,
+                None,
+                Some(ip),
+                Some(fingerprint),
+                err.to_string(),
+            );
+            return Err(posture_signature_invalid_status(&err.to_string()));
+        }
+
+        let attestation = hwkey::attestation::verify_attestation(
+            &canonical_spki,
+            &request.nonce,
+            backing,
+            request.attestation.as_ref(),
+        )
+        .map_err(hwkey_error_to_status)?;
+
+        let inserted = DeviceHardwareKey::insert_if_absent(
+            &self.pool,
+            device.id,
+            &canonical_spki,
+            &fingerprint,
+            backing,
+            attestation.status,
+            attestation.format.as_deref(),
+            attestation.details.as_ref(),
+        )
+        .await
+        .map_err(|err| {
+            error!("Device key register: failed to save hardware key: {err}");
+            Status::internal("unexpected error")
+        })?;
+        if !inserted {
+            let current = DeviceHardwareKey::find_by_device(&self.pool, device.id)
+                .await
+                .ok()
+                .flatten();
+            return Err(if current.is_some_and(|k| !k.is_active()) {
+                device_revoked_status()
+            } else {
+                device_key_already_registered_status()
+            });
+        }
+
+        info!(
+            "Registered {} hardware key ({fingerprint}) for device {device}",
+            backing.as_str()
+        );
+        let context = BidiRequestContext::new(
+            user.id,
+            user.username.clone(),
+            ip,
+            device.name.clone(),
+        );
+        if let Err(err) = self.emit_event(BidiStreamEvent {
+            context,
+            event: BidiStreamEventType::DesktopClientMfa(Box::new(
+                DesktopClientMfaEvent::HardwareKeyRegistered {
+                    device,
+                    fingerprint: fingerprint.clone(),
+                    backing,
+                    attestation_status: attestation.status,
+                },
+            )),
+        }) {
+            error!("Failed to emit hardware key registered event: {err}");
+        }
+
+        Ok(DeviceKeyRegisterResponse {
+            fingerprint,
+            backing: to_proto_backing(backing) as i32,
+            attestation_status: to_proto_attestation_status(attestation.status) as i32,
+        })
+    }
+
     /// Posture-only connection: a location with posture policies but without MFA.
     ///
     /// The caller proves it holds the device's enrollment with the device's polling token
@@ -987,38 +1329,9 @@ impl ClientMfaServer {
     ) -> Result<PostureConnectResponse, Status> {
         // Authenticate before anything else, so the errors below cannot be used to probe which
         // locations or keys exist.
-        if request.token.is_empty() || request.token.len() > 256 {
-            return Err(Status::unauthenticated("unauthorized"));
-        }
-        let device = match Device::find_by_pubkey(&self.pool, &request.pubkey).await {
-            Ok(Some(device)) => device,
-            Ok(None) => {
-                warn!("Posture connect for an unknown public key");
-                return Err(Status::unauthenticated("unauthorized"));
-            }
-            Err(err) => {
-                error!("Posture connect: failed to load device: {err}");
-                return Err(Status::internal("unexpected error"));
-            }
-        };
-        // Stored tokens are digests; compare the digest of the presented one.
-        let presented = polling_token_digest(&request.token);
-        let tokens: Vec<String> =
-            sqlx::query_scalar("SELECT token FROM pollingtoken WHERE device_id = $1")
-                .bind(device.id)
-                .fetch_all(&self.pool)
-                .await
-                .map_err(|err| {
-                    error!("Posture connect: failed to load polling token: {err}");
-                    Status::internal("unexpected error")
-                })?;
-        if !tokens
-            .iter()
-            .any(|digest| constant_time_eq(digest.as_bytes(), presented.as_bytes()))
-        {
-            warn!("Posture connect for device {device} with a wrong token");
-            return Err(Status::unauthenticated("unauthorized"));
-        }
+        let device = self
+            .authenticate_device_polling_token(&request.pubkey, &request.token)
+            .await?;
 
         let location = WireguardNetwork::find_by_id(&self.pool, request.location_id)
             .await
@@ -1051,6 +1364,19 @@ impl ClientMfaServer {
         Self::validate_location_access(&self.pool, &location, &device, &user_info).await?;
         let (ip, _user_agent) = parse_client_ip_agent(&info).map_err(Status::internal)?;
 
+        let hwkey = self
+            .verify_connect_or_mfa_hwkey(
+                &device,
+                &user,
+                Some(&location),
+                Some(ip),
+                request.hardware_signature.as_ref(),
+                request.posture.as_ref(),
+                false,
+            )
+            .await?;
+        let hwkey_fp = hwkey.filter(|k| k.is_active()).map(|k| k.fingerprint);
+
         let has_postures = location.has_postures(&self.pool).await.map_err(|err| {
             error!("Posture connect: failed to load policies: {err}");
             Status::internal("unexpected error")
@@ -1064,8 +1390,15 @@ impl ClientMfaServer {
             });
         }
 
-        self.check_posture(&location, &device, &user, ip, request.posture.as_ref())
-            .await?;
+        self.check_posture(
+            &location,
+            &device,
+            &user,
+            ip,
+            request.posture.as_ref(),
+            hwkey_fp,
+        )
+        .await?;
 
         let key = WireguardKey::generate();
         let preshared_key = SecretStringWrapper::from(key.public());
@@ -1754,6 +2087,51 @@ pub enum MfaStartRejection {
 impl From<Status> for MfaStartRejection {
     fn from(status: Status) -> Self {
         Self::Status(status)
+    }
+}
+
+fn parse_proto_backing(raw: i32) -> Result<HardwareKeyBacking, Status> {
+    match ProtoHardwareKeyBacking::try_from(raw) {
+        Ok(ProtoHardwareKeyBacking::Software) => Ok(HardwareKeyBacking::Software),
+        Ok(ProtoHardwareKeyBacking::Tee) => Ok(HardwareKeyBacking::Tee),
+        Ok(ProtoHardwareKeyBacking::Tpm) => Ok(HardwareKeyBacking::Tpm),
+        Ok(ProtoHardwareKeyBacking::SecureEnclave) => Ok(HardwareKeyBacking::SecureEnclave),
+        Ok(ProtoHardwareKeyBacking::Strongbox) => Ok(HardwareKeyBacking::Strongbox),
+        Ok(ProtoHardwareKeyBacking::Unspecified) | Err(_) => {
+            Err(Status::invalid_argument("invalid hardware key backing"))
+        }
+    }
+}
+
+fn to_proto_backing(backing: HardwareKeyBacking) -> ProtoHardwareKeyBacking {
+    match backing {
+        HardwareKeyBacking::Software => ProtoHardwareKeyBacking::Software,
+        HardwareKeyBacking::Tee => ProtoHardwareKeyBacking::Tee,
+        HardwareKeyBacking::Tpm => ProtoHardwareKeyBacking::Tpm,
+        HardwareKeyBacking::SecureEnclave => ProtoHardwareKeyBacking::SecureEnclave,
+        HardwareKeyBacking::Strongbox => ProtoHardwareKeyBacking::Strongbox,
+    }
+}
+
+fn to_proto_attestation_status(
+    status: HardwareKeyAttestationStatus,
+) -> ProtoHardwareKeyAttestationStatus {
+    match status {
+        HardwareKeyAttestationStatus::Reported => ProtoHardwareKeyAttestationStatus::Reported,
+        HardwareKeyAttestationStatus::Verified => ProtoHardwareKeyAttestationStatus::Verified,
+        HardwareKeyAttestationStatus::Failed => ProtoHardwareKeyAttestationStatus::Failed,
+    }
+}
+
+fn hwkey_error_to_status(err: hwkey::HwKeyError) -> Status {
+    match err {
+        hwkey::HwKeyError::RateLimited => Status::resource_exhausted(err.to_string()),
+        hwkey::HwKeyError::InvalidPublicKey(_)
+        | hwkey::HwKeyError::InvalidNonce(_)
+        | hwkey::HwKeyError::InvalidAttestation(_) => Status::invalid_argument(err.to_string()),
+        hwkey::HwKeyError::InvalidSignature(_)
+        | hwkey::HwKeyError::TimestampSkew
+        | hwkey::HwKeyError::Replay => posture_signature_invalid_status(&err.to_string()),
     }
 }
 

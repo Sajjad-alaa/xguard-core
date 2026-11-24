@@ -1,5 +1,52 @@
-import type { DevicePostureVersionOption } from '../../../../shared/api/types';
+import { m } from '../../../../paraglide/messages';
+import type {
+  DevicePostureOsType,
+  DevicePostureVersionOption,
+  HardwareKeyBacking,
+} from '../../../../shared/api/types';
 import type { SelectOption } from '../../../../shared/xguard-ui/components/Select/types';
+
+export const HWKEY_OFF = 'off';
+
+export const hardwareKeyOptions = (os: DevicePostureOsType): SelectOption<string>[] => {
+  const off: SelectOption<string> = {
+    key: HWKEY_OFF,
+    value: HWKEY_OFF,
+    label: m.posture_checks_hwkey_off(),
+  };
+  switch (os) {
+    case 'windows':
+    case 'linux':
+      return [off, { key: 'tpm', value: 'tpm', label: m.posture_checks_hwkey_tpm() }];
+    case 'macos':
+    case 'ios':
+      return [
+        off,
+        {
+          key: 'secure_enclave',
+          value: 'secure_enclave',
+          label: m.posture_checks_hwkey_secure_enclave(),
+        },
+      ];
+    case 'android':
+      return [
+        off,
+        { key: 'tee', value: 'tee', label: m.posture_checks_hwkey_tee() },
+        {
+          key: 'strongbox',
+          value: 'strongbox',
+          label: m.posture_checks_hwkey_strongbox(),
+        },
+      ];
+  }
+};
+
+export const toHardwareKeyChoice = (
+  value: HardwareKeyBacking | null | undefined,
+): string => value ?? HWKEY_OFF;
+
+export const choiceToHardwareKey = (choice: string): HardwareKeyBacking | null =>
+  choice === HWKEY_OFF ? null : (choice as HardwareKeyBacking);
 
 /**
  * Dropdown choices for versions and day counts.

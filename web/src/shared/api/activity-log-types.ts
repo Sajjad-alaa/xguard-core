@@ -156,6 +156,9 @@ export const ActivityLogEventType = {
   DevicePostureComplianceLost: 'device_posture_compliance_lost',
   DevicePostureComplianceRestored: 'device_posture_compliance_restored',
   DevicePostureQuarantineReleased: 'device_posture_quarantine_released',
+  DeviceHardwareKeyRegistered: 'device_hardware_key_registered',
+  DeviceHardwareKeySignatureFailed: 'device_hardware_key_signature_failed',
+  DeviceHardwareKeyRevoked: 'device_hardware_key_revoked',
 
   LdapSyncUserCreated: 'ldap_sync_user_created',
   LdapSyncUserDeleted: 'ldap_sync_user_deleted',

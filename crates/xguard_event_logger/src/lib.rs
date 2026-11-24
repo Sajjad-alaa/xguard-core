@@ -14,7 +14,9 @@ use xguard_core::{
         metadata::{
             ActivityLogStreamMetadata, ActivityLogStreamModifiedMetadata, ApiTokenMetadata,
             ApiTokenRenamedMetadata, AuthenticationKeyMetadata, AuthenticationKeyRenamedMetadata,
-            ClientConfigurationTokenMetadata, DeviceMetadata, DeviceModifiedMetadata,
+            ClientConfigurationTokenMetadata, DeviceHardwareKeyRegisteredMetadata,
+            DeviceHardwareKeyRevokedMetadata, DeviceHardwareKeySignatureFailedMetadata,
+            DeviceMetadata, DeviceModifiedMetadata,
             DevicePostureCheckMetadata, DevicePostureComplianceMetadata,
             DevicePostureDuplicatedMetadata, DevicePostureLocationsMetadata, DevicePostureMetadata,
             DevicePostureModifiedMetadata, DevicePostureQuarantineMetadata,
@@ -170,7 +172,8 @@ fn api_event_module(event_type: &EventType) -> ActivityLogModule {
         | EventType::DevicePostureDuplicated
         | EventType::DevicePostureLocationsAssigned
         | EventType::LocationPosturesAssigned
-        | EventType::DevicePostureQuarantineReleased => ActivityLogModule::Posture,
+        | EventType::DevicePostureQuarantineReleased
+        | EventType::DeviceHardwareKeyRevoked => ActivityLogModule::Posture,
         _ => ActivityLogModule::XGuard,
     }
 }
@@ -186,7 +189,9 @@ fn bidi_event_module(event_type: &EventType) -> ActivityLogModule {
         EventType::DevicePostureCheckPassed
         | EventType::DevicePostureCheckFailed
         | EventType::DevicePostureComplianceLost
-        | EventType::DevicePostureComplianceRestored => ActivityLogModule::Posture,
+        | EventType::DevicePostureComplianceRestored
+        | EventType::DeviceHardwareKeyRegistered
+        | EventType::DeviceHardwareKeySignatureFailed => ActivityLogModule::Posture,
         _ => ActivityLogModule::Vpn,
     }
 }
@@ -693,6 +698,20 @@ fn map_to_activity_log_event(message: EventLoggerMessage) -> ActivityLogEvent<No
                     serde_json::to_value(DevicePostureQuarantineMetadata { location, device })
                         .ok(),
                 ),
+                ApiEventType::DeviceHardwareKeyRevoked {
+                    device,
+                    owner: _,
+                    fingerprint,
+                    backing,
+                } => (
+                    EventType::DeviceHardwareKeyRevoked,
+                    serde_json::to_value(DeviceHardwareKeyRevokedMetadata {
+                        device,
+                        fingerprint,
+                        backing,
+                    })
+                    .ok(),
+                ),
                 ApiEventType::EnrollmentTokenAdded { user } => (
                     EventType::EnrollmentTokenAdded,
                     serde_json::to_value(EnrollmentTokenMetadata { user: user.into() }).ok(),
@@ -912,6 +931,7 @@ fn map_to_activity_log_event(message: EventLoggerMessage) -> ActivityLogEvent<No
                     device,
                     location,
                     quarantine_lifted,
+                    ..
                 } => Some(if *quarantine_lifted {
                     format!(
                         "Device {device} meets the posture policies of location {location} again; \
@@ -922,6 +942,30 @@ fn map_to_activity_log_event(message: EventLoggerMessage) -> ActivityLogEvent<No
                         "Connected device {device} meets the posture policies of location \
                          {location} again"
                     )
+                }),
+                DesktopClientMfaEvent::HardwareKeyRegistered {
+                    device,
+                    fingerprint,
+                    backing,
+                    ..
+                } => Some(format!(
+                    "Registered {} hardware key ({}) for device {device}",
+                    backing.display_name(),
+                    &fingerprint[..fingerprint.len().min(12)]
+                )),
+                DesktopClientMfaEvent::HardwareKeySignatureFailed {
+                    device,
+                    location,
+                    reason,
+                    ..
+                } => Some(match location {
+                    Some(location) => format!(
+                        "Hardware key signature verification failed for device {device} in \
+                         location {location}: {reason}"
+                    ),
+                    None => format!(
+                        "Hardware key signature verification failed for device {device}: {reason}"
+                    ),
                 }),
             };
             let (event_type, metadata) = match *event {
@@ -1010,6 +1054,7 @@ fn map_to_activity_log_event(message: EventLoggerMessage) -> ActivityLogEvent<No
                     location,
                     device,
                     facts,
+                    hardware_key_fingerprint,
                 } => (
                     EventType::DevicePostureCheckPassed,
                     serde_json::to_value(DevicePostureCheckMetadata {
@@ -1017,6 +1062,7 @@ fn map_to_activity_log_event(message: EventLoggerMessage) -> ActivityLogEvent<No
                         device,
                         facts,
                         failed_checks: Vec::new(),
+                        hardware_key_fingerprint,
                     })
                     .ok(),
                 ),
@@ -1025,6 +1071,7 @@ fn map_to_activity_log_event(message: EventLoggerMessage) -> ActivityLogEvent<No
                     device,
                     facts,
                     failed_checks,
+                    hardware_key_fingerprint,
                 } => (
                     EventType::DevicePostureCheckFailed,
                     serde_json::to_value(DevicePostureCheckMetadata {
@@ -1032,6 +1079,7 @@ fn map_to_activity_log_event(message: EventLoggerMessage) -> ActivityLogEvent<No
                         device,
                         facts,
                         failed_checks,
+                        hardware_key_fingerprint,
                     })
                     .ok(),
                 ),
@@ -1042,6 +1090,7 @@ fn map_to_activity_log_event(message: EventLoggerMessage) -> ActivityLogEvent<No
                     action,
                     reports_stopped,
                     facts,
+                    hardware_key_fingerprint,
                 } => (
                     EventType::DevicePostureComplianceLost,
                     serde_json::to_value(DevicePostureComplianceMetadata {
@@ -1053,6 +1102,7 @@ fn map_to_activity_log_event(message: EventLoggerMessage) -> ActivityLogEvent<No
                         reports_stopped,
                         quarantine_lifted: false,
                         facts,
+                        hardware_key_fingerprint,
                     })
                     .ok(),
                 ),
@@ -1060,6 +1110,7 @@ fn map_to_activity_log_event(message: EventLoggerMessage) -> ActivityLogEvent<No
                     device,
                     location,
                     quarantine_lifted,
+                    hardware_key_fingerprint,
                 } => (
                     EventType::DevicePostureComplianceRestored,
                     serde_json::to_value(DevicePostureComplianceMetadata {
@@ -1071,6 +1122,37 @@ fn map_to_activity_log_event(message: EventLoggerMessage) -> ActivityLogEvent<No
                         reports_stopped: false,
                         quarantine_lifted,
                         facts: None,
+                        hardware_key_fingerprint,
+                    })
+                    .ok(),
+                ),
+                DesktopClientMfaEvent::HardwareKeyRegistered {
+                    device,
+                    fingerprint,
+                    backing,
+                    attestation_status,
+                } => (
+                    EventType::DeviceHardwareKeyRegistered,
+                    serde_json::to_value(DeviceHardwareKeyRegisteredMetadata {
+                        device,
+                        fingerprint,
+                        backing,
+                        attestation_status,
+                    })
+                    .ok(),
+                ),
+                DesktopClientMfaEvent::HardwareKeySignatureFailed {
+                    device,
+                    location,
+                    key_fingerprint,
+                    reason,
+                } => (
+                    EventType::DeviceHardwareKeySignatureFailed,
+                    serde_json::to_value(DeviceHardwareKeySignatureFailedMetadata {
+                        device,
+                        location,
+                        key_fingerprint,
+                        reason,
                     })
                     .ok(),
                 ),

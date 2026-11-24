@@ -24,6 +24,7 @@
 pub mod continuous;
 pub mod evaluate;
 pub mod facts;
+pub mod hwkey;
 pub mod policy;
 pub mod probes;
 pub mod version;
@@ -36,12 +37,15 @@ use chrono::{NaiveDateTime, TimeDelta, Utc};
 use sqlx::PgConnection;
 use xguard_common::db::{
     Id,
-    models::device_posture::{DevicePosture, PostureSnapshot},
+    models::{
+        device_hardware_key::DeviceHardwareKey,
+        device_posture::{DevicePosture, PostureSnapshot},
+    },
 };
 use xguard_proto::client_types::DevicePostureFacts;
 
 pub use self::{
-    evaluate::{PostureResult, evaluate},
+    evaluate::{PostureResult, evaluate, evaluate_with_hwkey},
     facts::PostureFacts,
 };
 
@@ -87,12 +91,22 @@ pub async fn evaluate_connection(
     location_id: Id,
     reported: Option<&DevicePostureFacts>,
 ) -> sqlx::Result<Option<PostureCheck>> {
+    evaluate_connection_with_hwkey(conn, location_id, reported, None).await
+}
+
+/// Like [`evaluate_connection`], checking any registered hardware key against `hardware_key_min_backing`.
+pub async fn evaluate_connection_with_hwkey(
+    conn: &mut PgConnection,
+    location_id: Id,
+    reported: Option<&DevicePostureFacts>,
+    hardware_key: Option<&DeviceHardwareKey>,
+) -> sqlx::Result<Option<PostureCheck>> {
     let policies = DevicePosture::find_for_location(&mut *conn, location_id).await?;
     if policies.is_empty() {
         return Ok(None);
     }
     let facts = reported.map(PostureFacts::from_proto);
-    let result = evaluate(&policies, facts.as_ref(), Utc::now().date_naive());
+    let result = evaluate_with_hwkey(&policies, facts.as_ref(), hardware_key, Utc::now().date_naive());
     Ok(Some(PostureCheck { result, facts }))
 }
 
@@ -125,7 +139,8 @@ pub async fn commit_and_check_facts(
             facts,
         }));
     }
-    let result = evaluate(&policies, facts.as_ref(), now.date_naive());
+    let hwkey = DeviceHardwareKey::find_by_device(&mut *conn, device_id).await?;
+    let result = evaluate_with_hwkey(&policies, facts.as_ref(), hwkey.as_ref(), now.date_naive());
     save_snapshot(
         &mut *conn,
         location_id,
@@ -159,7 +174,8 @@ pub async fn check_connection(
         return Ok(Some(PostureCheck { result, facts }));
     }
     let now = Utc::now();
-    let result = evaluate(&policies, facts.as_ref(), now.date_naive());
+    let hwkey = DeviceHardwareKey::find_by_device(&mut *conn, device_id).await?;
+    let result = evaluate_with_hwkey(&policies, facts.as_ref(), hwkey.as_ref(), now.date_naive());
     save_snapshot(
         &mut *conn,
         location_id,
@@ -201,7 +217,8 @@ pub async fn check_stored_snapshot(
         ]));
     }
     let facts = PostureFacts::from_json(&snapshot.facts);
-    let result = evaluate(&policies, facts.as_ref(), now.date_naive());
+    let hwkey = DeviceHardwareKey::find_by_device(&mut *conn, device_id).await?;
+    let result = evaluate_with_hwkey(&policies, facts.as_ref(), hwkey.as_ref(), now.date_naive());
     if result.is_pass() != snapshot.compliant {
         PostureSnapshot::set_result(&mut *conn, device_id, result.is_pass(), result.failures())
             .await?;

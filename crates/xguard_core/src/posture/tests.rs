@@ -877,9 +877,71 @@ fn old_clients_pass_when_probes_are_not_enabled() {
         rule.developer_mode_disabled_required = Some(false);
         let mut policy = policy("p", vec![rule]);
         policy.posture.trusted_root_sha256 = vec![ROOT_A.into()];
-        assert!(
-            evaluate(&[policy], Some(&revision_2_facts(os)), today()).is_pass(),
-            "{os:?}"
-        );
+    assert!(
+        evaluate(&[policy], Some(&revision_2_facts(os)), today()).is_pass(),
+        "{os:?}"
+    );
     }
+}
+
+#[test]
+fn hardware_key_backing_evaluation_and_reason_codes() {
+    use xguard_common::db::models::device_hardware_key::{
+        DeviceHardwareKey, HardwareKeyAttestationStatus, HardwareKeyBacking,
+    };
+
+    use super::evaluate_with_hwkey;
+
+    let sample_key = |backing: HardwareKeyBacking, revoked: bool| DeviceHardwareKey {
+        device_id: 1,
+        public_key_spki: vec![0x30; 91],
+        fingerprint: "a".repeat(64),
+        backing,
+        attestation_status: HardwareKeyAttestationStatus::Reported,
+        attestation_format: None,
+        attestation_details: None,
+        registered_at: chrono::Utc::now().naive_utc(),
+        last_verified_at: None,
+        revoked_at: revoked.then(|| chrono::Utc::now().naive_utc()),
+        revoked_by: None,
+    };
+
+    let mut linux_rule = rule(OsType::Linux);
+    linux_rule.hardware_key_min_backing = Some(HardwareKeyBacking::Tpm);
+    let linux_policies = [policy("hw-linux", vec![linux_rule])];
+    let l_facts = probe_facts(OsType::Linux);
+
+    let missing = evaluate_with_hwkey(&linux_policies, Some(&l_facts), None, today());
+    assert_eq!(missing.reason_codes(), vec![reason::HARDWARE_KEY]);
+
+    let revoked = sample_key(HardwareKeyBacking::Tpm, true);
+    let revoked_res = evaluate_with_hwkey(&linux_policies, Some(&l_facts), Some(&revoked), today());
+    assert_eq!(revoked_res.reason_codes(), vec![reason::HARDWARE_KEY]);
+
+    let sw = sample_key(HardwareKeyBacking::Software, false);
+    let sw_res = evaluate_with_hwkey(&linux_policies, Some(&l_facts), Some(&sw), today());
+    assert_eq!(sw_res.reason_codes(), vec![reason::HARDWARE_KEY]);
+
+    let tpm = sample_key(HardwareKeyBacking::Tpm, false);
+    assert!(evaluate_with_hwkey(&linux_policies, Some(&l_facts), Some(&tpm), today()).is_pass());
+
+    // Android StrongBox satisfies TEE, while TEE does not satisfy StrongBox.
+    let mut tee_rule = rule(OsType::Android);
+    tee_rule.hardware_key_min_backing = Some(HardwareKeyBacking::Tee);
+    let tee_policies = [policy("hw-android-tee", vec![tee_rule])];
+    let a_facts = probe_facts(OsType::Android);
+
+    let strongbox = sample_key(HardwareKeyBacking::Strongbox, false);
+    assert!(
+        evaluate_with_hwkey(&tee_policies, Some(&a_facts), Some(&strongbox), today()).is_pass()
+    );
+
+    let mut sb_rule = rule(OsType::Android);
+    sb_rule.hardware_key_min_backing = Some(HardwareKeyBacking::Strongbox);
+    let sb_policies = [policy("hw-android-sb", vec![sb_rule])];
+    let tee = sample_key(HardwareKeyBacking::Tee, false);
+    assert_eq!(
+        evaluate_with_hwkey(&sb_policies, Some(&a_facts), Some(&tee), today()).reason_codes(),
+        vec![reason::HARDWARE_KEY]
+    );
 }

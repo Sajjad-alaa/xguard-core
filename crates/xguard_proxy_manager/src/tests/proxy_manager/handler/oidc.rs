@@ -460,6 +460,7 @@ async fn test_multi_step_mfa_with_openid_is_bound_to_the_attempt(
             location_id: network.id,
             pubkey: device.wireguard_pubkey.clone(),
             selected_methods: vec![MfaMethod::Oidc as i32],
+            hardware_signature: None,
         }),
     )
     .await;
@@ -635,6 +636,7 @@ async fn test_mfa_with_openid_requires_a_linked_account(
             location_id: network.id,
             pubkey: device.wireguard_pubkey.clone(),
             method: MfaMethod::Oidc as i32,
+            hardware_signature: None,
         }),
     )
     .await;

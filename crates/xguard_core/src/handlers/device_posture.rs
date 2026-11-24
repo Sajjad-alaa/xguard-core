@@ -11,12 +11,14 @@ use axum::{
     extract::{Path, State},
     http::StatusCode,
 };
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sqlx::PgConnection;
 use xguard_common::db::{
     Id,
     models::{
         Device, User, WireguardNetwork,
+        device_hardware_key::{DeviceHardwareKey, DeviceHardwareKeyView},
         device_posture::{DevicePosture, LocationPostures, PostureQuarantine, PostureSnapshot},
     },
 };
@@ -26,7 +28,7 @@ use super::{ApiResponse, ApiResult};
 use crate::handlers::ApiErrorResponse;
 use crate::{
     appstate::AppState,
-    auth::AdminRole,
+    auth::{AdminRole, SessionInfo},
     error::WebError,
     events::{ApiEvent, ApiEventType, ApiRequestContext},
     grpc::GatewayCommand,
@@ -435,6 +437,8 @@ pub struct DevicePostureView {
     /// Locations where continuous posture quarantined the device (new connections refused
     /// until it sends a compliant report or an admin releases it).
     pub quarantines: Vec<PostureQuarantine>,
+    /// Registered hardware-bound identity key for this device, if enrolled.
+    pub hardware_key: Option<DeviceHardwareKeyView>,
 }
 
 /// Get the last posture report of a device
@@ -461,15 +465,107 @@ pub async fn get_device_posture_snapshot(
         .ok_or_else(|| WebError::ObjectNotFound(format!("device id {device_id} not found")))?;
     let snapshot = PostureSnapshot::find(&appstate.pool, device_id).await?;
     let quarantines = PostureQuarantine::for_device(&appstate.pool, device_id).await?;
+    let hardware_key = DeviceHardwareKey::find_by_device(&appstate.pool, device_id)
+        .await?
+        .map(DeviceHardwareKeyView::from);
     Ok(ApiResponse::json(
         DevicePostureView {
             device_id,
             device_name: device.name,
             snapshot,
             quarantines,
+            hardware_key,
         },
         StatusCode::OK,
     ))
+}
+
+/// Revoke a device's hardware-bound identity key and terminate all active access for it
+///
+/// Marks the hardware key revoked, deletes all client polling tokens, marks the device
+/// unconfigured, disconnects all active VPN sessions, and deauthorizes the peer on gateways.
+#[cfg_attr(feature = "openapi", utoipa::path(
+    post,
+    path = "/api/v1/device/{device_id}/hardware-key/revoke",
+    tag = "device posture",
+    params(("device_id" = Id, Path, description = "Device ID")),
+    responses(
+        (status = 200, description = "Hardware key revoked and device deauthorized.", body = DeviceHardwareKeyView),
+        (status = 404, description = "Device or active hardware key not found.", body = ApiErrorResponse),
+    ),
+    security(("cookie" = []), ("api_token" = []))
+))]
+pub async fn revoke_device_hardware_key(
+    _admin: AdminRole,
+    session: SessionInfo,
+    context: ApiRequestContext,
+    State(appstate): State<AppState>,
+    Path(device_id): Path<Id>,
+) -> ApiResult {
+    let device = Device::find_by_id(&appstate.pool, device_id)
+        .await?
+        .ok_or_else(|| WebError::ObjectNotFound(format!("device id {device_id} not found")))?;
+    let owner = device.get_owner(&appstate.pool).await?;
+
+    let mut transaction = appstate.pool.begin().await?;
+    let revoked_key = DeviceHardwareKey::revoke(&mut *transaction, device_id, session.user.id)
+        .await?
+        .ok_or_else(|| {
+            WebError::ObjectNotFound(format!("device {device_id} has no active hardware key"))
+        })?;
+
+    sqlx::query("DELETE FROM pollingtoken WHERE device_id = $1")
+        .bind(device_id)
+        .execute(&mut *transaction)
+        .await?;
+    sqlx::query("UPDATE device SET configured = FALSE WHERE id = $1")
+        .bind(device_id)
+        .execute(&mut *transaction)
+        .await?;
+    sqlx::query(
+        "UPDATE vpn_client_session SET state = 'disconnected', disconnected_at = $2 \
+         WHERE device_id = $1 AND state IN ('new', 'connected')",
+    )
+    .bind(device_id)
+    .bind(Utc::now().naive_utc())
+    .execute(&mut *transaction)
+    .await?;
+
+    let network_ids: Vec<Id> = sqlx::query_scalar(
+        "SELECT wireguard_network_id FROM wireguard_network_device WHERE device_id = $1",
+    )
+    .bind(device_id)
+    .fetch_all(&mut *transaction)
+    .await?;
+
+    transaction.commit().await?;
+
+    appstate.continuous_posture.remove_device(device_id);
+    if !network_ids.is_empty() {
+        let commands = network_ids
+            .into_iter()
+            .map(|network_id| GatewayCommand::VpnSessionDeauthorized(network_id, device.clone()))
+            .collect();
+        appstate.send_multiple_gateway_commands(commands);
+    }
+
+    let fingerprint = revoked_key.fingerprint.clone();
+    let backing = revoked_key.backing;
+    let view = DeviceHardwareKeyView::from(revoked_key);
+    info!(
+        "Admin {} revoked hardware key ({}) of device {device}",
+        session.user.username, fingerprint
+    );
+    appstate.emit_event(ApiEvent {
+        context,
+        event: Box::new(ApiEventType::DeviceHardwareKeyRevoked {
+            device,
+            owner,
+            fingerprint,
+            backing,
+        }),
+    })?;
+    Ok(ApiResponse::json(view, StatusCode::OK))
 }
 
 /// Release a device from a continuous posture quarantine

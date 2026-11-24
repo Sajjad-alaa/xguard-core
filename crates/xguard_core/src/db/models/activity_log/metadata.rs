@@ -758,6 +758,8 @@ pub struct DevicePostureCheckMetadata {
     pub device: Device<Id>,
     pub facts: Option<crate::posture::PostureFacts>,
     pub failed_checks: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hardware_key_fingerprint: Option<String>,
 }
 
 /// Continuous posture: a connected device's compliance changed. `action` is what Core did
@@ -774,6 +776,37 @@ pub struct DevicePostureComplianceMetadata {
     pub quarantine_lifted: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub facts: Option<crate::posture::PostureFacts>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hardware_key_fingerprint: Option<String>,
+}
+
+/// Hardware-bound P-256 identity key registered for a device.
+#[derive(Serialize)]
+pub struct DeviceHardwareKeyRegisteredMetadata {
+    pub device: Device<Id>,
+    pub fingerprint: String,
+    pub backing: xguard_common::db::models::device_hardware_key::HardwareKeyBacking,
+    pub attestation_status:
+        xguard_common::db::models::device_hardware_key::HardwareKeyAttestationStatus,
+}
+
+/// Hardware-bound device key signature verification failed during connect, MFA start, or report.
+#[derive(Serialize)]
+pub struct DeviceHardwareKeySignatureFailedMetadata {
+    pub device: Device<Id>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub location: Option<WireguardNetwork<Id>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key_fingerprint: Option<String>,
+    pub reason: String,
+}
+
+/// Admin revoked a device's hardware-bound identity key.
+#[derive(Serialize)]
+pub struct DeviceHardwareKeyRevokedMetadata {
+    pub device: Device<Id>,
+    pub fingerprint: String,
+    pub backing: xguard_common::db::models::device_hardware_key::HardwareKeyBacking,
 }
 
 /// An admin lifted a device's continuous-posture quarantine in a location.

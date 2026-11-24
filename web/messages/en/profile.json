@@ -52,6 +52,8 @@
   "profile_devices_ip_settings_load_failed": "Failed to load device IP settings",
   "profile_devices_config_no_locations": "Cannot show configuration, no location is available for this device",
   "profile_devices_tooltip_biometric": "Biometric is enabled for this device",
+  "profile_devices_menu_revoke_hwkey": "Revoke hardware key",
+  "profile_devices_hwkey_revoked_badge": "Key revoked",
   "user_device_delete_success": "Device deleted",
   "user_device_delete_failed": "Failed to delete device",
   "profile_auth_keys_no_data_title": "You don't have any added keys.",

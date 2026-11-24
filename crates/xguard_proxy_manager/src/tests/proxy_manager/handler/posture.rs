@@ -90,6 +90,7 @@ async fn test_posture_connect_through_bidi(_: PgPoolOptions, options: PgConnectO
                 pubkey: device.wireguard_pubkey.clone(),
                 token: token.clone(),
                 posture: Some(facts(disk_encrypted)),
+                hardware_signature: None,
             },
         )),
     };
@@ -132,6 +133,7 @@ async fn test_mfa_start_posture_refusal_carries_code(_: PgPoolOptions, options: 
                 pubkey: device.wireguard_pubkey.clone(),
                 method: MfaMethod::Totp as i32,
                 posture: Some(facts(false)),
+                hardware_signature: None,
             },
         )),
     });
@@ -189,6 +191,7 @@ async fn test_mfa_start_posture_failure_keeps_existing_snapshot_and_session(
                 pubkey: device.wireguard_pubkey.clone(),
                 method: MfaMethod::Totp as i32,
                 posture: Some(facts(false)),
+                hardware_signature: None,
             },
         )),
     });

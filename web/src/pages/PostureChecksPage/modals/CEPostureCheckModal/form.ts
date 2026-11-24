@@ -13,7 +13,10 @@ import {
   CHOICE_ANY,
   CHOICE_CUSTOM,
   choiceToAge,
+  choiceToHardwareKey,
   choiceToVersion,
+  HWKEY_OFF,
+  toHardwareKeyChoice,
   versionToChoice,
 } from './choices';
 import {
@@ -130,6 +133,7 @@ export const formSchema = z
     windows_no_debugger: z.boolean(),
     windows_no_forwarding: z.boolean(),
     windows_domain_name: hostText,
+    windows_hardware_key: choice,
     macos: z.boolean(),
     macos_version_choice: choice,
     macos_version: customText,
@@ -149,6 +153,7 @@ export const formSchema = z
     macos_no_debugger: z.boolean(),
     macos_no_forwarding: z.boolean(),
     macos_domain_name: hostText,
+    macos_hardware_key: choice,
     linux: z.boolean(),
     linux_kernel_choice: choice,
     linux_kernel: customText,
@@ -167,12 +172,14 @@ export const formSchema = z
     linux_no_debugger: z.boolean(),
     linux_no_forwarding: z.boolean(),
     linux_domain_name: hostText,
+    linux_hardware_key: choice,
     ios: z.boolean(),
     ios_version_choice: choice,
     ios_version: customText,
     ios_screen_lock: z.boolean(),
     ios_disk_encryption: z.boolean(),
     ios_mdm: z.boolean(),
+    ios_hardware_key: choice,
     android: z.boolean(),
     android_version_choice: choice,
     android_version: customText,
@@ -183,6 +190,7 @@ export const formSchema = z
     android_patch_age: customAge,
     android_mdm: z.boolean(),
     android_developer_off: z.boolean(),
+    android_hardware_key: choice,
     watchlist_enabled: z.boolean(),
     forbidden_processes: z.string().max(4096).nullable(),
     block_remote_tools: z.boolean(),
@@ -316,6 +324,7 @@ export const emptyForm = (): FormFields => ({
   windows_no_debugger: false,
   windows_no_forwarding: false,
   windows_domain_name: null,
+  windows_hardware_key: HWKEY_OFF,
   macos: false,
   macos_version_choice: CHOICE_ANY,
   macos_version: null,
@@ -335,6 +344,7 @@ export const emptyForm = (): FormFields => ({
   macos_no_debugger: false,
   macos_no_forwarding: false,
   macos_domain_name: null,
+  macos_hardware_key: HWKEY_OFF,
   linux: false,
   linux_kernel_choice: CHOICE_ANY,
   linux_kernel: null,
@@ -353,12 +363,14 @@ export const emptyForm = (): FormFields => ({
   linux_no_debugger: false,
   linux_no_forwarding: false,
   linux_domain_name: null,
+  linux_hardware_key: HWKEY_OFF,
   ios: false,
   ios_version_choice: CHOICE_ANY,
   ios_version: null,
   ios_screen_lock: false,
   ios_disk_encryption: false,
   ios_mdm: false,
+  ios_hardware_key: HWKEY_OFF,
   android: false,
   android_version_choice: CHOICE_ANY,
   android_version: null,
@@ -369,6 +381,7 @@ export const emptyForm = (): FormFields => ({
   android_patch_age: null,
   android_mdm: false,
   android_developer_off: false,
+  android_hardware_key: HWKEY_OFF,
   watchlist_enabled: false,
   // Shown when the admin turns the watchlist on.
   forbidden_processes: DEFAULT_FORBIDDEN_PROCESSES.join(', '),
@@ -470,6 +483,7 @@ export const postureToForm = (
         form.windows_antivirus = rule.antivirus_required === true;
         form.windows_domain = rule.ad_domain_joined_required === true;
         setAge(form, 'windows_update_age', rule.windows_security_update_max_age);
+        form.windows_hardware_key = toHardwareKeyChoice(rule.hardware_key_min_backing);
         setDesktopProbes(form, 'windows', rule);
         break;
       case 'macos':
@@ -482,6 +496,7 @@ export const postureToForm = (
         form.macos_antivirus = rule.antivirus_required === true;
         form.macos_domain = rule.ad_domain_joined_required === true;
         setAge(form, 'macos_update_age', rule.security_update_max_age);
+        form.macos_hardware_key = toHardwareKeyChoice(rule.hardware_key_min_backing);
         setDesktopProbes(form, 'macos', rule);
         break;
       case 'linux':
@@ -493,6 +508,7 @@ export const postureToForm = (
         form.linux_antivirus = rule.antivirus_required === true;
         form.linux_domain = rule.ad_domain_joined_required === true;
         setAge(form, 'linux_update_age', rule.security_update_max_age);
+        form.linux_hardware_key = toHardwareKeyChoice(rule.hardware_key_min_backing);
         setDesktopProbes(form, 'linux', rule);
         break;
       case 'ios':
@@ -501,6 +517,7 @@ export const postureToForm = (
         form.ios_screen_lock = rule.screen_lock_required === true;
         form.ios_disk_encryption = rule.disk_encryption_required === true;
         form.ios_mdm = rule.mdm_enrolled_required === true;
+        form.ios_hardware_key = toHardwareKeyChoice(rule.hardware_key_min_backing);
         break;
       case 'android':
         form.android = true;
@@ -511,6 +528,7 @@ export const postureToForm = (
         setAge(form, 'android_patch_age', rule.android_security_patch_level_max_age);
         form.android_mdm = rule.mdm_enrolled_required === true;
         form.android_developer_off = rule.developer_mode_disabled_required === true;
+        form.android_hardware_key = toHardwareKeyChoice(rule.hardware_key_min_backing);
         break;
     }
   }
@@ -559,6 +577,11 @@ export const watchlistFromForm = (values: FormFields): string[] => {
   return [...new Set(names)].sort();
 };
 
+const hwKeyRule = (choiceValue: string) => {
+  const backing = choiceToHardwareKey(choiceValue);
+  return backing !== null ? { hardware_key_min_backing: backing } : {};
+};
+
 export const formToRequest = (values: FormFields): EditDevicePostureRequest => {
   const os_rules: ApiDevicePostureOsRule[] = [];
   if (values.windows) {
@@ -571,6 +594,7 @@ export const formToRequest = (values: FormFields): EditDevicePostureRequest => {
       antivirus_required: flag(values.windows_antivirus),
       ad_domain_joined_required: flag(values.windows_domain),
       windows_security_update_max_age: age(values, 'windows_update_age'),
+      ...hwKeyRule(values.windows_hardware_key),
       ...desktopProbes(values, 'windows'),
     });
   }
@@ -585,6 +609,7 @@ export const formToRequest = (values: FormFields): EditDevicePostureRequest => {
       antivirus_required: flag(values.macos_antivirus),
       ad_domain_joined_required: flag(values.macos_domain),
       security_update_max_age: age(values, 'macos_update_age'),
+      ...hwKeyRule(values.macos_hardware_key),
       ...desktopProbes(values, 'macos'),
     });
   }
@@ -598,6 +623,7 @@ export const formToRequest = (values: FormFields): EditDevicePostureRequest => {
       antivirus_required: flag(values.linux_antivirus),
       ad_domain_joined_required: flag(values.linux_domain),
       security_update_max_age: age(values, 'linux_update_age'),
+      ...hwKeyRule(values.linux_hardware_key),
       ...desktopProbes(values, 'linux'),
     });
   }
@@ -608,6 +634,7 @@ export const formToRequest = (values: FormFields): EditDevicePostureRequest => {
       screen_lock_required: flag(values.ios_screen_lock),
       disk_encryption_required: flag(values.ios_disk_encryption),
       ...(values.ios_mdm && { mdm_enrolled_required: true }),
+      ...hwKeyRule(values.ios_hardware_key),
     });
   }
   if (values.android) {
@@ -620,6 +647,7 @@ export const formToRequest = (values: FormFields): EditDevicePostureRequest => {
       disk_encryption_required: flag(values.android_disk_encryption),
       ...(values.android_mdm && { mdm_enrolled_required: true }),
       ...(values.android_developer_off && { developer_mode_disabled_required: true }),
+      ...hwKeyRule(values.android_hardware_key),
     });
   }
   return {

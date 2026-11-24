@@ -1425,6 +1425,18 @@ fn api_event_cases() -> Vec<EventTestCase> {
             description_contains: Some("Released the posture quarantine"),
         },
         EventTestCase {
+            name: "DeviceHardwareKeyRevoked",
+            message: api_message(ApiEventType::DeviceHardwareKeyRevoked {
+                device: sample_device(),
+                owner: sample_user(),
+                fingerprint: "abcdef0123456789".repeat(4),
+                backing: xguard_common::db::models::device_hardware_key::HardwareKeyBacking::Tpm,
+            }),
+            event_type: EventType::DeviceHardwareKeyRevoked,
+            module: ActivityLogModule::Posture,
+            description_contains: Some("Revoked TPM 2.0 hardware key"),
+        },
+        EventTestCase {
             name: "LocationPosturesAssigned",
             message: api_message(ApiEventType::LocationPosturesAssigned {
                 location_id: location.id,
@@ -1698,6 +1710,7 @@ fn bidi_event_cases() -> Vec<EventTestCase> {
                         location: location.clone(),
                         device: device.clone(),
                         facts: Some(xguard_core::posture::PostureFacts::default()),
+                        hardware_key_fingerprint: None,
                     },
                 )),
                 Some(location.clone()),
@@ -1715,6 +1728,7 @@ fn bidi_event_cases() -> Vec<EventTestCase> {
                         device: device.clone(),
                         facts: None,
                         failed_checks: vec!["disk encryption is required".into()],
+                        hardware_key_fingerprint: None,
                     },
                 )),
                 Some(location.clone()),
@@ -1735,6 +1749,7 @@ fn bidi_event_cases() -> Vec<EventTestCase> {
                             xguard_common::db::models::device_posture::PostureAction::Quarantine,
                         reports_stopped: true,
                         facts: None,
+                        hardware_key_fingerprint: None,
                     },
                 )),
                 Some(location.clone()),
@@ -1751,6 +1766,7 @@ fn bidi_event_cases() -> Vec<EventTestCase> {
                         location: location.clone(),
                         device: device.clone(),
                         quarantine_lifted: true,
+                        hardware_key_fingerprint: None,
                     },
                 )),
                 Some(location.clone()),
@@ -1758,6 +1774,41 @@ fn bidi_event_cases() -> Vec<EventTestCase> {
             event_type: EventType::DevicePostureComplianceRestored,
             module: ActivityLogModule::Posture,
             description_contains: Some("quarantine lifted"),
+        },
+        EventTestCase {
+            name: "HardwareKeyRegistered",
+            message: bidi_msg(
+                BidiStreamEventType::DesktopClientMfa(Box::new(
+                    DesktopClientMfaEvent::HardwareKeyRegistered {
+                        device: device.clone(),
+                        fingerprint: "abcdef0123456789".repeat(4),
+                        backing:
+                            xguard_common::db::models::device_hardware_key::HardwareKeyBacking::Tpm,
+                        attestation_status: xguard_common::db::models::device_hardware_key::HardwareKeyAttestationStatus::Reported,
+                    },
+                )),
+                None,
+            ),
+            event_type: EventType::DeviceHardwareKeyRegistered,
+            module: ActivityLogModule::Posture,
+            description_contains: Some("Registered TPM 2.0 hardware key"),
+        },
+        EventTestCase {
+            name: "HardwareKeySignatureFailed",
+            message: bidi_msg(
+                BidiStreamEventType::DesktopClientMfa(Box::new(
+                    DesktopClientMfaEvent::HardwareKeySignatureFailed {
+                        device: device.clone(),
+                        location: Some(location.clone()),
+                        key_fingerprint: Some("abcdef0123456789".repeat(4)),
+                        reason: "signature mismatch".into(),
+                    },
+                )),
+                Some(location.clone()),
+            ),
+            event_type: EventType::DeviceHardwareKeySignatureFailed,
+            module: ActivityLogModule::Posture,
+            description_contains: Some("Hardware key signature verification failed"),
         },
     ];
 

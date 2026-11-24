@@ -388,6 +388,17 @@ pub fn get_api_event_description(event: &ApiEventType) -> Option<String> {
         ApiEventType::DevicePostureQuarantineReleased { device, location } => Some(format!(
             "Released the posture quarantine of device {device} in location {location}"
         )),
+        ApiEventType::DeviceHardwareKeyRevoked {
+            device,
+            owner,
+            fingerprint,
+            backing,
+        } => Some(format!(
+            "Revoked {} hardware key ({}) of device {device} owned by {}",
+            backing.display_name(),
+            &fingerprint[..fingerprint.len().min(12)],
+            owner.username
+        )),
     }
 }
 

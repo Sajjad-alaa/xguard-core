@@ -6,6 +6,7 @@ pub mod certificates;
 pub mod client_downloads;
 pub mod client_settings;
 pub mod device;
+pub mod device_hardware_key;
 pub mod device_limit;
 pub mod device_login;
 pub mod device_posture;
@@ -42,6 +43,9 @@ pub use biometric_auth::{BiometricAuth, BiometricChallenge};
 pub use certificates::{Certificates, CoreCertSource, ProxyCertSource};
 pub use client_settings::{ClientSettings, ClientTrafficPolicy};
 pub use device::{Device, DeviceConfig, DeviceError, DeviceNetworkInfo, DeviceType};
+pub use device_hardware_key::{
+    DeviceHardwareKey, DeviceHardwareKeyView, HardwareKeyAttestationStatus, HardwareKeyBacking,
+};
 pub use device_login::DeviceLoginEvent;
 pub use error::ModelError;
 pub use initial_setup_wizard::{InitialSetupState, InitialSetupStep};

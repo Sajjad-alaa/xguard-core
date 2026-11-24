@@ -470,6 +470,7 @@ export type UserProfileResponse = {
 
 export interface UserDevice extends Device {
   biometry_enabled: boolean;
+  hardware_key?: DeviceHardwareKeyView | null;
 }
 
 export interface UserProfile {
@@ -1211,6 +1212,26 @@ export interface DesktopProbeRule {
   ad_domain_name?: string | null;
 }
 
+/** Where a device's P-256 identity key is stored. */
+export type HardwareKeyBacking =
+  | 'software'
+  | 'tee'
+  | 'tpm'
+  | 'secure_enclave'
+  | 'strongbox';
+
+export type HardwareKeyAttestationStatus = 'reported' | 'verified' | 'failed';
+
+export interface DeviceHardwareKeyView {
+  fingerprint: string;
+  backing: HardwareKeyBacking;
+  attestation_status: HardwareKeyAttestationStatus;
+  attestation_format: string | null;
+  registered_at: string;
+  last_verified_at: string | null;
+  revoked_at: string | null;
+}
+
 /** Requirements for one operating system. Versions are dotted numbers such as `14.5`. */
 export type ApiDevicePostureOsRule =
   | ({
@@ -1222,6 +1243,7 @@ export type ApiDevicePostureOsRule =
       antivirus_required: boolean | null;
       ad_domain_joined_required: boolean | null;
       windows_security_update_max_age: number | null;
+      hardware_key_min_backing?: HardwareKeyBacking | null;
     } & DesktopProbeRule)
   | ({
       os_type: 'macos';
@@ -1233,6 +1255,7 @@ export type ApiDevicePostureOsRule =
       antivirus_required?: boolean | null;
       ad_domain_joined_required?: boolean | null;
       security_update_max_age?: number | null;
+      hardware_key_min_backing?: HardwareKeyBacking | null;
     } & DesktopProbeRule)
   | ({
       os_type: 'linux';
@@ -1243,6 +1266,7 @@ export type ApiDevicePostureOsRule =
       antivirus_required?: boolean | null;
       ad_domain_joined_required?: boolean | null;
       security_update_max_age?: number | null;
+      hardware_key_min_backing?: HardwareKeyBacking | null;
     } & DesktopProbeRule)
   | {
       os_type: 'ios';
@@ -1251,6 +1275,7 @@ export type ApiDevicePostureOsRule =
       disk_encryption_required?: boolean | null;
       /** Managed app configuration present. */
       mdm_enrolled_required?: boolean | null;
+      hardware_key_min_backing?: HardwareKeyBacking | null;
     }
   | {
       os_type: 'android';
@@ -1263,6 +1288,7 @@ export type ApiDevicePostureOsRule =
       mdm_enrolled_required?: boolean | null;
       /** Developer options and USB debugging off. */
       developer_mode_disabled_required?: boolean | null;
+      hardware_key_min_backing?: HardwareKeyBacking | null;
     };
 
 export type DevicePostureOsType = ApiDevicePostureOsRule['os_type'];
@@ -1390,6 +1416,7 @@ export interface DevicePostureView {
   device_id: number;
   device_name: string;
   snapshot: DevicePostureSnapshot | null;
+  hardware_key?: DeviceHardwareKeyView | null;
 }
 
 export type InitialSetupStepValue =

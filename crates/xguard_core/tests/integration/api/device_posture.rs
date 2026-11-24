@@ -6,9 +6,15 @@ use xguard_common::{
         Id,
         models::{
             Device, DeviceType,
+            device::WireguardNetworkDevice,
+            device_hardware_key::{
+                DeviceHardwareKey, HardwareKeyAttestationStatus, HardwareKeyBacking,
+            },
             device_posture::{
                 DevicePosture, LocationPostures, PostureAction, PostureQuarantine, PostureSnapshot,
             },
+            polling_token::PollingToken,
+            vpn_client_session::{VpnClientSession, VpnClientSessionState},
         },
     },
     gateway_event::GatewayCommand,
@@ -802,6 +808,134 @@ async fn test_device_posture_continuous_settings_and_quarantine(
     );
     assert_eq!(
         client.delete(&path).send().await.status(),
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[sqlx::test]
+async fn test_device_hardware_key_view_and_admin_revoke(
+    _: PgPoolOptions,
+    options: PgConnectOptions,
+) {
+    let pool = setup_pool(options).await;
+    let (mut client, _) = make_test_client(pool.clone()).await;
+    authenticate_admin(&mut client).await;
+
+    let response = make_network(&client, "hwkey-net").await;
+    let location: Value = response.json().await;
+    let location_id = location["id"].as_i64().unwrap();
+    client.drain_all_events();
+    let user = get_db_user(&pool, "hpotter").await;
+    let device = Device::new(
+        "hw-laptop".into(),
+        "mQRWxvJkSRvfxxpDEkPYRnimpvX1ZqmBzmxeocBpi14=".into(),
+        user.id,
+        DeviceType::User,
+        None,
+        true,
+    )
+    .save(&pool)
+    .await
+    .unwrap();
+    WireguardNetworkDevice::new(location_id, device.id, vec!["10.11.0.2".parse().unwrap()])
+        .insert(&pool)
+        .await
+        .unwrap();
+    let (polling_token, _) = PollingToken::new(device.id);
+    polling_token.save(&pool).await.unwrap();
+    let session = VpnClientSession::new(
+        location_id,
+        user.id,
+        device.id,
+        Some(chrono::Utc::now().naive_utc()),
+        true,
+    )
+    .save(&pool)
+    .await
+    .unwrap();
+
+    let spki = vec![0x30u8; 91];
+    let fingerprint = "a".repeat(64);
+    assert!(
+        DeviceHardwareKey::insert_if_absent(
+            &pool,
+            device.id,
+            &spki,
+            &fingerprint,
+            HardwareKeyBacking::Tpm,
+            HardwareKeyAttestationStatus::Reported,
+            Some("tpm_ek_cert"),
+            None,
+        )
+        .await
+        .unwrap()
+    );
+
+    let view: Value = client
+        .get(format!("/api/v1/device/{}/posture", device.id))
+        .send()
+        .await
+        .json()
+        .await;
+    assert_eq!(view["hardware_key"]["fingerprint"], fingerprint);
+    assert_eq!(view["hardware_key"]["backing"], "tpm");
+    assert_eq!(view["hardware_key"]["attestation_status"], "reported");
+    assert!(view["hardware_key"]["revoked_at"].is_null());
+
+    // Non-admin cannot revoke a device hardware key.
+    let revoke_path = format!("/api/v1/device/{}/hardware-key/revoke", device.id);
+    client.login_user("hpotter", "pass123").await;
+    assert_eq!(
+        client.post(&revoke_path).send().await.status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Admin revoke updates DB, drops tokens, marks unconfigured, disconnects session, and audits.
+    authenticate_admin(&mut client).await;
+    client.drain_all_events();
+    let res = client.post(&revoke_path).send().await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let body: Value = res.json().await;
+    assert_eq!(body["fingerprint"], fingerprint);
+    assert!(!body["revoked_at"].is_null());
+
+    let tokens_left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pollingtoken WHERE device_id = $1")
+        .bind(device.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(tokens_left, 0);
+    let updated_device = Device::find_by_id(&pool, device.id).await.unwrap().unwrap();
+    assert!(!updated_device.configured);
+    let active_sessions =
+        VpnClientSession::get_all_active_device_sessions_in_location(&pool, location_id, device.id)
+            .await
+            .unwrap();
+    assert!(active_sessions.is_empty());
+    let updated_session = VpnClientSession::find_by_id(&pool, session.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(updated_session.state, VpnClientSessionState::Disconnected);
+
+    let events = client.drain_all_events();
+    assert!(matches!(
+        &events[..],
+        [(
+            ApiEventType::DeviceHardwareKeyRevoked {
+                device: revoked_dev,
+                fingerprint: revoked_fp,
+                backing: HardwareKeyBacking::Tpm,
+                ..
+            },
+            _,
+            _,
+        )] if revoked_dev.id == device.id && revoked_fp == &fingerprint
+    ));
+
+    // Repeat revoke returns 404.
+    assert_eq!(
+        client.post(&revoke_path).send().await.status(),
         StatusCode::NOT_FOUND
     );
 }

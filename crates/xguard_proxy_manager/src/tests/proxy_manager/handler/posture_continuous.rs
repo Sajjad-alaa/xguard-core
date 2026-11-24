@@ -150,6 +150,7 @@ impl Connected {
             pubkey: self.device.wireguard_pubkey.clone(),
             token: self.token.clone(),
             posture: Some(facts(disk_encrypted)),
+            hardware_signature: None,
         });
         self.send(payload).await
     }
@@ -190,6 +191,7 @@ impl Connected {
             client_version: "2.4.0".into(),
             facts,
             digest: digest.to_owned(),
+            hardware_key_signature: None, hardware_key_fingerprint: None,
         });
         self.send(payload).await
     }
@@ -648,6 +650,7 @@ async fn test_quarantined_device_mfa_start_refused(_: PgPoolOptions, options: Pg
                 pubkey: device.wireguard_pubkey.clone(),
                 method: xguard_proto::client_types::MfaMethod::Totp as i32,
                 posture: Some(facts(true)),
+                hardware_signature: None,
             },
         )),
     });
@@ -659,6 +662,198 @@ async fn test_quarantined_device_mfa_start_refused(_: PgPoolOptions, options: Pg
         message.starts_with("Device posture check failed: "),
         "{message}"
     );
+
+    context.finish().await.expect_server_finished().await;
+}
+
+#[sqlx::test]
+async fn test_continuous_posture_hardware_key_signatures(
+    _: PgPoolOptions,
+    options: PgConnectOptions,
+) {
+    use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+    use p256::{
+        ecdsa::{DerSignature, SigningKey, signature::Signer},
+        pkcs8::EncodePublicKey,
+    };
+    use rand::rngs::OsRng;
+    use xguard_common::db::models::device_hardware_key::HardwareKeyBacking as DbBacking;
+    use xguard_core::posture::{continuous::digest::facts_digest, hwkey};
+    use xguard_proto::client_types::{
+        DeviceKeyChallengeRequest, DeviceKeyRegisterRequest, HardwareKeyBacking as ProtoBacking,
+        HardwareKeySignature,
+    };
+
+    let mut context = HandlerTestContext::new(options).await;
+    complete_proxy_handshake(&mut context).await;
+    let network = create_network(&context.pool).await;
+    let (_, device) = create_user_with_device(&context.pool).await;
+    let token = {
+        let (token, secret) = PollingToken::new(device.id);
+        token.save(&context.pool).await.unwrap();
+        secret
+    };
+    attach_policy(&context.pool, network.id, PostureAction::Disconnect).await;
+    context.continuous.set_rate_limit(false);
+
+    // Enroll a hardware key over the proxy gRPC channel.
+    context.mock_proxy().send_request(CoreRequest {
+        id: 1,
+        device_info: Some(make_device_info()),
+        payload: Some(core_request::Payload::DeviceKeyChallenge(
+            DeviceKeyChallengeRequest {
+                pubkey: device.wireguard_pubkey.clone(),
+                token: token.clone(),
+            },
+        )),
+    });
+    let ch_resp = context.mock_proxy_mut().recv_outbound().await;
+    let Some(core_response::Payload::DeviceKeyChallenge(ch)) = ch_resp.payload else {
+        panic!("expected DeviceKeyChallenge");
+    };
+
+    let sk = SigningKey::random(&mut OsRng);
+    let spki = sk.verifying_key().to_public_key_der().unwrap();
+    let fp = hwkey::spki_fingerprint(spki.as_bytes());
+    let reg_msg = hwkey::register_message(&device.wireguard_pubkey, &ch.nonce, DbBacking::Tpm, &fp);
+    let reg_sig: DerSignature = sk.sign(&reg_msg);
+
+    context.mock_proxy().send_request(CoreRequest {
+        id: 2,
+        device_info: Some(make_device_info()),
+        payload: Some(core_request::Payload::DeviceKeyRegister(
+            DeviceKeyRegisterRequest {
+                pubkey: device.wireguard_pubkey.clone(),
+                token: token.clone(),
+                nonce: ch.nonce,
+                public_key_spki_b64: BASE64.encode(spki.as_bytes()),
+                backing: ProtoBacking::Tpm as i32,
+                proof_signature: BASE64.encode(reg_sig.as_bytes()),
+                attestation: None,
+            },
+        )),
+    });
+    let reg_resp = context.mock_proxy_mut().recv_outbound().await;
+    assert!(matches!(
+        reg_resp.payload,
+        Some(core_response::Payload::DeviceKeyRegister(_))
+    ));
+
+    // Signed PostureConnect succeeds.
+    let ok_facts = facts(true);
+    let ok_digest = facts_digest(&ok_facts);
+    let ts = chrono::Utc::now().timestamp();
+    let conn_nonce = "cont-connect-nonce-123456";
+    let conn_msg = hwkey::connect_message(
+        network.id,
+        &device.wireguard_pubkey,
+        ts,
+        conn_nonce,
+        &ok_digest,
+    );
+    let conn_sig: DerSignature = sk.sign(&conn_msg);
+    context.mock_proxy().send_request(CoreRequest {
+        id: 3,
+        device_info: Some(make_device_info()),
+        payload: Some(core_request::Payload::PostureConnect(
+            PostureConnectRequest {
+                location_id: network.id,
+                pubkey: device.wireguard_pubkey.clone(),
+                token: token.clone(),
+                posture: Some(ok_facts.clone()),
+                hardware_signature: Some(HardwareKeySignature {
+                    key_fingerprint: fp.clone(),
+                    timestamp: ts,
+                    nonce: conn_nonce.into(),
+                    signature: BASE64.encode(conn_sig.as_bytes()),
+                }),
+            },
+        )),
+    });
+    let conn_resp = context.mock_proxy_mut().recv_outbound().await;
+    assert!(matches!(
+        conn_resp.payload,
+        Some(core_response::Payload::PostureConnect(_))
+    ));
+
+    // Challenge -> unsigned report fails with PostureSignatureInvalid without consuming nonce.
+    context.mock_proxy().send_request(CoreRequest {
+        id: 4,
+        device_info: Some(make_device_info()),
+        payload: Some(core_request::Payload::PostureChallenge(
+            PostureChallengeRequest {
+                location_id: network.id,
+                pubkey: device.wireguard_pubkey.clone(),
+                token: token.clone(),
+            },
+        )),
+    });
+    let Some(core_response::Payload::PostureChallenge(ch1)) =
+        context.mock_proxy_mut().recv_outbound().await.payload
+    else {
+        panic!("expected PostureChallenge");
+    };
+
+    context.mock_proxy().send_request(CoreRequest {
+        id: 5,
+        device_info: Some(make_device_info()),
+        payload: Some(core_request::Payload::PostureReport(PostureReportRequest {
+            location_id: network.id,
+            pubkey: device.wireguard_pubkey.clone(),
+            token: token.clone(),
+            nonce: ch1.nonce.clone(),
+            sequence: 1,
+            client_version: "2.4.0".into(),
+            facts: Some(ok_facts.clone()),
+            digest: String::new(),
+            hardware_key_signature: None,
+            hardware_key_fingerprint: None,
+        })),
+    });
+    let (_, _, code) = assert_error_response_full(&context.mock_proxy_mut().recv_outbound().await);
+    assert_eq!(code, CoreErrorCode::PostureSignatureInvalid);
+
+    // Same nonce still works when properly signed! First failing compliance disconnects with fp.
+    let bad_facts = facts(false);
+    let bad_digest = facts_digest(&bad_facts);
+    let rep_msg = hwkey::report_message(network.id, &device.wireguard_pubkey, &ch1.nonce, 1, &bad_digest);
+    let rep_sig: DerSignature = sk.sign(&rep_msg);
+    context.mock_proxy().send_request(CoreRequest {
+        id: 6,
+        device_info: Some(make_device_info()),
+        payload: Some(core_request::Payload::PostureReport(PostureReportRequest {
+            location_id: network.id,
+            pubkey: device.wireguard_pubkey.clone(),
+            token,
+            nonce: ch1.nonce,
+            sequence: 1,
+            client_version: "2.4.0".into(),
+            facts: Some(bad_facts),
+            digest: String::new(),
+            hardware_key_signature: Some(BASE64.encode(rep_sig.as_bytes())),
+            hardware_key_fingerprint: Some(fp.clone()),
+        })),
+    });
+    let Some(core_response::Payload::PostureReport(rep)) =
+        context.mock_proxy_mut().recv_outbound().await.payload
+    else {
+        panic!("expected PostureReport");
+    };
+    assert_eq!(status(&rep), PostureReportStatus::NonCompliant);
+    assert!(rep.session_ended);
+
+    let mut compliance_lost_fp = None;
+    while let Ok(ev) = context.bidi_events_rx.try_recv() {
+        if let BidiStreamEventType::DesktopClientMfa(inner) = ev.event
+            && let DesktopClientMfaEvent::PostureComplianceLost {
+                hardware_key_fingerprint,
+                ..
+            } = *inner
+        {
+            compliance_lost_fp = hardware_key_fingerprint;
+        }
+    }
+    assert_eq!(compliance_lost_fp.as_deref(), Some(fp.as_str()));
 
     context.finish().await.expect_server_finished().await;
 }

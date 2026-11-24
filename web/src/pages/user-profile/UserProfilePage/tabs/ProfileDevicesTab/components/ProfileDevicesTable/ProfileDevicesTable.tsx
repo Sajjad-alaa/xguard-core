@@ -154,6 +154,34 @@ const DevicesTable = ({ rowData }: { rowData: RowData[] }) => {
           testId: 'device-posture',
           onClick: () => openModal(ModalName.DevicePosture, { deviceId: row.id }),
         });
+        if (row.hardware_key && !row.hardware_key.revoked_at) {
+          items.push({
+            text: m.profile_devices_menu_revoke_hwkey(),
+            icon: 'cancel',
+            variant: 'danger',
+            testId: 'revoke-device-hwkey-menu',
+            onClick: () =>
+              openModal(ModalName.ConfirmAction, {
+                title: m.posture_device_hwkey_revoke_title(),
+                contentMd: m.posture_device_hwkey_revoke_body({ name: row.name }),
+                actionPromise: () => api.devicePosture.revokeDeviceHardwareKey(row.id),
+                invalidateKeys: [
+                  ['device-posture', row.id],
+                  ['user'],
+                  ['user', username],
+                  ['network'],
+                  ['device', 'all'],
+                ],
+                submitProps: {
+                  text: m.posture_device_hwkey_revoke(),
+                  variant: 'critical',
+                },
+                onSuccess: () =>
+                  Snackbar.success(m.posture_device_hwkey_revoke_success()),
+                onError: () => Snackbar.error(m.posture_device_hwkey_revoke_failed()),
+              }),
+          });
+        }
         items.push({
           text: m.profile_devices_menu_ip_settings(),
           icon: 'gateway',
@@ -252,6 +280,33 @@ const DevicesTable = ({ rowData }: { rowData: RowData[] }) => {
               </TooltipProvider>
             )}
             <span>{info.getValue()}</span>
+            {info.row.original.hardware_key && (
+              <TooltipProvider>
+                <TooltipTrigger>
+                  <Badge
+                    variant={
+                      info.row.original.hardware_key.revoked_at
+                        ? 'critical'
+                        : info.row.original.hardware_key.attestation_status === 'verified'
+                          ? 'success'
+                          : 'neutral'
+                    }
+                    icon="key"
+                    showIcon
+                    text={
+                      info.row.original.hardware_key.revoked_at
+                        ? m.profile_devices_hwkey_revoked_badge()
+                        : info.row.original.hardware_key.backing === 'secure_enclave'
+                          ? 'SE'
+                          : info.row.original.hardware_key.backing.toUpperCase()
+                    }
+                  />
+                </TooltipTrigger>
+                <TooltipContent>
+                  <p>{info.row.original.hardware_key.fingerprint}</p>
+                </TooltipContent>
+              </TooltipProvider>
+            )}
           </TableCell>
         ),
       }),

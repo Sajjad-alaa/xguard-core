@@ -90,6 +90,7 @@ async fn test_legacy_mfa_start_rejects_fido2(_: PgPoolOptions, options: PgConnec
                 location_id: 0,
                 pubkey: String::new(),
                 method: MfaMethod::Fido2 as i32,
+                hardware_signature: None,
             },
             device_info(),
         )
@@ -151,6 +152,7 @@ async fn test_mfa_start_rejects_non_derivable_location_with_update_message(
                 location_id: location.id,
                 pubkey: device.wireguard_pubkey.clone(),
                 method: MfaMethod::Totp as i32,
+                hardware_signature: None,
             },
             device_info(),
         )
@@ -585,6 +587,7 @@ async fn setup_totp_mfa_server(
                 location_id: location.id,
                 pubkey: device.wireguard_pubkey.clone(),
                 method: MfaMethod::Totp as i32,
+                hardware_signature: None,
             },
             device_info(),
         )
@@ -834,6 +837,7 @@ async fn test_legacy_mfa_start_supersedes_parked_waiter_with_defined_result(
                 location_id,
                 pubkey,
                 method: MfaMethod::Totp as i32,
+                hardware_signature: None,
             },
             device_info(),
         )
@@ -875,6 +879,7 @@ async fn test_legacy_mfa_finish_totp_authorizes_session(
                 location_id: location.id,
                 pubkey: device.wireguard_pubkey.clone(),
                 method: MfaMethod::Totp as i32,
+                hardware_signature: None,
             },
             device_info(),
         )
@@ -979,6 +984,7 @@ async fn test_legacy_mfa_finish_failure_cap_deletes_session(
                 location_id: location.id,
                 pubkey: device.wireguard_pubkey.clone(),
                 method: MfaMethod::Totp as i32,
+                hardware_signature: None,
             },
             device_info(),
         )
@@ -1092,6 +1098,7 @@ async fn test_mfa_flow_remote_wakes_matching_attempt_and_delivers_psk(
                 location_id,
                 pubkey: pubkey.clone(),
                 selected_methods: vec![MfaMethod::MobileApprove as i32],
+                hardware_signature: None,
             },
             device_info(),
         )
@@ -1235,6 +1242,7 @@ async fn test_mfa_flow_remote_observes_approval_before_registration(
                 location_id,
                 pubkey: pubkey.clone(),
                 selected_methods: vec![MfaMethod::MobileApprove as i32],
+                hardware_signature: None,
             },
             device_info(),
         )
@@ -1342,6 +1350,7 @@ async fn test_mfa_flow_remote_timeout_cleans_its_waiter(
                 location_id,
                 pubkey: pubkey.clone(),
                 selected_methods: vec![MfaMethod::MobileApprove as i32],
+                hardware_signature: None,
             },
             device_info(),
         )
@@ -1458,6 +1467,7 @@ async fn test_mfa_flow_start_returns_initial_attempt(_: PgPoolOptions, options: 
                 location_id,
                 pubkey,
                 selected_methods: vec![MfaMethod::Totp as i32],
+                hardware_signature: None,
             },
             device_info(),
         )
@@ -1503,6 +1513,7 @@ async fn test_mfa_flow_start_rejection_does_not_create_session(
                 location_id,
                 pubkey,
                 selected_methods: vec![MfaMethod::Fido2 as i32],
+                hardware_signature: None,
             },
             device_info(),
         )
@@ -1540,6 +1551,7 @@ async fn test_mfa_flow_step_start_returns_typed_attempt(
                 location_id,
                 pubkey,
                 selected_methods: vec![MfaMethod::Totp as i32],
+                hardware_signature: None,
             },
             device_info(),
         )
@@ -1627,6 +1639,7 @@ async fn test_mfa_flow_step_finish_rejects_untyped_totp_submission(
                 location_id,
                 pubkey,
                 selected_methods: vec![MfaMethod::Totp as i32],
+                hardware_signature: None,
             },
             device_info(),
         )
@@ -1689,6 +1702,7 @@ async fn test_mfa_flow_remote_rejects_non_mobile_step(_: PgPoolOptions, options:
                 location_id,
                 pubkey,
                 selected_methods: vec![MfaMethod::Totp as i32],
+                hardware_signature: None,
             },
             device_info(),
         )
@@ -1744,6 +1758,7 @@ async fn test_legacy_mfa_start_supersedes_existing_session(
         location_id: location.id,
         pubkey: device.wireguard_pubkey.clone(),
         method: MfaMethod::Totp as i32,
+        hardware_signature: None,
     };
 
     let first = server
@@ -1823,6 +1838,7 @@ async fn test_legacy_mfa_start_rejects_bad_device_info_without_persisting(
         location_id: location.id,
         pubkey: device.wireguard_pubkey.clone(),
         method: MfaMethod::Totp as i32,
+        hardware_signature: None,
     };
 
     let established = server
@@ -1880,6 +1896,7 @@ async fn test_finish_survives_server_restart(_: PgPoolOptions, options: PgConnec
                 location_id: location.id,
                 pubkey: device.wireguard_pubkey.clone(),
                 method: MfaMethod::Totp as i32,
+                hardware_signature: None,
             },
             device_info(),
         )
@@ -2035,6 +2052,7 @@ mod posture {
             pubkey: device.wireguard_pubkey.clone(),
             method: MfaMethod::Totp as i32,
             posture,
+            hardware_signature: None,
         };
 
         // Old clients send nothing: refused before emitting events or writing snapshots.
@@ -2082,6 +2100,7 @@ mod posture {
                     pubkey: device.wireguard_pubkey.clone(),
                     selected_methods: vec![MfaMethod::Totp as i32],
                     posture: Some(facts(false)),
+                    hardware_signature: None,
                 },
                 device_info(),
             )
@@ -2165,6 +2184,7 @@ mod posture {
                         pubkey: device.wireguard_pubkey.clone(),
                         method: MfaMethod::Totp as i32,
                         posture: Some(facts(true)),
+                        hardware_signature: None,
                     },
                     device_info(),
                 )
@@ -2270,6 +2290,7 @@ mod posture {
             pubkey: pubkey.into(),
             token: token.into(),
             posture: Some(facts(disk_encrypted)),
+            hardware_signature: None,
         };
 
         // Without posture policies the key is empty and no session is created.
@@ -2385,6 +2406,7 @@ mod posture {
                     pubkey: device.wireguard_pubkey.clone(),
                     token,
                     posture: Some(facts(true)),
+                    hardware_signature: None,
                 },
                 device_info(),
             )
@@ -2450,5 +2472,228 @@ mod posture {
             .unwrap()
             .unwrap();
         assert!(!snapshot.compliant);
+    }
+
+    #[sqlx::test]
+    async fn test_hardware_key_registration_connect_mfa_and_revocation(
+        _: PgPoolOptions,
+        options: PgConnectOptions,
+    ) {
+        use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+        use p256::{
+            ecdsa::{DerSignature, SigningKey, signature::Signer},
+            pkcs8::EncodePublicKey,
+        };
+        use rand::rngs::OsRng;
+        use xguard_common::db::models::device_hardware_key::{
+            DeviceHardwareKey, HardwareKeyBacking as DbBacking,
+        };
+        use xguard_proto::client_types::{
+            DeviceKeyChallengeRequest, DeviceKeyRegisterRequest,
+            HardwareKeyBacking as ProtoBacking, HardwareKeySignature,
+        };
+
+        let pool = setup_pool(options).await;
+        initialize_current_settings(&pool).await.unwrap();
+        let mut location = create_mfa_location(&pool).await;
+        location.mfa_enabled = false;
+        location.save(&pool).await.unwrap();
+        let mut user = create_user(&pool).await;
+        user.totp_secret = Some(vec![7u8; 10]);
+        user.totp_enabled = true;
+        user.save(&pool).await.unwrap();
+        let device = create_device(&pool, user.id).await;
+        attach_device_to_location(&pool, location.id, device.id).await;
+        attach_policy(&pool, location.id, false).await;
+        let token = {
+            let (token, secret) = PollingToken::new(device.id);
+            token.save(&pool).await.unwrap();
+            secret
+        };
+        let (server, mut event_rx, _gateway_rx) = make_server(pool.clone());
+
+        // 1. Challenge + register.
+        let ch = server
+            .device_key_challenge(DeviceKeyChallengeRequest {
+                pubkey: device.wireguard_pubkey.clone(),
+                token: token.clone(),
+            })
+            .await
+            .unwrap();
+        let sk = SigningKey::random(&mut OsRng);
+        let spki_der = sk.verifying_key().to_public_key_der().unwrap();
+        let spki_b64 = BASE64.encode(spki_der.as_bytes());
+        let fp = crate::posture::hwkey::spki_fingerprint(spki_der.as_bytes());
+        let reg_msg = crate::posture::hwkey::register_message(
+            &device.wireguard_pubkey,
+            &ch.nonce,
+            DbBacking::Tpm,
+            &fp,
+        );
+        let reg_sig: DerSignature = sk.sign(&reg_msg);
+        let reg = server
+            .device_key_register(
+                DeviceKeyRegisterRequest {
+                    pubkey: device.wireguard_pubkey.clone(),
+                    token: token.clone(),
+                    nonce: ch.nonce,
+                    public_key_spki_b64: spki_b64,
+                    backing: ProtoBacking::Tpm as i32,
+                    proof_signature: BASE64.encode(reg_sig.as_bytes()),
+                    attestation: None,
+                },
+                device_info(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reg.fingerprint, fp);
+
+        // Duplicate registration is rejected.
+        let dup_err = server
+            .device_key_challenge(DeviceKeyChallengeRequest {
+                pubkey: device.wireguard_pubkey.clone(),
+                token: token.clone(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            CoreError::from(dup_err).code(),
+            CoreErrorCode::DeviceKeyAlreadyRegistered
+        );
+
+        // 2. Unsigned PostureConnect is rejected & audited.
+        while event_rx.try_recv().is_ok() {}
+        let unsigned_err = server
+            .posture_connect(
+                PostureConnectRequest {
+                    location_id: location.id,
+                    pubkey: device.wireguard_pubkey.clone(),
+                    token: token.clone(),
+                    posture: Some(facts(true)),
+                    hardware_signature: None,
+                },
+                device_info(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            CoreError::from(unsigned_err).code(),
+            CoreErrorCode::PostureSignatureInvalid
+        );
+        let mut saw_sig_fail = false;
+        while let Ok(ev) = event_rx.try_recv() {
+            if matches!(
+                posture_event(ev),
+                DesktopClientMfaEvent::HardwareKeySignatureFailed { .. }
+            ) {
+                saw_sig_fail = true;
+            }
+        }
+        assert!(saw_sig_fail);
+
+        // 3. Valid signature passes and updates last_verified_at; replay is refused.
+        let raw_facts = facts(true);
+        let digest = crate::posture::continuous::digest::facts_digest(&raw_facts);
+        let ts = Utc::now().timestamp();
+        let conn_nonce = "connect-nonce-12345678".to_owned();
+        let conn_msg = crate::posture::hwkey::connect_message(
+            location.id,
+            &device.wireguard_pubkey,
+            ts,
+            &conn_nonce,
+            &digest,
+        );
+        let conn_sig: DerSignature = sk.sign(&conn_msg);
+        let hw_sig = HardwareKeySignature {
+            key_fingerprint: fp.clone(),
+            timestamp: ts,
+            nonce: conn_nonce,
+            signature: BASE64.encode(conn_sig.as_bytes()),
+        };
+        server
+            .posture_connect(
+                PostureConnectRequest {
+                    location_id: location.id,
+                    pubkey: device.wireguard_pubkey.clone(),
+                    token: token.clone(),
+                    posture: Some(raw_facts.clone()),
+                    hardware_signature: Some(hw_sig.clone()),
+                },
+                device_info(),
+            )
+            .await
+            .unwrap();
+        let db_key = DeviceHardwareKey::find_by_device(&pool, device.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(db_key.last_verified_at.is_some());
+
+        let replay_err = server
+            .posture_connect(
+                PostureConnectRequest {
+                    location_id: location.id,
+                    pubkey: device.wireguard_pubkey.clone(),
+                    token: token.clone(),
+                    posture: Some(raw_facts.clone()),
+                    hardware_signature: Some(hw_sig),
+                },
+                device_info(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            CoreError::from(replay_err).code(),
+            CoreErrorCode::PostureSignatureInvalid
+        );
+
+        // 4. MFA start requires valid hardware signature too.
+        location.mfa_enabled = true;
+        location.save(&pool).await.unwrap();
+        create_and_assign_mfa_flow(&pool, location.id).await;
+        let mfa_nonce = "mfa-start-nonce-123456".to_owned();
+        let mfa_msg = crate::posture::hwkey::mfa_start_message(
+            location.id,
+            &device.wireguard_pubkey,
+            ts,
+            &mfa_nonce,
+            &digest,
+        );
+        let mfa_sig: DerSignature = sk.sign(&mfa_msg);
+        server
+            .mfa_flow_start(
+                MfaFlowStartRequest {
+                    location_id: location.id,
+                    pubkey: device.wireguard_pubkey.clone(),
+                    selected_methods: vec![MfaMethod::Totp as i32],
+                    posture: Some(raw_facts),
+                    hardware_signature: Some(HardwareKeySignature {
+                        key_fingerprint: fp.clone(),
+                        timestamp: ts,
+                        nonce: mfa_nonce,
+                        signature: BASE64.encode(mfa_sig.as_bytes()),
+                    }),
+                },
+                device_info(),
+            )
+            .await
+            .unwrap();
+
+        // 5. Revoked key returns DeviceRevoked.
+        DeviceHardwareKey::revoke(&pool, device.id, user.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let revoked_err = server
+            .device_key_challenge(DeviceKeyChallengeRequest {
+                pubkey: device.wireguard_pubkey,
+                token,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            CoreError::from(revoked_err).code(),
+            CoreErrorCode::DeviceRevoked
+        );
     }
 }

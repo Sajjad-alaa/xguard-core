@@ -1138,6 +1138,7 @@ impl EnrollmentServer {
             configs: wire_configs,
             instance: Some(instance_info.into()),
             token: Some(token_secret),
+            hardware_key_fingerprint: None,
         };
 
         // Prepare event context and push the event

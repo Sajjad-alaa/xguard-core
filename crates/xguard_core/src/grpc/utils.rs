@@ -210,6 +210,21 @@ pub async fn build_device_config_response(
         }
     }
 
+    let hardware_key_fingerprint =
+        xguard_common::db::models::device_hardware_key::DeviceHardwareKey::find_by_device(
+            pool, device.id,
+        )
+        .await
+        .map_err(|err| {
+            error!(
+                "Failed to fetch hardware key for device {}: {err}",
+                device.id
+            );
+            Status::internal("unexpected error")
+        })?
+        .filter(|key| key.is_active())
+        .map(|key| key.fingerprint);
+
     info!(
         "User {}({}) device {}({}) automatically fetched the newest configuration.",
         user.username, user.id, device.name, device.id
@@ -220,6 +235,7 @@ pub async fn build_device_config_response(
         configs,
         instance: Some(instance_info.into()),
         token,
+        hardware_key_fingerprint,
     })
 }
 

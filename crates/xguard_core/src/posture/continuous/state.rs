@@ -137,6 +137,8 @@ pub struct SessionState {
     pub settings: Settings,
     /// Digests of the device's polling tokens, once a challenge authenticated the device.
     token_digests: Vec<String>,
+    /// Active hardware-bound P-256 public key SPKI DER and SHA-256 hex fingerprint, if enrolled.
+    pub(crate) hardware_key: Option<(Vec<u8>, String)>,
     nonce: Option<Nonce>,
     pub last_sequence: u64,
     /// Digest of the facts last evaluated.
@@ -163,6 +165,7 @@ impl SessionState {
             session_id,
             settings,
             token_digests: Vec::new(),
+            hardware_key: None,
             nonce: None,
             last_sequence: 0,
             digest: None,
@@ -351,6 +354,7 @@ impl Store {
         if let Some(old) = replaced {
             // Same device: keep its credentials and never let the sequence go back.
             state.token_digests = old.token_digests;
+            state.hardware_key = old.hardware_key;
             state.last_sequence = old.last_sequence;
         }
         self.sessions.insert(key, state);
@@ -384,6 +388,27 @@ impl Store {
         if let Some(state) = self.sessions.get_mut(key) {
             state.token_digests = token_digests;
         }
+    }
+
+    /// Stores or clears the cached active hardware key `(spki_der, fingerprint)` for `key`.
+    pub fn set_hardware_key(&mut self, key: &Key, hardware_key: Option<(Vec<u8>, String)>) {
+        if let Some(state) = self.sessions.get_mut(key) {
+            state.hardware_key = hardware_key;
+        }
+    }
+
+    /// Removes all tracked sessions and identity mappings for `device_id`.
+    pub fn remove_device(&mut self, device_id: Id) {
+        let keys: Vec<Key> = self
+            .sessions
+            .keys()
+            .copied()
+            .filter(|(id, _)| *id == device_id)
+            .collect();
+        for key in keys {
+            self.remove(&key);
+        }
+        self.by_pubkey.retain(|_, id| *id != device_id);
     }
 
     /// The tracked session of `pubkey` in `location_id` when `token_digest` is one of its

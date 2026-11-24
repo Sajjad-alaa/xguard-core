@@ -447,6 +447,13 @@ pub enum ApiEventType {
         device: Device<Id>,
         location: WireguardNetwork<Id>,
     },
+    /// An admin revoked a device's hardware-bound identity key.
+    DeviceHardwareKeyRevoked {
+        device: Device<Id>,
+        owner: User<Id>,
+        fingerprint: String,
+        backing: xguard_common::db::models::device_hardware_key::HardwareKeyBacking,
+    },
 }
 
 /// Events from Web API
@@ -576,6 +583,7 @@ pub enum DesktopClientMfaEvent {
         device: Device<Id>,
         location: WireguardNetwork<Id>,
         facts: Option<crate::posture::PostureFacts>,
+        hardware_key_fingerprint: Option<String>,
     },
     /// The device did not meet the posture policies of the location (at connect time, or when
     /// the policies changed while it was connected).
@@ -584,6 +592,7 @@ pub enum DesktopClientMfaEvent {
         location: WireguardNetwork<Id>,
         facts: Option<crate::posture::PostureFacts>,
         failed_checks: Vec<String>,
+        hardware_key_fingerprint: Option<String>,
     },
     /// Continuous posture: a connected device stopped complying, because it failed checks or
     /// stopped reporting. `action` is what Core did about it.
@@ -594,12 +603,29 @@ pub enum DesktopClientMfaEvent {
         action: xguard_common::db::models::device_posture::PostureAction,
         reports_stopped: bool,
         facts: Option<crate::posture::PostureFacts>,
+        hardware_key_fingerprint: Option<String>,
     },
     /// Continuous posture: a non-compliant device complies again.
     PostureComplianceRestored {
         device: Device<Id>,
         location: WireguardNetwork<Id>,
         quarantine_lifted: bool,
+        hardware_key_fingerprint: Option<String>,
+    },
+    /// Hardware-bound device identity key registered during enrollment or key provisioning.
+    HardwareKeyRegistered {
+        device: Device<Id>,
+        fingerprint: String,
+        backing: xguard_common::db::models::device_hardware_key::HardwareKeyBacking,
+        attestation_status:
+            xguard_common::db::models::device_hardware_key::HardwareKeyAttestationStatus,
+    },
+    /// Hardware-bound key signature verification failed during connect, MFA start, or report.
+    HardwareKeySignatureFailed {
+        device: Device<Id>,
+        location: Option<WireguardNetwork<Id>>,
+        key_fingerprint: Option<String>,
+        reason: String,
     },
 }
 

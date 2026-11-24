@@ -7,6 +7,7 @@ import { m } from '../../../../paraglide/messages';
 import api from '../../../../shared/api/api';
 import type {
   DevicePostureEdrAgent,
+  DevicePostureOsType,
   DevicePostureVersionCatalog,
   DevicePostureVersionOption,
 } from '../../../../shared/api/types';
@@ -27,7 +28,7 @@ import { SizedBox } from '../../../../shared/xguard-ui/components/SizedBox/Sized
 import { Snackbar } from '../../../../shared/xguard-ui/providers/snackbar/snackbar';
 import { ThemeSpacing } from '../../../../shared/xguard-ui/types';
 import { isPresent } from '../../../../shared/xguard-ui/utils/isPresent';
-import { ageOptions, CHOICE_CUSTOM, versionOptions } from './choices';
+import { ageOptions, CHOICE_CUSTOM, hardwareKeyOptions, versionOptions } from './choices';
 import { actionOptions, graceOptions, intervalOptions } from './continuous';
 import {
   type AgeField,
@@ -287,6 +288,16 @@ const ModalContent = ({
     </div>
   );
   const help = (text: string) => <p className="os-rule-help">{text}</p>;
+  const hwKeySelect = (os: DevicePostureOsType) => (
+    <form.AppField name={`${os}_hardware_key`}>
+      {(field) => (
+        <field.FormSelect
+          label={m.posture_checks_form_label_hardware_key()}
+          options={hardwareKeyOptions(os)}
+        />
+      )}
+    </form.AppField>
+  );
   /** The enterprise probes of a desktop system, below its other checks. */
   const desktopProbes = (os: DesktopSystem, mdmLabel: string, helpText: string) => (
     <div className="probe-group">
@@ -416,6 +427,7 @@ const ModalContent = ({
               m.posture_checks_wizard_operating_systems_condition_active_directory(),
             )}
             {ageSelect('windows_update_age', updateAge)}
+            {hwKeySelect('windows')}
             {desktopProbes(
               'windows',
               m.posture_checks_condition_mdm(),
@@ -443,6 +455,7 @@ const ModalContent = ({
             {checkbox('macos_antivirus', antivirus)}
             {checkbox('macos_domain', directory)}
             {ageSelect('macos_update_age', updateAge)}
+            {hwKeySelect('macos')}
             {help(m.posture_checks_form_help_macos())}
             {desktopProbes(
               'macos',
@@ -473,6 +486,7 @@ const ModalContent = ({
               'linux_update_age',
               m.posture_checks_form_label_linux_update_age(),
             )}
+            {hwKeySelect('linux')}
             {help(m.posture_checks_form_help_linux())}
             {desktopProbes(
               'linux',
@@ -500,6 +514,7 @@ const ModalContent = ({
               m.posture_checks_condition_ios_data_protection(),
             )}
             {checkbox('ios_mdm', m.posture_checks_condition_mdm_ios())}
+            {hwKeySelect('ios')}
             {help(m.posture_checks_form_help_ios())}
           </div>
         )}
@@ -528,6 +543,7 @@ const ModalContent = ({
               m.posture_checks_condition_developer_off(),
             )}
             {ageSelect('android_patch_age', m.posture_checks_form_label_patch_age())}
+            {hwKeySelect('android')}
             {help(m.posture_checks_form_help_android())}
           </div>
         )}
