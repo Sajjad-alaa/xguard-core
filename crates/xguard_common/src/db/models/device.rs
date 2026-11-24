@@ -59,6 +59,10 @@ pub struct DeviceConfig {
     /// when the location has MFA disabled or no flow resolves for the user.
     #[serde(skip)]
     pub steps: Vec<MfaFlowStep<Id>>,
+    /// What the client looks for when it collects posture facts for this location (the merged
+    /// watchlist and root CA thumbprints of the location's posture policies).
+    #[serde(skip)]
+    pub posture_probes: crate::db::models::device_posture::PostureProbeLists,
 }
 
 // The type of a device:

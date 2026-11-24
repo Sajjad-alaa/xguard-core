@@ -20,6 +20,8 @@ fn policy(name: &str, rules: Vec<DevicePostureOsRule>) -> DevicePostureWithRules
             min_desktop_client_version: None,
             min_mobile_client_version: None,
             allow_prerelease_client: false,
+            forbidden_processes: Vec::new(),
+            trusted_root_sha256: Vec::new(),
         },
         os_rules: rules,
         locations: vec![1],
@@ -406,6 +408,474 @@ fn mobile_screen_lock_and_encryption() {
                 "disk encryption status could not be determined",
                 "screen lock status could not be determined",
             ],
+            "{os:?}"
+        );
+    }
+}
+
+// Enterprise probes (facts revision 3).
+
+use super::{
+    evaluate::{FORBIDDEN_PROCESS_PREFIX, failure_reason_code, reason},
+    facts::{EdrAgentFact, FACTS_REVISION_ENTERPRISE_PROBES, ProcessMatchFact},
+    probes::watchlist_digest,
+};
+
+const ROOT_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const ROOT_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+/// Facts of a client that reports the enterprise probes.
+fn probe_facts(os: OsType) -> PostureFacts {
+    PostureFacts {
+        facts_revision: Some(FACTS_REVISION_ENTERPRISE_PROBES),
+        ..current_facts(os)
+    }
+}
+
+/// Facts of a client from before the enterprise probes (revision 2).
+fn revision_2_facts(os: OsType) -> PostureFacts {
+    current_facts(os)
+}
+
+fn agent(id: &str, running: bool, signed: Option<bool>) -> EdrAgentFact {
+    EdrAgentFact {
+        id: id.into(),
+        running,
+        vendor_signed: signed,
+        signer: None,
+    }
+}
+
+fn watchlist_policy(names: &[&str], rules: Vec<DevicePostureOsRule>) -> DevicePostureWithRules {
+    let mut policy = policy("p", rules);
+    policy.posture.forbidden_processes = names.iter().map(|n| (*n).to_string()).collect();
+    policy
+}
+
+fn clean_watchlist(facts: &mut PostureFacts, names: &[&str]) {
+    facts.process_watchlist_checked = Some(true);
+    facts.process_watchlist_digest = Some(watchlist_digest(
+        &names.iter().map(|n| (*n).to_string()).collect::<Vec<_>>(),
+    ));
+}
+
+#[test]
+fn edr_agent_health() {
+    for os in [OsType::Windows, OsType::Macos, OsType::Linux] {
+        let mut rule = rule(os);
+        rule.required_edr_agents = vec!["crowdstrike_falcon".into(), "osquery".into()];
+        let policies = [policy("p", vec![rule])];
+
+        let mut facts = probe_facts(os);
+        facts.edr_agents = vec![
+            agent("crowdstrike_falcon", true, Some(true)),
+            agent("osquery", true, Some(true)),
+            agent("sentinelone", false, None),
+        ];
+        assert!(
+            evaluate(&policies, Some(&facts), today()).is_pass(),
+            "{os:?}"
+        );
+
+        facts.edr_agents = vec![
+            agent("crowdstrike_falcon", true, Some(false)),
+            agent("osquery", false, None),
+        ];
+        assert_eq!(
+            evaluate(&policies, Some(&facts), today()).failures(),
+            [
+                "CrowdStrike Falcon is not signed by its vendor",
+                "osquery is not running",
+            ],
+            "{os:?}"
+        );
+
+        facts.edr_agents = vec![agent("crowdstrike_falcon", true, None)];
+        assert_eq!(
+            evaluate(&policies, Some(&facts), today()).failures(),
+            [
+                "the CrowdStrike Falcon signature could not be verified",
+                "osquery is not running",
+            ],
+            "{os:?}"
+        );
+
+        // No agent list at all: the process list could not be read.
+        facts.edr_agents.clear();
+        assert_eq!(
+            evaluate(&policies, Some(&facts), today()).failures(),
+            [
+                "the CrowdStrike Falcon agent status could not be determined",
+                "the osquery agent status could not be determined",
+            ],
+            "{os:?}"
+        );
+
+        let result = evaluate(&policies, Some(&revision_2_facts(os)), today());
+        assert_eq!(
+            result.failures(),
+            [
+                "this XGuard client is too old to report the CrowdStrike Falcon agent status; \
+                 update the client",
+                "this XGuard client is too old to report the osquery agent status; update the \
+                 client",
+            ],
+            "{os:?}"
+        );
+    }
+}
+
+#[test]
+fn forbidden_process_watchlist() {
+    let names = ["chisel", "ngrok"];
+    let policies = [watchlist_policy(&names, vec![rule(OsType::Linux)])];
+
+    let mut facts = probe_facts(OsType::Linux);
+    clean_watchlist(&mut facts, &names);
+    let result = evaluate(&policies, Some(&facts), today());
+    assert!(result.is_pass());
+    assert!(result.reason_codes().is_empty());
+
+    facts.forbidden_processes = vec![
+        ProcessMatchFact {
+            name: "ngrok".into(),
+            path: Some("/home/u/ngrok".into()),
+            signer: None,
+        },
+        // Reported but not on this policy's list: ignored.
+        ProcessMatchFact {
+            name: "anydesk".into(),
+            path: None,
+            signer: None,
+        },
+    ];
+    let result = evaluate(&policies, Some(&facts), today());
+    assert_eq!(
+        result.failures(),
+        ["forbidden process running: ngrok (/home/u/ngrok)"]
+    );
+    assert!(result.has_forbidden_process());
+    assert_eq!(result.reason_codes(), [reason::FORBIDDEN_PROCESS]);
+
+    // The device compared with an older list and found nothing.
+    let mut stale = probe_facts(OsType::Linux);
+    clean_watchlist(&mut stale, &["ngrok"]);
+    let result = evaluate(&policies, Some(&stale), today());
+    assert_eq!(
+        result.failures(),
+        ["the process watchlist on this device is out of date; connect again in a minute"]
+    );
+    assert!(!result.has_forbidden_process());
+
+    // Not checked (the process list could not be read).
+    let unchecked = probe_facts(OsType::Linux);
+    let result = evaluate(&policies, Some(&unchecked), today());
+    assert_eq!(
+        result.failures(),
+        ["running processes could not be checked against the watchlist"]
+    );
+
+    // An old client fails only because the watchlist is enabled.
+    let result = evaluate(&policies, Some(&revision_2_facts(OsType::Linux)), today());
+    assert_eq!(
+        result.failures(),
+        [
+            "this XGuard client is too old to report running processes against the \
+             forbidden-process watchlist; update the client"
+        ]
+    );
+    assert_eq!(result.reason_codes(), [reason::POSTURE_CHECK]);
+
+    // Not enabled: an old client passes; mobile devices are never checked.
+    let none = [policy("p", vec![rule(OsType::Linux)])];
+    assert!(evaluate(&none, Some(&revision_2_facts(OsType::Linux)), today()).is_pass());
+    let mobile = [watchlist_policy(&names, vec![rule(OsType::Android)])];
+    assert!(evaluate(&mobile, Some(&probe_facts(OsType::Android)), today()).is_pass());
+}
+
+#[test]
+fn watchlist_digest_covers_every_policy_and_matches_come_first() {
+    // Two policies: the client compared with the merged list of both.
+    let a = watchlist_policy(&["ngrok"], vec![]);
+    let mut b = watchlist_policy(&["anydesk", "ngrok"], vec![]);
+    b.posture.id = 2;
+    let mut facts = probe_facts(OsType::Windows);
+    clean_watchlist(&mut facts, &["anydesk", "ngrok"]);
+    assert!(evaluate(&[a.clone(), b.clone()], Some(&facts), today()).is_pass());
+
+    // Many other failures never push the match out of the list.
+    let mut strict = rule(OsType::Windows);
+    strict.required_edr_agents = super::probes::EDR_AGENTS
+        .iter()
+        .filter(|agent| agent.platforms.contains(&OsType::Windows))
+        .map(|agent| agent.id.to_string())
+        .collect();
+    strict.disk_encryption_required = Some(true);
+    strict.firewall_required = Some(true);
+    strict.screen_lock_required = Some(true);
+    strict.antivirus_required = Some(true);
+    strict.mdm_enrolled_required = Some(true);
+    strict.client_integrity_required = Some(true);
+    strict.no_debugger_required = Some(true);
+    strict.ip_forwarding_disabled_required = Some(true);
+    strict.min_os_version = Some("10.0.26100".into());
+    let mut policies = vec![a, b];
+    for id in 3..6 {
+        let mut extra = policy(&format!("strict {id}"), vec![strict.clone()]);
+        extra.posture.id = id;
+        extra.posture.min_desktop_client_version = Some(format!("9.{id}.0"));
+        policies.push(extra);
+    }
+    facts.forbidden_processes = vec![ProcessMatchFact {
+        name: "anydesk".into(),
+        path: None,
+        signer: None,
+    }];
+    let result = evaluate(&policies, Some(&facts), today());
+    assert_eq!(result.failures()[0], "forbidden process running: anydesk");
+    assert!(result.failures().last().unwrap().starts_with("and "));
+    assert!(result.has_forbidden_process());
+    assert_eq!(
+        failure_reason_code(&format!("{FORBIDDEN_PROCESS_PREFIX}x")),
+        reason::FORBIDDEN_PROCESS
+    );
+}
+
+#[test]
+fn corporate_root_ca() {
+    for os in [OsType::Windows, OsType::Macos, OsType::Linux] {
+        let mut rule = rule(os);
+        rule.trust_anchor_required = Some(true);
+        let mut policy = policy("p", vec![rule]);
+        policy.posture.trusted_root_sha256 = vec![ROOT_A.into(), ROOT_B.into()];
+        let policies = [policy];
+
+        let mut facts = probe_facts(os);
+        facts.trust_store_checked = Some(true);
+        facts.trusted_roots_present = vec![ROOT_A.into(), ROOT_B.into()];
+        assert!(evaluate(&policies, Some(&facts), today()).is_pass());
+
+        facts.trusted_roots_present = vec![ROOT_B.into()];
+        assert_eq!(
+            evaluate(&policies, Some(&facts), today()).failures(),
+            ["corporate root CA aaaaaaaaaaaaaaaa… is not in the machine trust store"]
+        );
+
+        facts.trust_store_checked = None;
+        assert_eq!(
+            evaluate(&policies, Some(&facts), today()).failures(),
+            ["the machine trust store could not be read"]
+        );
+        assert_eq!(
+            evaluate(&policies, Some(&revision_2_facts(os)), today()).failures(),
+            ["this XGuard client is too old to report corporate root CAs; update the client"]
+        );
+    }
+}
+
+#[test]
+fn mdm_enrollment_and_server() {
+    for os in OsType::ALL {
+        let mut rule = rule(os);
+        rule.mdm_enrolled_required = Some(true);
+        if !os.is_mobile() {
+            rule.mdm_server_host = Some("mdm.example.com".into());
+        }
+        let policies = [policy("p", vec![rule])];
+
+        let mut facts = probe_facts(os);
+        facts.mdm_enrolled = Some(true);
+        facts.mdm_server_host = Some("MDM.example.com".into());
+        assert!(
+            evaluate(&policies, Some(&facts), today()).is_pass(),
+            "{os:?}"
+        );
+
+        if !os.is_mobile() {
+            facts.mdm_server_host = Some("evil.example.net".into());
+            assert_eq!(
+                evaluate(&policies, Some(&facts), today()).failures(),
+                ["the device is managed by evil.example.net, not by the required mdm.example.com"]
+            );
+            facts.mdm_server_host = None;
+            assert_eq!(
+                evaluate(&policies, Some(&facts), today()).failures(),
+                ["the management server could not be determined"]
+            );
+        }
+
+        facts.mdm_enrolled = Some(false);
+        assert_eq!(
+            evaluate(&policies, Some(&facts), today()).failures(),
+            ["device management enrollment is required"],
+            "{os:?}"
+        );
+        assert_eq!(
+            evaluate(&policies, Some(&probe_facts(os)), today()).failures(),
+            ["device management enrollment status could not be determined"],
+            "{os:?}"
+        );
+        assert_eq!(
+            evaluate(&policies, Some(&revision_2_facts(os)), today()).failures(),
+            [
+                "this XGuard client is too old to report device management enrollment status; \
+                 update the client"
+            ],
+            "{os:?}"
+        );
+    }
+}
+
+#[test]
+fn self_integrity_debugger_and_ip_forwarding() {
+    for os in [OsType::Windows, OsType::Macos, OsType::Linux] {
+        let mut rule = rule(os);
+        rule.client_integrity_required = Some(true);
+        rule.no_debugger_required = Some(true);
+        rule.ip_forwarding_disabled_required = Some(true);
+        let policies = [policy("p", vec![rule])];
+
+        let mut facts = probe_facts(os);
+        facts.client_integrity_ok = Some(true);
+        facts.debugger_attached = Some(false);
+        facts.ip_forwarding_enabled = Some(false);
+        assert!(evaluate(&policies, Some(&facts), today()).is_pass());
+
+        facts.client_integrity_ok = Some(false);
+        facts.debugger_attached = Some(true);
+        facts.ip_forwarding_enabled = Some(true);
+        let result = evaluate(&policies, Some(&facts), today());
+        assert_eq!(
+            result.failures(),
+            [
+                "the XGuard client was modified (its files do not match the release)",
+                "a debugger is attached to the XGuard client",
+                "IP forwarding is enabled on this device (it could route other networks into \
+                 the VPN)",
+            ]
+        );
+        assert_eq!(
+            result.reason_codes(),
+            [
+                reason::CLIENT_MODIFIED,
+                reason::DEBUGGER_ATTACHED,
+                reason::IP_FORWARDING
+            ]
+        );
+
+        assert_eq!(
+            evaluate(&policies, Some(&probe_facts(os)), today()).failures(),
+            [
+                "XGuard client integrity could not be verified (development build, or the XGuard \
+                 service is not running)",
+                "debugger status could not be determined",
+                "IP forwarding status could not be determined",
+            ]
+        );
+        assert_eq!(
+            evaluate(&policies, Some(&revision_2_facts(os)), today()).failures(),
+            [
+                "this XGuard client is too old to report client integrity; update the client",
+                "this XGuard client is too old to report debugger status; update the client",
+                "this XGuard client is too old to report IP forwarding status; update the client",
+            ]
+        );
+    }
+}
+
+#[test]
+fn directory_with_expected_domain() {
+    for os in [OsType::Windows, OsType::Macos, OsType::Linux] {
+        let mut rule = rule(os);
+        rule.ad_domain_joined_required = Some(true);
+        rule.ad_domain_name = Some("corp.example.com".into());
+        let policies = [policy("p", vec![rule])];
+
+        let mut facts = probe_facts(os);
+        facts.domain_joined = Some(true);
+        facts.domain_name = Some("CORP.example.com".into());
+        assert!(evaluate(&policies, Some(&facts), today()).is_pass());
+
+        facts.domain_name = Some("lab.example.com".into());
+        assert_eq!(
+            evaluate(&policies, Some(&facts), today()).failures(),
+            [
+                "the device is joined to domain lab.example.com, not to the required corp.example.com"
+            ]
+        );
+        facts.domain_name = None;
+        assert_eq!(
+            evaluate(&policies, Some(&facts), today()).failures(),
+            ["the directory domain name could not be determined"]
+        );
+        // Not joined: only the membership failure.
+        facts.domain_joined = Some(false);
+        assert_eq!(
+            evaluate(&policies, Some(&facts), today()).failures().len(),
+            1
+        );
+
+        let mut old = revision_2_facts(os);
+        old.domain_joined = Some(true);
+        assert_eq!(
+            evaluate(&policies, Some(&old), today()).failures(),
+            [
+                "this XGuard client is too old to report the directory domain name; update the client"
+            ]
+        );
+        // Without an expected domain, an old joined client still passes.
+        let mut plain = super::tests::rule(os);
+        plain.ad_domain_joined_required = Some(true);
+        assert!(evaluate(&[policy("p", vec![plain])], Some(&old), today()).is_pass());
+    }
+}
+
+#[test]
+fn android_developer_options() {
+    let mut rule = rule(OsType::Android);
+    rule.developer_mode_disabled_required = Some(true);
+    let policies = [policy("p", vec![rule])];
+
+    let mut facts = probe_facts(OsType::Android);
+    facts.developer_options_enabled = Some(false);
+    facts.adb_enabled = Some(false);
+    assert!(evaluate(&policies, Some(&facts), today()).is_pass());
+    facts.adb_enabled = Some(true);
+    assert_eq!(
+        evaluate(&policies, Some(&facts), today()).failures(),
+        ["USB debugging (ADB) is on"]
+    );
+    facts.adb_enabled = Some(false);
+    facts.developer_options_enabled = Some(true);
+    assert_eq!(
+        evaluate(&policies, Some(&facts), today()).failures(),
+        ["developer options are on"]
+    );
+    assert_eq!(
+        evaluate(&policies, Some(&probe_facts(OsType::Android)), today()).failures(),
+        ["developer options status could not be determined"]
+    );
+    assert_eq!(
+        evaluate(&policies, Some(&revision_2_facts(OsType::Android)), today()).failures(),
+        ["this XGuard client is too old to report developer options status; update the client"]
+    );
+}
+
+#[test]
+fn old_clients_pass_when_probes_are_not_enabled() {
+    for os in OsType::ALL {
+        let mut rule = rule(os);
+        rule.required_edr_agents = Vec::new();
+        rule.trust_anchor_required = Some(false);
+        rule.mdm_enrolled_required = Some(false);
+        rule.client_integrity_required = Some(false);
+        rule.no_debugger_required = Some(false);
+        rule.ip_forwarding_disabled_required = Some(false);
+        rule.developer_mode_disabled_required = Some(false);
+        let mut policy = policy("p", vec![rule]);
+        policy.posture.trusted_root_sha256 = vec![ROOT_A.into()];
+        assert!(
+            evaluate(&[policy], Some(&revision_2_facts(os)), today()).is_pass(),
             "{os:?}"
         );
     }

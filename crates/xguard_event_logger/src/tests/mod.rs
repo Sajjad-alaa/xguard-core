@@ -259,6 +259,8 @@ fn sample_posture() -> xguard_core::posture::policy::ApiDevicePosture {
         min_desktop_client_version: Some("2.2.0".into()),
         min_mobile_client_version: None,
         allow_prerelease_client: false,
+        forbidden_processes: Vec::new(),
+        trusted_root_sha256: Vec::new(),
         os_rules: Vec::new(),
         locations: vec![1],
     }

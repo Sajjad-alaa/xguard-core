@@ -13,7 +13,10 @@ use xguard_common::{
     names::is_safe_name,
 };
 
-use super::version::{DottedVersion, parse_client_version};
+use super::{
+    probes::{self, ProbeCatalog},
+    version::{DottedVersion, parse_client_version},
+};
 
 pub const MAX_NAME_LEN: usize = 64;
 pub const MAX_DESCRIPTION_LEN: usize = 512;
@@ -68,6 +71,30 @@ pub enum ApiOsRule {
         ad_domain_joined_required: Option<bool>,
         #[serde(default)]
         windows_security_update_max_age: Option<i32>,
+        /// EDR agents (IDs from the catalog) that must be running and signed by their vendor.
+        #[serde(default)]
+        required_edr_agents: Vec<String>,
+        /// The policy's corporate root CAs are in the machine trust store.
+        #[serde(default)]
+        trust_anchor_required: Option<bool>,
+        /// Enrolled in device management.
+        #[serde(default)]
+        mdm_enrolled_required: Option<bool>,
+        /// Expected management server host (needs `mdm_enrolled_required`).
+        #[serde(default)]
+        mdm_server_host: Option<String>,
+        /// The XGuard binaries match the manifest embedded in the service.
+        #[serde(default)]
+        client_integrity_required: Option<bool>,
+        /// No debugger attached to the XGuard service or UI.
+        #[serde(default)]
+        no_debugger_required: Option<bool>,
+        /// IP forwarding is off (no routing between networks).
+        #[serde(default)]
+        ip_forwarding_disabled_required: Option<bool>,
+        /// Expected directory domain (needs `ad_domain_joined_required`).
+        #[serde(default)]
+        ad_domain_name: Option<String>,
     },
     Macos {
         #[serde(default)]
@@ -90,6 +117,30 @@ pub enum ApiOsRule {
         /// Maximum age in days of the last installed macOS security update.
         #[serde(default)]
         security_update_max_age: Option<i32>,
+        /// EDR agents (IDs from the catalog) that must be running and signed by their vendor.
+        #[serde(default)]
+        required_edr_agents: Vec<String>,
+        /// The policy's corporate root CAs are in the machine trust store.
+        #[serde(default)]
+        trust_anchor_required: Option<bool>,
+        /// Enrolled in device management.
+        #[serde(default)]
+        mdm_enrolled_required: Option<bool>,
+        /// Expected management server host (needs `mdm_enrolled_required`).
+        #[serde(default)]
+        mdm_server_host: Option<String>,
+        /// The XGuard binaries match the manifest embedded in the service.
+        #[serde(default)]
+        client_integrity_required: Option<bool>,
+        /// No debugger attached to the XGuard service or UI.
+        #[serde(default)]
+        no_debugger_required: Option<bool>,
+        /// IP forwarding is off (no routing between networks).
+        #[serde(default)]
+        ip_forwarding_disabled_required: Option<bool>,
+        /// Expected directory domain (needs `ad_domain_joined_required`).
+        #[serde(default)]
+        ad_domain_name: Option<String>,
     },
     Linux {
         #[serde(default)]
@@ -110,6 +161,30 @@ pub enum ApiOsRule {
         /// Maximum age in days of the last package update (dnf/yum, apt, zypper, pacman).
         #[serde(default)]
         security_update_max_age: Option<i32>,
+        /// EDR agents (IDs from the catalog) that must be running and signed by their vendor.
+        #[serde(default)]
+        required_edr_agents: Vec<String>,
+        /// The policy's corporate root CAs are in the machine trust store.
+        #[serde(default)]
+        trust_anchor_required: Option<bool>,
+        /// Enrolled in Fleet (orbit) or osquery TLS management.
+        #[serde(default)]
+        mdm_enrolled_required: Option<bool>,
+        /// Expected management server host (needs `mdm_enrolled_required`).
+        #[serde(default)]
+        mdm_server_host: Option<String>,
+        /// The XGuard binaries match the manifest embedded in the service.
+        #[serde(default)]
+        client_integrity_required: Option<bool>,
+        /// No debugger attached to the XGuard service or UI.
+        #[serde(default)]
+        no_debugger_required: Option<bool>,
+        /// IP forwarding is off (no routing between networks).
+        #[serde(default)]
+        ip_forwarding_disabled_required: Option<bool>,
+        /// Expected directory domain (needs `ad_domain_joined_required`).
+        #[serde(default)]
+        ad_domain_name: Option<String>,
     },
     Ios {
         #[serde(default)]
@@ -121,6 +196,9 @@ pub enum ApiOsRule {
         /// Data Protection is on, which iOS ties to the passcode.
         #[serde(default)]
         disk_encryption_required: Option<bool>,
+        /// Managed by an MDM: a managed app configuration is present.
+        #[serde(default)]
+        mdm_enrolled_required: Option<bool>,
     },
     Android {
         #[serde(default)]
@@ -136,6 +214,12 @@ pub enum ApiOsRule {
         /// Storage is encrypted with a key protected by the lock screen credential.
         #[serde(default)]
         disk_encryption_required: Option<bool>,
+        /// Managed: a work profile or a device owner.
+        #[serde(default)]
+        mdm_enrolled_required: Option<bool>,
+        /// Developer options and USB debugging are off.
+        #[serde(default)]
+        developer_mode_disabled_required: Option<bool>,
     },
 }
 
@@ -149,6 +233,10 @@ pub struct ApiDevicePosture {
     pub min_desktop_client_version: Option<String>,
     pub min_mobile_client_version: Option<String>,
     pub allow_prerelease_client: bool,
+    /// Forbidden process names (desktop systems).
+    pub forbidden_processes: Vec<String>,
+    /// SHA-256 thumbprints of the corporate root CAs (for `trust_anchor_required`).
+    pub trusted_root_sha256: Vec<String>,
     pub os_rules: Vec<ApiOsRule>,
     /// IDs of the locations this policy is attached to.
     pub locations: Vec<Id>,
@@ -167,6 +255,13 @@ pub struct EditDevicePosture {
     pub min_mobile_client_version: Option<String>,
     #[serde(default)]
     pub allow_prerelease_client: bool,
+    /// Forbidden process names: process or executable file names, matched case-insensitively
+    /// on Windows, macOS and Linux (a `.exe` suffix is ignored).
+    #[serde(default)]
+    pub forbidden_processes: Vec<String>,
+    /// SHA-256 thumbprints of corporate root CAs, for rules with `trust_anchor_required`.
+    #[serde(default)]
+    pub trusted_root_sha256: Vec<String>,
     #[serde(default)]
     pub os_rules: Vec<ApiOsRule>,
 }
@@ -258,6 +353,49 @@ fn validate_age(value: Option<i32>, what: &str) -> Result<Option<i32>, PolicyErr
     }
 }
 
+/// The enterprise probe settings of a desktop rule, as entered.
+struct DesktopProbes {
+    required_edr_agents: Vec<String>,
+    trust_anchor_required: Option<bool>,
+    mdm_enrolled_required: Option<bool>,
+    mdm_server_host: Option<String>,
+    client_integrity_required: Option<bool>,
+    no_debugger_required: Option<bool>,
+    ip_forwarding_disabled_required: Option<bool>,
+    ad_domain_name: Option<String>,
+}
+
+/// Validates and stores the probe settings of a Windows, macOS or Linux rule.
+fn apply_desktop_probes(
+    rule: &mut DevicePostureOsRule,
+    probes: DesktopProbes,
+) -> Result<(), PolicyError> {
+    rule.required_edr_agents =
+        probes::validate_agents(&probes.required_edr_agents, rule.os_type).map_err(invalid)?;
+    rule.trust_anchor_required = probes.trust_anchor_required;
+    rule.mdm_enrolled_required = probes.mdm_enrolled_required;
+    rule.mdm_server_host =
+        probes::validate_host(probes.mdm_server_host.as_deref()).map_err(invalid)?;
+    if rule.mdm_server_host.is_some() && rule.mdm_enrolled_required != Some(true) {
+        return Err(invalid(format!(
+            "{}: an expected management server needs the management enrollment check.",
+            rule.os_type.display_name()
+        )));
+    }
+    rule.client_integrity_required = probes.client_integrity_required;
+    rule.no_debugger_required = probes.no_debugger_required;
+    rule.ip_forwarding_disabled_required = probes.ip_forwarding_disabled_required;
+    rule.ad_domain_name =
+        probes::validate_domain(probes.ad_domain_name.as_deref()).map_err(invalid)?;
+    if rule.ad_domain_name.is_some() && rule.ad_domain_joined_required != Some(true) {
+        return Err(invalid(format!(
+            "{}: an expected domain needs the directory membership check.",
+            rule.os_type.display_name()
+        )));
+    }
+    Ok(())
+}
+
 impl ApiOsRule {
     #[must_use]
     pub fn os_type(&self) -> OsType {
@@ -287,6 +425,14 @@ impl ApiOsRule {
                 antivirus_required,
                 ad_domain_joined_required,
                 windows_security_update_max_age,
+                required_edr_agents,
+                trust_anchor_required,
+                mdm_enrolled_required,
+                mdm_server_host,
+                client_integrity_required,
+                no_debugger_required,
+                ip_forwarding_disabled_required,
+                ad_domain_name,
             } => {
                 rule.min_os_version =
                     validate_version(min_os_version.as_ref(), os, "The Windows version")?;
@@ -297,6 +443,19 @@ impl ApiOsRule {
                 rule.ad_domain_joined_required = ad_domain_joined_required;
                 rule.security_update_max_age =
                     validate_age(windows_security_update_max_age, "The security update age")?;
+                apply_desktop_probes(
+                    &mut rule,
+                    DesktopProbes {
+                        required_edr_agents,
+                        trust_anchor_required,
+                        mdm_enrolled_required,
+                        mdm_server_host,
+                        client_integrity_required,
+                        no_debugger_required,
+                        ip_forwarding_disabled_required,
+                        ad_domain_name,
+                    },
+                )?;
             }
             Self::Macos {
                 min_os_version,
@@ -307,6 +466,14 @@ impl ApiOsRule {
                 antivirus_required,
                 ad_domain_joined_required,
                 security_update_max_age,
+                required_edr_agents,
+                trust_anchor_required,
+                mdm_enrolled_required,
+                mdm_server_host,
+                client_integrity_required,
+                no_debugger_required,
+                ip_forwarding_disabled_required,
+                ad_domain_name,
             } => {
                 rule.min_os_version =
                     validate_version(min_os_version.as_ref(), os, "The macOS version")?;
@@ -318,6 +485,19 @@ impl ApiOsRule {
                 rule.ad_domain_joined_required = ad_domain_joined_required;
                 rule.security_update_max_age =
                     validate_age(security_update_max_age, "The security update age")?;
+                apply_desktop_probes(
+                    &mut rule,
+                    DesktopProbes {
+                        required_edr_agents,
+                        trust_anchor_required,
+                        mdm_enrolled_required,
+                        mdm_server_host,
+                        client_integrity_required,
+                        no_debugger_required,
+                        ip_forwarding_disabled_required,
+                        ad_domain_name,
+                    },
+                )?;
             }
             Self::Linux {
                 min_kernel_version,
@@ -327,6 +507,14 @@ impl ApiOsRule {
                 antivirus_required,
                 ad_domain_joined_required,
                 security_update_max_age,
+                required_edr_agents,
+                trust_anchor_required,
+                mdm_enrolled_required,
+                mdm_server_host,
+                client_integrity_required,
+                no_debugger_required,
+                ip_forwarding_disabled_required,
+                ad_domain_name,
             } => {
                 rule.min_kernel_version =
                     validate_version(min_kernel_version.as_ref(), os, "The kernel version")?;
@@ -337,16 +525,31 @@ impl ApiOsRule {
                 rule.ad_domain_joined_required = ad_domain_joined_required;
                 rule.security_update_max_age =
                     validate_age(security_update_max_age, "The security update age")?;
+                apply_desktop_probes(
+                    &mut rule,
+                    DesktopProbes {
+                        required_edr_agents,
+                        trust_anchor_required,
+                        mdm_enrolled_required,
+                        mdm_server_host,
+                        client_integrity_required,
+                        no_debugger_required,
+                        ip_forwarding_disabled_required,
+                        ad_domain_name,
+                    },
+                )?;
             }
             Self::Ios {
                 min_os_version,
                 screen_lock_required,
                 disk_encryption_required,
+                mdm_enrolled_required,
             } => {
                 rule.min_os_version =
                     validate_version(min_os_version.as_ref(), os, "The iOS version")?;
                 rule.screen_lock_required = screen_lock_required;
                 rule.disk_encryption_required = disk_encryption_required;
+                rule.mdm_enrolled_required = mdm_enrolled_required;
             }
             Self::Android {
                 min_os_version,
@@ -354,9 +557,13 @@ impl ApiOsRule {
                 android_security_patch_level_max_age,
                 screen_lock_required,
                 disk_encryption_required,
+                mdm_enrolled_required,
+                developer_mode_disabled_required,
             } => {
                 rule.min_os_version =
                     validate_version(min_os_version.as_ref(), os, "The Android version")?;
+                rule.mdm_enrolled_required = mdm_enrolled_required;
+                rule.developer_mode_disabled_required = developer_mode_disabled_required;
                 rule.device_integrity_required = device_integrity_required;
                 rule.android_security_patch_level_max_age = validate_age(
                     android_security_patch_level_max_age,
@@ -381,6 +588,14 @@ impl ApiOsRule {
                 antivirus_required: rule.antivirus_required,
                 ad_domain_joined_required: rule.ad_domain_joined_required,
                 windows_security_update_max_age: rule.security_update_max_age,
+                required_edr_agents: rule.required_edr_agents.clone(),
+                trust_anchor_required: rule.trust_anchor_required,
+                mdm_enrolled_required: rule.mdm_enrolled_required,
+                mdm_server_host: rule.mdm_server_host.clone(),
+                client_integrity_required: rule.client_integrity_required,
+                no_debugger_required: rule.no_debugger_required,
+                ip_forwarding_disabled_required: rule.ip_forwarding_disabled_required,
+                ad_domain_name: rule.ad_domain_name.clone(),
             },
             OsType::Macos => Self::Macos {
                 min_os_version: version(&rule.min_os_version),
@@ -391,6 +606,14 @@ impl ApiOsRule {
                 antivirus_required: rule.antivirus_required,
                 ad_domain_joined_required: rule.ad_domain_joined_required,
                 security_update_max_age: rule.security_update_max_age,
+                required_edr_agents: rule.required_edr_agents.clone(),
+                trust_anchor_required: rule.trust_anchor_required,
+                mdm_enrolled_required: rule.mdm_enrolled_required,
+                mdm_server_host: rule.mdm_server_host.clone(),
+                client_integrity_required: rule.client_integrity_required,
+                no_debugger_required: rule.no_debugger_required,
+                ip_forwarding_disabled_required: rule.ip_forwarding_disabled_required,
+                ad_domain_name: rule.ad_domain_name.clone(),
             },
             OsType::Linux => Self::Linux {
                 min_kernel_version: version(&rule.min_kernel_version),
@@ -400,11 +623,20 @@ impl ApiOsRule {
                 antivirus_required: rule.antivirus_required,
                 ad_domain_joined_required: rule.ad_domain_joined_required,
                 security_update_max_age: rule.security_update_max_age,
+                required_edr_agents: rule.required_edr_agents.clone(),
+                trust_anchor_required: rule.trust_anchor_required,
+                mdm_enrolled_required: rule.mdm_enrolled_required,
+                mdm_server_host: rule.mdm_server_host.clone(),
+                client_integrity_required: rule.client_integrity_required,
+                no_debugger_required: rule.no_debugger_required,
+                ip_forwarding_disabled_required: rule.ip_forwarding_disabled_required,
+                ad_domain_name: rule.ad_domain_name.clone(),
             },
             OsType::Ios => Self::Ios {
                 min_os_version: version(&rule.min_os_version),
                 screen_lock_required: rule.screen_lock_required,
                 disk_encryption_required: rule.disk_encryption_required,
+                mdm_enrolled_required: rule.mdm_enrolled_required,
             },
             OsType::Android => Self::Android {
                 min_os_version: version(&rule.min_os_version),
@@ -412,6 +644,8 @@ impl ApiOsRule {
                 android_security_patch_level_max_age: rule.android_security_patch_level_max_age,
                 screen_lock_required: rule.screen_lock_required,
                 disk_encryption_required: rule.disk_encryption_required,
+                mdm_enrolled_required: rule.mdm_enrolled_required,
+                developer_mode_disabled_required: rule.developer_mode_disabled_required,
             },
         }
     }
@@ -438,6 +672,19 @@ impl EditDevicePosture {
             os_rules.push(rule.into_db_rule(0)?);
         }
         os_rules.sort_by_key(|rule| rule.os_type);
+        let forbidden_processes =
+            probes::validate_process_names(&self.forbidden_processes).map_err(invalid)?;
+        let trusted_root_sha256 =
+            probes::validate_thumbprints(&self.trusted_root_sha256).map_err(invalid)?;
+        if trusted_root_sha256.is_empty()
+            && os_rules
+                .iter()
+                .any(|rule| rule.trust_anchor_required == Some(true))
+        {
+            return Err(invalid(
+                "Add the SHA-256 thumbprint of at least one corporate root CA to require it.",
+            ));
+        }
         Ok(ValidatedPolicy {
             posture: DevicePosture {
                 id: NoId,
@@ -452,6 +699,8 @@ impl EditDevicePosture {
                     "The minimum mobile client version",
                 )?,
                 allow_prerelease_client: self.allow_prerelease_client,
+                forbidden_processes,
+                trusted_root_sha256,
             },
             os_rules,
         })
@@ -472,6 +721,8 @@ impl From<DevicePostureWithRules> for ApiDevicePosture {
             min_desktop_client_version: posture.min_desktop_client_version,
             min_mobile_client_version: posture.min_mobile_client_version,
             allow_prerelease_client: posture.allow_prerelease_client,
+            forbidden_processes: posture.forbidden_processes,
+            trusted_root_sha256: posture.trusted_root_sha256,
             os_rules: os_rules.iter().map(ApiOsRule::from_db_rule).collect(),
             locations,
         }
@@ -510,6 +761,8 @@ pub struct VersionCatalog {
     pub desktop_client: Vec<VersionOption>,
     /// XGuard mobile app releases.
     pub mobile_client: Vec<VersionOption>,
+    /// Named EDR agents and the default forbidden-process watchlist.
+    pub probes: ProbeCatalog,
 }
 
 fn client_releases(releases: &'static [&'static str]) -> Vec<VersionOption> {
@@ -560,6 +813,7 @@ impl VersionCatalog {
             ],
             desktop_client: client_releases(DESKTOP_CLIENT_RELEASES),
             mobile_client: client_releases(MOBILE_CLIENT_RELEASES),
+            probes: ProbeCatalog::new(),
         }
     }
 }
@@ -747,5 +1001,96 @@ mod tests {
     fn assignment_lists_are_normalised() {
         assert_eq!(normalize_ids(&[3, 1, 3, 2]).unwrap(), vec![1, 2, 3]);
         assert!(normalize_ids(&vec![1; MAX_ASSIGNMENTS + 1]).is_err());
+    }
+
+    #[test]
+    fn enterprise_probes_round_trip_and_validate() {
+        let policy = serde_json::from_value::<EditDevicePosture>(json!({
+            "name": "Probes",
+            "forbidden_processes": ["NGROK.exe", "chisel", "ngrok"],
+            "trusted_root_sha256": ["AB:".repeat(31) + "AB"],
+            "os_rules": [
+                {"os_type": "windows", "required_edr_agents": ["osquery", "crowdstrike_falcon"],
+                 "trust_anchor_required": true, "mdm_enrolled_required": true,
+                 "mdm_server_host": "https://Enrollment.Manage.Microsoft.com/x",
+                 "client_integrity_required": true, "no_debugger_required": true,
+                 "ip_forwarding_disabled_required": true, "ad_domain_joined_required": true,
+                 "ad_domain_name": "CORP.example.com"},
+                {"os_type": "linux", "required_edr_agents": ["clamav"],
+                 "mdm_enrolled_required": true},
+                {"os_type": "ios", "mdm_enrolled_required": true},
+                {"os_type": "android", "mdm_enrolled_required": true,
+                 "developer_mode_disabled_required": true},
+            ],
+        }))
+        .unwrap()
+        .validate()
+        .unwrap();
+        assert_eq!(policy.posture.forbidden_processes, ["chisel", "ngrok"]);
+        assert_eq!(policy.posture.trusted_root_sha256, ["ab".repeat(32)]);
+        let [windows, linux, ios, android] = policy.os_rules.as_slice() else {
+            panic!("four rules expected");
+        };
+        assert_eq!(
+            windows.required_edr_agents,
+            ["crowdstrike_falcon", "osquery"]
+        );
+        assert_eq!(
+            windows.mdm_server_host.as_deref(),
+            Some("enrollment.manage.microsoft.com")
+        );
+        assert_eq!(windows.ad_domain_name.as_deref(), Some("corp.example.com"));
+        assert_eq!(windows.ip_forwarding_disabled_required, Some(true));
+        assert_eq!(linux.required_edr_agents, ["clamav"]);
+        assert_eq!(ios.mdm_enrolled_required, Some(true));
+        assert_eq!(android.developer_mode_disabled_required, Some(true));
+        for rule in &policy.os_rules {
+            assert_eq!(
+                ApiOsRule::from_db_rule(rule).into_db_rule(0).unwrap(),
+                *rule
+            );
+        }
+
+        let invalid = [
+            // A root CA is required but none is listed.
+            json!({"name": "p", "os_rules": [{"os_type": "macos", "trust_anchor_required": true}]}),
+            json!({"name": "p", "trusted_root_sha256": ["abc"]}),
+            json!({"name": "p", "forbidden_processes": ["/usr/bin/ngrok"]}),
+            json!({"name": "p", "os_rules": [{"os_type": "windows", "required_edr_agents": ["clamav"]}]}),
+            json!({"name": "p", "os_rules": [{"os_type": "linux", "required_edr_agents": ["x"]}]}),
+            // A server or domain without the check it refines.
+            json!({"name": "p", "os_rules": [{"os_type": "macos", "mdm_server_host": "mdm.example.com"}]}),
+            json!({"name": "p", "os_rules": [{"os_type": "linux", "ad_domain_name": "corp.example.com"}]}),
+            json!({"name": "p", "os_rules": [{"os_type": "windows", "ad_domain_joined_required": true, "ad_domain_name": "corp"}]}),
+        ];
+        for case in invalid {
+            let edit = serde_json::from_value::<EditDevicePosture>(case.clone()).unwrap();
+            assert!(edit.validate().is_err(), "{case}");
+        }
+        // Mobile rules only take the mobile probes.
+        for case in [
+            json!({"os_type": "ios", "developer_mode_disabled_required": true}),
+            json!({"os_type": "android", "required_edr_agents": []}),
+            json!({"os_type": "ios", "client_integrity_required": true}),
+        ] {
+            assert!(
+                serde_json::from_value::<ApiOsRule>(case.clone()).is_err(),
+                "{case}"
+            );
+        }
+        // The catalog lists the agents and the default watchlist.
+        let catalog = serde_json::to_value(VersionCatalog::new()).unwrap();
+        assert_eq!(
+            catalog["probes"]["edr_agents"][0]["id"],
+            "crowdstrike_falcon"
+        );
+        assert_eq!(
+            catalog["probes"]["edr_agents"][5]["platforms"],
+            json!(["linux"])
+        );
+        assert_eq!(
+            catalog["probes"]["remote_access_tools"],
+            json!(["anydesk", "rustdesk", "teamviewer"])
+        );
     }
 }

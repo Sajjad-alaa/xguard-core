@@ -21,6 +21,7 @@
 pub mod evaluate;
 pub mod facts;
 pub mod policy;
+pub mod probes;
 pub mod version;
 pub mod worker;
 

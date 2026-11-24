@@ -307,6 +307,20 @@ pub fn to_wire_device_config(
         ),
         posture_check_required: Some(device_config.posture_check_required),
         steps,
+        posture_probes: posture_probe_config(&device_config.posture_probes),
+    })
+}
+
+/// The posture probe inputs sent to the client, `None` when the location's policies have no
+/// watchlist and no root CA thumbprints.
+fn posture_probe_config(
+    lists: &xguard_common::db::models::device_posture::PostureProbeLists,
+) -> Option<xguard_proto::client_types::PostureProbeConfig> {
+    (!lists.forbidden_processes.is_empty() || !lists.trusted_root_sha256.is_empty()).then(|| {
+        xguard_proto::client_types::PostureProbeConfig {
+            forbidden_processes: lists.forbidden_processes.clone(),
+            trusted_root_sha256: lists.trusted_root_sha256.clone(),
+        }
     })
 }
 
