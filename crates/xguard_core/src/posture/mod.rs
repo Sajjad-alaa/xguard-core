@@ -21,7 +21,9 @@
 //! anything; posture checks keep honest-but-misconfigured devices out, they do not stop an
 //! attacker who controls the device.
 
+pub mod catalog;
 pub mod continuous;
+pub mod custom_checks;
 pub mod evaluate;
 pub mod facts;
 pub mod hwkey;
@@ -48,6 +50,15 @@ pub use self::{
     evaluate::{PostureResult, evaluate, evaluate_with_hwkey},
     facts::PostureFacts,
 };
+
+/// Builds the wire `PostureProbeConfig` for `location_id`, `None` when nothing needs probing.
+pub async fn probe_config_for_location(
+    conn: &mut PgConnection,
+    location_id: Id,
+) -> sqlx::Result<Option<xguard_proto::client_types::PostureProbeConfig>> {
+    let lists = DevicePosture::probe_lists_for_location(conn, location_id).await?;
+    Ok(custom_checks::build_probe_config(&lists))
+}
 
 /// A snapshot older than this is not accepted when an MFA login completes; the client has to
 /// start again and report fresh facts. Covers the longest MFA session.

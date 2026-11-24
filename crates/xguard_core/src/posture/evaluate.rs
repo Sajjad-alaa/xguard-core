@@ -15,11 +15,18 @@
 use chrono::NaiveDate;
 use xguard_common::db::models::{
     device_hardware_key::{DeviceHardwareKey, HardwareKeyAttestationStatus},
-    device_posture::{DevicePostureOsRule, DevicePostureWithRules, OsType},
+    device_posture::{
+        CustomCheckCondition, CustomCheckExpect, DevicePostureOsRule, DevicePostureWithRules,
+        EdrMatchMode, GroupLogic, OsType,
+    },
 };
 
 use super::{
-    facts::{FACTS_REVISION_ALL_PLATFORMS, FACTS_REVISION_ENTERPRISE_PROBES, PostureFacts},
+    custom_checks::describe_condition,
+    facts::{
+        CustomCheckOutcomeFact, FACTS_REVISION_ALL_PLATFORMS, FACTS_REVISION_CUSTOM_CHECKS,
+        FACTS_REVISION_ENTERPRISE_PROBES, PostureFacts,
+    },
     probes::{edr_agent, watchlist_digest},
     version::{DottedVersion, client_meets_minimum, dotted_meets_minimum, parse_client_version},
 };
@@ -263,6 +270,8 @@ fn evaluate_policy(
     };
     evaluate_rule(rule, facts, hardware_key, today, failures);
     evaluate_probes(rule, &posture.trusted_root_sha256, facts, failures);
+    evaluate_windows_av(rule, facts, failures);
+    evaluate_custom_checks(rule, facts, failures);
 }
 
 /// The forbidden-process watchlist of one policy (desktop systems).
@@ -330,6 +339,233 @@ fn require_false(
     }
 }
 
+const LEGACY_EDR_IDS: &[&str] = &[
+    "crowdstrike_falcon",
+    "sentinelone",
+    "defender_endpoint",
+    "wazuh",
+    "osquery",
+    "clamav",
+];
+
+fn agent_label(id: &str) -> String {
+    edr_agent(id).map_or_else(|| id.to_owned(), |agent| agent.label)
+}
+
+fn evaluate_edr_agents(
+    rule: &DevicePostureOsRule,
+    facts: &PostureFacts,
+    missing: Missing,
+    failures: &mut Vec<String>,
+) {
+    let any_non_legacy = rule
+        .required_edr_agents
+        .iter()
+        .any(|id| !LEGACY_EDR_IDS.contains(&id.as_str()));
+    let needs_custom_rev = rule.edr_match_mode == EdrMatchMode::AnyCatalog || any_non_legacy;
+    if missing == Missing::ClientTooOld
+        || (needs_custom_rev && facts.predates(FACTS_REVISION_CUSTOM_CHECKS))
+    {
+        match rule.edr_match_mode {
+            EdrMatchMode::All => {
+                for id in &rule.required_edr_agents {
+                    let label = agent_label(id);
+                    failures.push(too_old(&format!("the {label} agent status")));
+                }
+            }
+            EdrMatchMode::Any => {
+                if !rule.required_edr_agents.is_empty() {
+                    failures.push(too_old("AV/EDR agent status"));
+                }
+            }
+            EdrMatchMode::AnyCatalog => {
+                failures.push(too_old("AV/EDR catalog agent status"));
+            }
+        }
+        return;
+    }
+
+    match rule.edr_match_mode {
+        EdrMatchMode::All => {
+            for id in &rule.required_edr_agents {
+                let label = agent_label(id);
+                match facts.edr_agents.iter().find(|agent| agent.id == *id) {
+                    None if facts.edr_agents.is_empty() => {
+                        failures.push(format!("the {label} agent status could not be determined"));
+                    }
+                    None => failures.push(format!("{label} is not running")),
+                    Some(agent) if !agent.running => failures.push(format!("{label} is not running")),
+                    Some(agent) => match agent.vendor_signed {
+                        Some(true) => {}
+                        Some(false) => {
+                            failures.push(format!("{label} is not signed by its vendor"));
+                        }
+                        None => {
+                            failures.push(format!("the {label} signature could not be verified"));
+                        }
+                    },
+                }
+            }
+        }
+        EdrMatchMode::Any => {
+            if rule.required_edr_agents.is_empty() {
+                return;
+            }
+            let passed = rule.required_edr_agents.iter().any(|id| {
+                facts
+                    .edr_agents
+                    .iter()
+                    .find(|agent| agent.id == *id)
+                    .is_some_and(|agent| agent.running && agent.vendor_signed == Some(true))
+            });
+            if !passed {
+                let names: Vec<String> = rule
+                    .required_edr_agents
+                    .iter()
+                    .map(|id| agent_label(id))
+                    .collect();
+                failures.push(format!(
+                    "none of the required AV/EDR agents ({}) are running and vendor-signed",
+                    names.join(", ")
+                ));
+            }
+        }
+        EdrMatchMode::AnyCatalog => {
+            let passed = facts.edr_agents.iter().any(|agent| {
+                edr_agent(&agent.id).is_some()
+                    && agent.running
+                    && agent.vendor_signed == Some(true)
+            });
+            if !passed {
+                failures.push(
+                    "no catalog AV/EDR agent is running and verified by its vendor".into(),
+                );
+            }
+        }
+    }
+}
+
+/// Windows Security Center and Microsoft Defender real-time / signature age checks.
+fn evaluate_windows_av(
+    rule: &DevicePostureOsRule,
+    facts: &PostureFacts,
+    failures: &mut Vec<String>,
+) {
+    if rule.os_type != OsType::Windows {
+        return;
+    }
+    if rule.windows_security_center_required {
+        if facts.predates(FACTS_REVISION_CUSTOM_CHECKS) {
+            failures.push(too_old("Windows Security Center antivirus status"));
+        } else if facts.windows_av_products.is_empty() {
+            failures.push("no registered antivirus was reported by Windows Security Center".into());
+        } else if !facts
+            .windows_av_products
+            .iter()
+            .any(|p| p.enabled && p.definitions_up_to_date)
+        {
+            failures.push(
+                "no enabled and up-to-date antivirus is registered in Windows Security Center"
+                    .into(),
+            );
+        }
+    }
+    if rule.defender_realtime_required {
+        if facts.predates(FACTS_REVISION_CUSTOM_CHECKS) {
+            failures.push(too_old("Microsoft Defender real-time protection status"));
+        } else {
+            let defender = facts
+                .windows_av_products
+                .iter()
+                .filter_map(|p| p.realtime_protection_enabled)
+                .collect::<Vec<_>>();
+            if defender.is_empty() {
+                failures.push(
+                    "Microsoft Defender real-time protection status could not be determined".into(),
+                );
+            } else if !defender.iter().any(|&on| on) {
+                failures.push("Microsoft Defender real-time protection is off".into());
+            }
+        }
+    }
+    if let Some(max_age) = rule.defender_signature_max_age_days {
+        let missing = if facts.predates(FACTS_REVISION_CUSTOM_CHECKS) {
+            Missing::ClientTooOld
+        } else {
+            Missing::Unknown
+        };
+        require_max_age(
+            Some(max_age),
+            facts.av_signature_age_days.map(i64::from),
+            "Microsoft Defender virus definitions",
+            missing,
+            failures,
+        );
+    }
+}
+
+fn condition_passes(cond: &CustomCheckCondition, facts: &PostureFacts) -> Result<(), String> {
+    let desc = describe_condition(cond);
+    let expected_present = cond.expect == CustomCheckExpect::Present;
+    let id = if cond.id.is_empty() {
+        cond.canonical_probe_id()
+    } else {
+        cond.id.clone()
+    };
+    let result = facts.custom_check_results.iter().find(|r| r.id == id);
+    match result.map(|r| r.outcome) {
+        None | Some(CustomCheckOutcomeFact::Unknown) => {
+            Err(format!("custom check \"{desc}\" could not be determined"))
+        }
+        Some(CustomCheckOutcomeFact::True) if expected_present => Ok(()),
+        Some(CustomCheckOutcomeFact::False) if !expected_present => Ok(()),
+        Some(CustomCheckOutcomeFact::True) => Err(format!(
+            "custom check \"{desc}\" was present when expected absent"
+        )),
+        Some(CustomCheckOutcomeFact::False) => {
+            Err(format!("custom check \"{desc}\" is missing or false"))
+        }
+    }
+}
+
+fn evaluate_custom_checks(
+    rule: &DevicePostureOsRule,
+    facts: &PostureFacts,
+    failures: &mut Vec<String>,
+) {
+    if rule.custom_check_groups.0.is_empty() {
+        return;
+    }
+    if facts.predates(FACTS_REVISION_CUSTOM_CHECKS) {
+        failures.push(too_old("custom posture checks"));
+        return;
+    }
+    for (idx, group) in rule.custom_check_groups.0.iter().enumerate() {
+        if group.conditions.is_empty() {
+            continue;
+        }
+        let mut group_errors = Vec::new();
+        let mut any_passed = false;
+        for cond in &group.conditions {
+            match condition_passes(cond, facts) {
+                Ok(()) => any_passed = true,
+                Err(msg) => group_errors.push(msg),
+            }
+        }
+        match group.logic {
+            GroupLogic::All => failures.extend(group_errors),
+            GroupLogic::Any if !any_passed => {
+                failures.push(format!(
+                    "none of the conditions in custom check group {} passed ({})",
+                    idx + 1,
+                    group_errors.join("; ")
+                ));
+            }
+            GroupLogic::Any => {}
+        }
+    }
+}
+
 /// EDR agents, root CAs, MDM, self-integrity, debugger, IP forwarding, the expected domain and
 /// Android developer options.
 fn evaluate_probes(
@@ -339,25 +575,7 @@ fn evaluate_probes(
     failures: &mut Vec<String>,
 ) {
     let missing = probes_missing(facts);
-    for id in &rule.required_edr_agents {
-        let label = edr_agent(id).map_or(id.as_str(), |agent| agent.label);
-        if missing == Missing::ClientTooOld {
-            failures.push(too_old(&format!("the {label} agent status")));
-            continue;
-        }
-        match facts.edr_agents.iter().find(|agent| agent.id == *id) {
-            None if facts.edr_agents.is_empty() => {
-                failures.push(format!("the {label} agent status could not be determined"));
-            }
-            None => failures.push(format!("{label} is not running")),
-            Some(agent) if !agent.running => failures.push(format!("{label} is not running")),
-            Some(agent) => match agent.vendor_signed {
-                Some(true) => {}
-                Some(false) => failures.push(format!("{label} is not signed by its vendor")),
-                None => failures.push(format!("the {label} signature could not be verified")),
-            },
-        }
-    }
+    evaluate_edr_agents(rule, facts, missing, failures);
 
     if required(rule.trust_anchor_required) {
         if missing == Missing::ClientTooOld {

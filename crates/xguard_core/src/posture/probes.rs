@@ -9,6 +9,8 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use xguard_common::db::models::device_posture::OsType;
 
+use super::catalog;
+
 /// Most forbidden process names per policy.
 pub const MAX_FORBIDDEN_PROCESSES: usize = 64;
 /// Longest forbidden process name.
@@ -18,57 +20,44 @@ pub const MAX_TRUSTED_ROOTS: usize = 16;
 /// Longest host or domain name (DNS limit).
 pub const MAX_HOST_LEN: usize = 253;
 
-const DESKTOP: &[OsType] = &[OsType::Windows, OsType::Macos, OsType::Linux];
-
-/// A named EDR agent whose health a policy can require: running, and its binary signed by the
-/// vendor. The client knows how to find and verify each one (`posture/parse.rs` in the client).
-#[derive(Clone, Copy, Debug, Serialize)]
+/// A named AV/EDR agent whose health a policy can require: running, and its binary signed by
+/// the vendor. Populated from Core's embedded catalog (`av_edr_catalog.json`).
+#[derive(Clone, Debug, Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct EdrAgent {
-    pub id: &'static str,
-    pub label: &'static str,
-    #[cfg_attr(feature = "openapi", schema(value_type = Vec<OsType>))]
-    pub platforms: &'static [OsType],
+    pub id: String,
+    pub label: String,
+    pub vendor: String,
+    pub category: String,
+    pub platforms: Vec<OsType>,
 }
 
-/// Named EDR agents, in the order the web form lists them.
-pub const EDR_AGENTS: &[EdrAgent] = &[
-    EdrAgent {
-        id: "crowdstrike_falcon",
-        label: "CrowdStrike Falcon",
-        platforms: DESKTOP,
-    },
-    EdrAgent {
-        id: "sentinelone",
-        label: "SentinelOne",
-        platforms: DESKTOP,
-    },
-    EdrAgent {
-        id: "defender_endpoint",
-        label: "Microsoft Defender for Endpoint",
-        platforms: DESKTOP,
-    },
-    EdrAgent {
-        id: "wazuh",
-        label: "Wazuh agent",
-        platforms: DESKTOP,
-    },
-    EdrAgent {
-        id: "osquery",
-        label: "osquery",
-        platforms: DESKTOP,
-    },
-    EdrAgent {
-        id: "clamav",
-        label: "ClamAV daemon",
-        platforms: &[OsType::Linux],
-    },
-];
-
-/// The agent with this ID, if it exists.
+/// The agent with this ID, if it exists in Core's catalog.
 #[must_use]
-pub fn edr_agent(id: &str) -> Option<&'static EdrAgent> {
-    EDR_AGENTS.iter().find(|agent| agent.id == id)
+pub fn edr_agent(id: &str) -> Option<EdrAgent> {
+    catalog::find_product(id).map(|p| EdrAgent {
+        id: p.id.clone(),
+        label: p.name.clone(),
+        vendor: p.vendor.clone(),
+        category: p.category.clone(),
+        platforms: p.platforms.clone(),
+    })
+}
+
+/// All catalog AV/EDR agents, in catalog order.
+#[must_use]
+pub fn all_edr_agents() -> Vec<EdrAgent> {
+    catalog::catalog()
+        .products
+        .iter()
+        .map(|p| EdrAgent {
+            id: p.id.clone(),
+            label: p.name.clone(),
+            vendor: p.vendor.clone(),
+            category: p.category.clone(),
+            platforms: p.platforms.clone(),
+        })
+        .collect()
 }
 
 /// Tunnels, reverse proxies and credential dumpers blocked by the default watchlist.
@@ -81,6 +70,8 @@ pub const REMOTE_ACCESS_TOOLS: &[&str] = &["anydesk", "rustdesk", "teamviewer"];
 #[derive(Clone, Debug, Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct ProbeCatalog {
+    pub catalog_version: &'static str,
+    pub catalog_updated_notes: &'static str,
     pub edr_agents: Vec<EdrAgent>,
     pub default_forbidden_processes: Vec<&'static str>,
     pub remote_access_tools: Vec<&'static str>,
@@ -89,8 +80,11 @@ pub struct ProbeCatalog {
 impl ProbeCatalog {
     #[must_use]
     pub fn new() -> Self {
+        let cat = catalog::catalog();
         Self {
-            edr_agents: EDR_AGENTS.to_vec(),
+            catalog_version: &cat.version,
+            catalog_updated_notes: &cat.updated_notes,
+            edr_agents: all_edr_agents(),
             default_forbidden_processes: DEFAULT_FORBIDDEN_PROCESSES.to_vec(),
             remote_access_tools: REMOTE_ACCESS_TOOLS.to_vec(),
         }
@@ -272,10 +266,11 @@ pub fn validate_agents(ids: &[String], os: OsType) -> Result<Vec<String>, String
             None => return Err(format!("Unknown EDR agent \"{}\".", id.trim())),
         }
     }
-    Ok(EDR_AGENTS
+    Ok(catalog::catalog()
+        .products
         .iter()
         .filter(|agent| ids.iter().any(|id| id.trim() == agent.id))
-        .map(|agent| agent.id.to_owned())
+        .map(|agent| agent.id.clone())
         .collect())
 }
 

@@ -608,10 +608,10 @@ fn watchlist_digest_covers_every_policy_and_matches_come_first() {
 
     // Many other failures never push the match out of the list.
     let mut strict = rule(OsType::Windows);
-    strict.required_edr_agents = super::probes::EDR_AGENTS
-        .iter()
+    strict.required_edr_agents = super::probes::all_edr_agents()
+        .into_iter()
         .filter(|agent| agent.platforms.contains(&OsType::Windows))
-        .map(|agent| agent.id.to_string())
+        .map(|agent| agent.id)
         .collect();
     strict.disk_encryption_required = Some(true);
     strict.firewall_required = Some(true);
@@ -1023,4 +1023,180 @@ fn hardware_key_attestation_requirement_and_honest_messages() {
     let weak = evaluate_with_hwkey(&sb, Some(&facts), Some(&weak_verified), today());
     assert!(!failures(&weak).contains("not verified"), "{weak:?}");
     assert!(failures(&weak).contains("verified"), "{weak:?}");
+}
+
+#[test]
+fn edr_match_modes_and_windows_av_evaluation() {
+    use xguard_common::db::models::device_posture::EdrMatchMode;
+
+    use super::facts::{FACTS_REVISION_CUSTOM_CHECKS, WindowsAvStatusFact};
+
+    let mut rule_any = rule(OsType::Windows);
+    rule_any.required_edr_agents = vec!["bitdefender".into(), "trend_micro".into()];
+    rule_any.edr_match_mode = EdrMatchMode::Any;
+    let any_policies = [policy("edr-any", vec![rule_any])];
+
+    let mut facts = probe_facts(OsType::Windows);
+    facts.facts_revision = Some(FACTS_REVISION_CUSTOM_CHECKS);
+    facts.edr_agents = vec![agent("trend_micro", true, Some(true))];
+    assert!(evaluate(&any_policies, Some(&facts), today()).is_pass());
+
+    // Any fails when neither is running+signed, and rejects older revision 3 clients.
+    facts.edr_agents = vec![agent("trend_micro", false, None)];
+    assert!(!evaluate(&any_policies, Some(&facts), today()).is_pass());
+    let old_facts = probe_facts(OsType::Windows);
+    assert!(
+        failures(&evaluate(&any_policies, Some(&old_facts), today()))
+            .contains("too old")
+    );
+
+    // AnyCatalog passes on any signed catalog product.
+    let mut rule_cat = rule(OsType::Linux);
+    rule_cat.edr_match_mode = EdrMatchMode::AnyCatalog;
+    let cat_policies = [policy("edr-cat", vec![rule_cat])];
+    let mut linux_facts = probe_facts(OsType::Linux);
+    linux_facts.facts_revision = Some(FACTS_REVISION_CUSTOM_CHECKS);
+    linux_facts.edr_agents = vec![agent("sophos", true, Some(true))];
+    assert!(evaluate(&cat_policies, Some(&linux_facts), today()).is_pass());
+    linux_facts.edr_agents = vec![agent("sophos", true, Some(false))];
+    assert!(!evaluate(&cat_policies, Some(&linux_facts), today()).is_pass());
+
+    // Windows Security Center + Defender real-time & signature age.
+    let mut wrule = rule(OsType::Windows);
+    wrule.windows_security_center_required = true;
+    wrule.defender_realtime_required = true;
+    wrule.defender_signature_max_age_days = Some(3);
+    let wpolicies = [policy("win-av", vec![wrule])];
+
+    let mut wfacts = probe_facts(OsType::Windows);
+    wfacts.facts_revision = Some(FACTS_REVISION_CUSTOM_CHECKS);
+    wfacts.windows_av_products = vec![WindowsAvStatusFact {
+        product_name: "Microsoft Defender".into(),
+        product_state: Some(397_568),
+        enabled: true,
+        definitions_up_to_date: true,
+        realtime_protection_enabled: Some(true),
+        signature_age_days: Some(1),
+    }];
+    wfacts.av_signature_age_days = Some(1);
+    assert!(evaluate(&wpolicies, Some(&wfacts), today()).is_pass());
+
+    wfacts.windows_av_products[0].definitions_up_to_date = false;
+    wfacts.windows_av_products[0].realtime_protection_enabled = Some(false);
+    wfacts.av_signature_age_days = Some(10);
+    let failed = evaluate(&wpolicies, Some(&wfacts), today());
+    assert!(!failed.is_pass());
+    let msg = failures(&failed);
+    assert!(msg.contains("Windows Security Center"));
+    assert!(msg.contains("real-time protection is off"));
+    assert!(msg.contains("virus definitions"));
+}
+
+#[test]
+fn custom_check_groups_and_probe_delivery() {
+    use xguard_common::db::models::device_posture::{
+        CustomCheckCondition, CustomCheckExpect, CustomCheckGroup, CustomCheckKind, EdrMatchMode,
+        GroupLogic, PostureProbeLists, ServiceState,
+    };
+
+    use super::{
+        custom_checks::build_probe_config,
+        facts::{CustomCheckOutcomeFact, CustomCheckResultFact, FACTS_REVISION_CUSTOM_CHECKS},
+    };
+
+    let make_cond = |name: &str, expect: CustomCheckExpect| {
+        let mut c = CustomCheckCondition {
+            id: String::new(),
+            kind: CustomCheckKind::Process,
+            expect,
+            label: Some(name.into()),
+            name: Some(name.into()),
+            path: None,
+            signer: None,
+            sha256: None,
+            min_version: None,
+            registry_value_name: None,
+            registry_op: None,
+            registry_expected: None,
+            service_state: Some(ServiceState::Running),
+            profile_id: None,
+        };
+        c.id = c.canonical_probe_id();
+        c
+    };
+
+    let c1 = make_cond("proc1", CustomCheckExpect::Present);
+    let c2 = make_cond("proc2", CustomCheckExpect::Present);
+    let c3 = make_cond("badproc", CustomCheckExpect::Absent);
+
+    let mut rule = rule(OsType::Linux);
+    rule.custom_check_groups = sqlx::types::Json(vec![
+        CustomCheckGroup {
+            id: "g1".into(),
+            logic: GroupLogic::Any,
+            conditions: vec![c1.clone(), c2.clone()],
+        },
+        CustomCheckGroup {
+            id: "g2".into(),
+            logic: GroupLogic::All,
+            conditions: vec![c3.clone()],
+        },
+    ]);
+    let policies = [policy("custom", vec![rule])];
+
+    // Revision 3 client fails with "too old".
+    let old = probe_facts(OsType::Linux);
+    assert!(failures(&evaluate(&policies, Some(&old), today())).contains("too old"));
+
+    // Revision 4 client: c1=False, c2=True (satisfies OR group g1), c3=False (satisfies Absent g2).
+    let mut facts = probe_facts(OsType::Linux);
+    facts.facts_revision = Some(FACTS_REVISION_CUSTOM_CHECKS);
+    facts.custom_check_results = vec![
+        CustomCheckResultFact {
+            id: c1.id.clone(),
+            outcome: CustomCheckOutcomeFact::False,
+            matched_detail: None,
+        },
+        CustomCheckResultFact {
+            id: c2.id.clone(),
+            outcome: CustomCheckOutcomeFact::True,
+            matched_detail: Some("/usr/bin/proc2".into()),
+        },
+        CustomCheckResultFact {
+            id: c3.id.clone(),
+            outcome: CustomCheckOutcomeFact::False,
+            matched_detail: None,
+        },
+    ];
+    assert!(evaluate(&policies, Some(&facts), today()).is_pass());
+
+    // Unknown or True for Absent fails.
+    facts.custom_check_results[2].outcome = CustomCheckOutcomeFact::Unknown;
+    assert!(!evaluate(&policies, Some(&facts), today()).is_pass());
+    facts.custom_check_results[2].outcome = CustomCheckOutcomeFact::True;
+    assert!(!evaluate(&policies, Some(&facts), today()).is_pass());
+
+    // build_probe_config sends only needed catalog entries unless all_catalog_products is true.
+    let subset_lists = PostureProbeLists {
+        has_policies: true,
+        forbidden_processes: vec![],
+        trusted_root_sha256: vec![],
+        custom_checks: vec![c1],
+        catalog_product_ids: vec!["bitdefender".into()],
+        all_catalog_products: false,
+        collect_windows_av_status: true,
+    };
+    let subset_cfg = build_probe_config(&subset_lists).unwrap();
+    assert_eq!(subset_cfg.catalog_products.len(), 1);
+    assert_eq!(subset_cfg.catalog_products[0].id, "bitdefender");
+    assert_eq!(subset_cfg.custom_checks.len(), 1);
+    assert!(subset_cfg.collect_windows_av_status);
+
+    let all_lists = PostureProbeLists {
+        all_catalog_products: true,
+        ..subset_lists
+    };
+    let all_cfg = build_probe_config(&all_lists).unwrap();
+    assert_eq!(all_cfg.catalog_products.len(), 34);
+    let _ = EdrMatchMode::All;
 }
