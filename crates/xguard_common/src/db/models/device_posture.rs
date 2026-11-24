@@ -166,6 +166,9 @@ pub struct DevicePostureOsRule {
     pub developer_mode_disabled_required: Option<bool>,
     /// Wave B: minimum hardware key backing required for this OS (never `software`).
     pub hardware_key_min_backing: Option<HardwareKeyBacking>,
+    /// The device key's backing must be proven by a verified platform attestation (needs
+    /// `hardware_key_min_backing`). Without it the backing is only reported by the client.
+    pub hardware_key_attestation_required: Option<bool>,
 }
 
 /// Process watchlist and root CA thumbprints of a location's policies, merged: what the client
@@ -227,7 +230,8 @@ macro_rules! os_rule_columns {
          security_update_max_age, android_security_patch_level_max_age, \
          required_edr_agents, trust_anchor_required, mdm_enrolled_required, mdm_server_host, \
          client_integrity_required, no_debugger_required, ip_forwarding_disabled_required, \
-         ad_domain_name, developer_mode_disabled_required, hardware_key_min_backing"
+         ad_domain_name, developer_mode_disabled_required, hardware_key_min_backing, \
+         hardware_key_attestation_required"
     };
 }
 
@@ -383,9 +387,10 @@ impl DevicePosture<Id> {
                  trust_anchor_required, mdm_enrolled_required, mdm_server_host, \
                  client_integrity_required, no_debugger_required, \
                  ip_forwarding_disabled_required, ad_domain_name, \
-                 developer_mode_disabled_required, hardware_key_min_backing) \
+                 developer_mode_disabled_required, hardware_key_min_backing, \
+                 hardware_key_attestation_required) \
                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, \
-                 $17, $18, $19, $20, $21, $22)",
+                 $17, $18, $19, $20, $21, $22, $23)",
             )
             .bind(self.id)
             .bind(rule.os_type)
@@ -409,6 +414,7 @@ impl DevicePosture<Id> {
             .bind(&rule.ad_domain_name)
             .bind(rule.developer_mode_disabled_required)
             .bind(rule.hardware_key_min_backing)
+            .bind(rule.hardware_key_attestation_required)
             .execute(&mut *conn)
             .await?;
         }

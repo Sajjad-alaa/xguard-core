@@ -877,10 +877,10 @@ fn old_clients_pass_when_probes_are_not_enabled() {
         rule.developer_mode_disabled_required = Some(false);
         let mut policy = policy("p", vec![rule]);
         policy.posture.trusted_root_sha256 = vec![ROOT_A.into()];
-    assert!(
-        evaluate(&[policy], Some(&revision_2_facts(os)), today()).is_pass(),
-        "{os:?}"
-    );
+        assert!(
+            evaluate(&[policy], Some(&revision_2_facts(os)), today()).is_pass(),
+            "{os:?}"
+        );
     }
 }
 
@@ -944,4 +944,83 @@ fn hardware_key_backing_evaluation_and_reason_codes() {
         evaluate_with_hwkey(&sb_policies, Some(&a_facts), Some(&tee), today()).reason_codes(),
         vec![reason::HARDWARE_KEY]
     );
+}
+
+#[test]
+fn hardware_key_attestation_requirement_and_honest_messages() {
+    use xguard_common::db::models::device_hardware_key::{
+        DeviceHardwareKey, HardwareKeyAttestationStatus, HardwareKeyBacking,
+    };
+
+    use super::evaluate_with_hwkey;
+
+    let key =
+        |backing: HardwareKeyBacking, status: HardwareKeyAttestationStatus| DeviceHardwareKey {
+            device_id: 1,
+            public_key_spki: vec![0x30; 91],
+            fingerprint: "a".repeat(64),
+            backing,
+            attestation_status: status,
+            attestation_format: None,
+            attestation_details: None,
+            registered_at: chrono::Utc::now().naive_utc(),
+            last_verified_at: None,
+            revoked_at: None,
+            revoked_by: None,
+        };
+    let facts = probe_facts(OsType::Android);
+    let mut tee_rule = rule(OsType::Android);
+    tee_rule.hardware_key_min_backing = Some(HardwareKeyBacking::Tee);
+    let backing_only = [policy("backing-only", vec![tee_rule.clone()])];
+    tee_rule.hardware_key_attestation_required = Some(true);
+    let attested = [policy("attested", vec![tee_rule])];
+
+    // A software key registered with a claimed TEE backing passes the backing check only
+    // when attestation is not required.
+    let reported = key(
+        HardwareKeyBacking::Tee,
+        HardwareKeyAttestationStatus::Reported,
+    );
+    assert!(evaluate_with_hwkey(&backing_only, Some(&facts), Some(&reported), today()).is_pass());
+    let refused = evaluate_with_hwkey(&attested, Some(&facts), Some(&reported), today());
+    assert_eq!(refused.reason_codes(), vec![reason::HARDWARE_KEY]);
+    assert!(
+        failures(&refused).contains("only reported by the client"),
+        "{refused:?}"
+    );
+
+    let verified = key(
+        HardwareKeyBacking::Strongbox,
+        HardwareKeyAttestationStatus::Verified,
+    );
+    assert!(evaluate_with_hwkey(&attested, Some(&facts), Some(&verified), today()).is_pass());
+
+    let failed = key(
+        HardwareKeyBacking::Tee,
+        HardwareKeyAttestationStatus::Failed,
+    );
+    let refused = evaluate_with_hwkey(&attested, Some(&facts), Some(&failed), today());
+    assert_eq!(refused.reason_codes(), vec![reason::HARDWARE_KEY]);
+    assert!(
+        failures(&refused).contains("failed verification"),
+        "{refused:?}"
+    );
+
+    // The minimum-backing failure says whether the backing was only reported.
+    let mut sb_rule = rule(OsType::Android);
+    sb_rule.hardware_key_min_backing = Some(HardwareKeyBacking::Strongbox);
+    let sb = [policy("strongbox", vec![sb_rule])];
+    let weak = evaluate_with_hwkey(&sb, Some(&facts), Some(&reported), today());
+    assert!(
+        failures(&weak).contains("reported by the client, not verified"),
+        "{weak:?}"
+    );
+    assert_eq!(weak.reason_codes(), vec![reason::HARDWARE_KEY]);
+    let weak_verified = key(
+        HardwareKeyBacking::Tee,
+        HardwareKeyAttestationStatus::Verified,
+    );
+    let weak = evaluate_with_hwkey(&sb, Some(&facts), Some(&weak_verified), today());
+    assert!(!failures(&weak).contains("not verified"), "{weak:?}");
+    assert!(failures(&weak).contains("verified"), "{weak:?}");
 }

@@ -8,7 +8,6 @@ import api from '../../../api/api';
 import type {
   DeviceHardwareKeyView,
   HardwareKeyAttestationStatus,
-  HardwareKeyBacking,
 } from '../../../api/types';
 import {
   openModal,
@@ -18,6 +17,7 @@ import {
 import { ModalName } from '../../../hooks/modalControls/modalTypes';
 import type { OpenDevicePostureModal } from '../../../hooks/modalControls/types';
 import { getDevicePostureSnapshotQueryOptions } from '../../../query';
+import { hardwareKeyBackingLabel } from '../../../utils/hardwareKey';
 import { Badge } from '../../../xguard-ui/components/Badge/Badge';
 import { Button } from '../../../xguard-ui/components/Button/Button';
 import { EmptyStateFlexible } from '../../../xguard-ui/components/EmptyStateFlexible/EmptyStateFlexible';
@@ -72,21 +72,6 @@ const FactValue = ({ value }: { value: string }) => {
   return <span className="fact-value-text">{value}</span>;
 };
 
-const backingLabel = (backing: HardwareKeyBacking): string => {
-  switch (backing) {
-    case 'software':
-      return m.posture_device_hwkey_backing_software();
-    case 'tee':
-      return m.posture_device_hwkey_backing_tee();
-    case 'tpm':
-      return m.posture_device_hwkey_backing_tpm();
-    case 'secure_enclave':
-      return m.posture_device_hwkey_backing_secure_enclave();
-    case 'strongbox':
-      return m.posture_device_hwkey_backing_strongbox();
-  }
-};
-
 const attestationBadge = (status: HardwareKeyAttestationStatus) => {
   switch (status) {
     case 'verified':
@@ -128,7 +113,7 @@ const HardwareIdentitySection = ({
               variant={hwkey.backing === 'software' ? 'warning' : 'plan'}
               showIcon
               icon="key"
-              text={backingLabel(hwkey.backing)}
+              text={hardwareKeyBackingLabel(hwkey)}
             />
             {att && <Badge variant={att.variant} text={att.label} />}
             {hwkey.revoked_at && (

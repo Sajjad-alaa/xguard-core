@@ -1244,6 +1244,7 @@ export type ApiDevicePostureOsRule =
       ad_domain_joined_required: boolean | null;
       windows_security_update_max_age: number | null;
       hardware_key_min_backing?: HardwareKeyBacking | null;
+      hardware_key_attestation_required?: boolean | null;
     } & DesktopProbeRule)
   | ({
       os_type: 'macos';
@@ -1256,6 +1257,7 @@ export type ApiDevicePostureOsRule =
       ad_domain_joined_required?: boolean | null;
       security_update_max_age?: number | null;
       hardware_key_min_backing?: HardwareKeyBacking | null;
+      hardware_key_attestation_required?: boolean | null;
     } & DesktopProbeRule)
   | ({
       os_type: 'linux';
@@ -1267,6 +1269,7 @@ export type ApiDevicePostureOsRule =
       ad_domain_joined_required?: boolean | null;
       security_update_max_age?: number | null;
       hardware_key_min_backing?: HardwareKeyBacking | null;
+      hardware_key_attestation_required?: boolean | null;
     } & DesktopProbeRule)
   | {
       os_type: 'ios';
@@ -1276,6 +1279,7 @@ export type ApiDevicePostureOsRule =
       /** Managed app configuration present. */
       mdm_enrolled_required?: boolean | null;
       hardware_key_min_backing?: HardwareKeyBacking | null;
+      hardware_key_attestation_required?: boolean | null;
     }
   | {
       os_type: 'android';
@@ -1289,6 +1293,7 @@ export type ApiDevicePostureOsRule =
       /** Developer options and USB debugging off. */
       developer_mode_disabled_required?: boolean | null;
       hardware_key_min_backing?: HardwareKeyBacking | null;
+      hardware_key_attestation_required?: boolean | null;
     };
 
 export type DevicePostureOsType = ApiDevicePostureOsRule['os_type'];
