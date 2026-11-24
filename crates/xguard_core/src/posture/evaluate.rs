@@ -248,7 +248,7 @@ fn evaluate_watchlist(
     // A match is a match even when the device compared with an older list.
     let mut matched = false;
     for found in &facts.forbidden_processes {
-        if watchlist.iter().any(|name| *name == found.name) {
+        if watchlist.contains(&found.name) {
             matched = true;
             failures.push(match &found.path {
                 Some(path) => format!("{FORBIDDEN_PROCESS_PREFIX}{} ({path})", found.name),
