@@ -1,15 +1,31 @@
 //! Platform hardware key attestation parsing and verification (Wave B).
 //!
-//! - Android Key Attestation (`android_key_attestation`): validates the X.509 chain, leaf
-//!   public key, validity windows, KeyDescription extension (`1.3.6.1.4.1.11129.2.1.17`)
-//!   challenge + security level (`TEE` = 1, `StrongBox` = 2), and pins the root SPKI against
-//!   Google's Hardware Attestation Roots (`android.googleapis.com/attestation/root`).
+//! - Android Key Attestation (`android_key_attestation`), verified as a whole:
+//!   - the chain: validity windows, issuer names and signatures up to a self-signed root whose
+//!     SPKI is pinned to Google's Hardware Attestation Roots
+//!     (`android.googleapis.com/attestation/root`);
+//!   - every certificate but the leaf is a CA (basicConstraints `cA`, keyUsage `keyCertSign`,
+//!     path length respected), and the leaf is not, so an attested non-CA key cannot sign a fake
+//!     leaf;
+//!   - the KeyDescription extension (`1.3.6.1.4.1.11129.2.1.17`) is on the leaf only, and the
+//!     leaf's public key is the registered key;
+//!   - the KeyDescription: the challenge is the registration nonce, both security levels equal
+//!     the claimed backing (`TEE` = 1, `StrongBox` = 2), and the hardware-enforced list says the
+//!     key was generated in the secure hardware (`origin` = `GENERATED`, not imported) for
+//!     signing (`purpose` includes `SIGN`);
+//!   - no certificate of the chain is on Google's revocation status list ([`revocation`]), when
+//!     the list is loaded.
 //! - TPM EK certificates (`tpm_ek_cert`) and Apple App Attest (`apple_app_attest`): parsed and
 //!   recorded cleanly with status `Reported` until vendor CA roots are enabled.
+
+pub mod revocation;
+#[cfg(test)]
+mod tests;
 
 use std::collections::BTreeMap;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+use p256::{PublicKey, pkcs8::DecodePublicKey};
 use serde_cbor::Value as CborValue;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -50,7 +66,8 @@ pub struct AttestationOutcome {
     pub details: Option<Value>,
 }
 
-/// Verifies an optional hardware attestation against pinned production roots.
+/// Verifies an optional hardware attestation against pinned production roots and, when it is
+/// loaded, Google's attestation revocation status list.
 pub fn verify_attestation(
     spki_der: &[u8],
     nonce: &str,
@@ -75,6 +92,27 @@ pub fn verify_attestation_with_roots(
     attestation: Option<&HardwareKeyAttestation>,
     trusted_android_roots: &[&str],
 ) -> Result<AttestationOutcome, HwKeyError> {
+    let status_list = revocation::current();
+    verify_attestation_with_status(
+        spki_der,
+        nonce,
+        backing,
+        attestation,
+        trusted_android_roots,
+        status_list.as_deref(),
+    )
+}
+
+/// Same as [`verify_attestation_with_roots`] with an explicit revocation status list (`None`:
+/// no revocation check).
+pub fn verify_attestation_with_status(
+    spki_der: &[u8],
+    nonce: &str,
+    backing: HardwareKeyBacking,
+    attestation: Option<&HardwareKeyAttestation>,
+    trusted_android_roots: &[&str],
+    status_list: Option<&revocation::StatusEntries>,
+) -> Result<AttestationOutcome, HwKeyError> {
     let Some(att) = attestation else {
         return Ok(AttestationOutcome {
             status: HardwareKeyAttestationStatus::Reported,
@@ -90,6 +128,7 @@ pub fn verify_attestation_with_roots(
             backing,
             &att.certificate_chain_b64,
             trusted_android_roots,
+            status_list,
         ),
         "tpm_ek_cert" => parse_tpm_ek_cert(&att.certificate_chain_b64),
         "apple_app_attest" => parse_apple_app_attest(att.attestation_object_b64.as_deref()),
@@ -128,111 +167,203 @@ fn decode_cert_chain(certs_b64: &[String]) -> Result<Vec<Vec<u8>>, HwKeyError> {
     Ok(ders)
 }
 
+fn invalid(message: impl Into<String>) -> HwKeyError {
+    HwKeyError::InvalidAttestation(message.into())
+}
+
+/// KeyMaster / KeyMint security levels.
+const SECURITY_LEVEL_TEE: i64 = 1;
+const SECURITY_LEVEL_STRONGBOX: i64 = 2;
+/// `KeyPurpose::SIGN`.
+const PURPOSE_SIGN: i64 = 2;
+/// `KeyOrigin::GENERATED`.
+const ORIGIN_GENERATED: i64 = 0;
+
+/// Whether `cert` carries the Android Key Attestation extension.
+fn has_attestation_extension(cert: &X509Certificate<'_>, oid: &Oid<'_>) -> bool {
+    cert.extensions().iter().any(|ext| ext.oid == *oid)
+}
+
+/// An issuing certificate must be a CA allowed to sign certificates. `cas_below` is the number
+/// of CA certificates between it and the leaf (for the path length constraint).
+fn require_ca(cert: &X509Certificate<'_>, idx: usize, cas_below: usize) -> Result<(), HwKeyError> {
+    let constraints = cert
+        .basic_constraints()
+        .map_err(|_| invalid(format!("certificate {idx} has malformed basic constraints")))?
+        .filter(|constraints| constraints.value.ca)
+        .ok_or_else(|| {
+            invalid(format!(
+                "certificate {idx} issues certificates but is not a CA"
+            ))
+        })?;
+    if let Some(max) = constraints.value.path_len_constraint
+        && u32::try_from(cas_below).map_or(true, |below| below > max)
+    {
+        return Err(invalid(format!(
+            "certificate {idx} path length constraint is exceeded"
+        )));
+    }
+    let usage = cert
+        .key_usage()
+        .map_err(|_| invalid(format!("certificate {idx} has a malformed key usage")))?
+        .ok_or_else(|| invalid(format!("certificate {idx} has no key usage")))?;
+    if !usage.value.key_cert_sign() {
+        return Err(invalid(format!(
+            "certificate {idx} may not sign certificates (no keyCertSign)"
+        )));
+    }
+    Ok(())
+}
+
+/// Whether two SPKI encodings hold the same P-256 public key.
+fn same_p256_key(a: &[u8], b: &[u8]) -> bool {
+    match (
+        PublicKey::from_public_key_der(a),
+        PublicKey::from_public_key_der(b),
+    ) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
 fn verify_android_attestation(
     spki_der: &[u8],
     nonce: &str,
     backing: HardwareKeyBacking,
     certs_b64: &[String],
     trusted_roots: &[&str],
+    status_list: Option<&revocation::StatusEntries>,
 ) -> Result<AttestationOutcome, HwKeyError> {
-    if !matches!(
-        backing,
-        HardwareKeyBacking::Tee | HardwareKeyBacking::Strongbox
-    ) {
-        return Err(HwKeyError::InvalidAttestation(
-            "android_key_attestation requires TEE or StrongBox backing".into(),
-        ));
-    }
+    let expected_level = match backing {
+        HardwareKeyBacking::Tee => SECURITY_LEVEL_TEE,
+        HardwareKeyBacking::Strongbox => SECURITY_LEVEL_STRONGBOX,
+        _ => {
+            return Err(invalid(
+                "android_key_attestation requires TEE or StrongBox backing",
+            ));
+        }
+    };
     let ders = decode_cert_chain(certs_b64)?;
     if ders.len() < 2 {
-        return Err(HwKeyError::InvalidAttestation(
-            "android key attestation requires at least 2 certificates".into(),
+        return Err(invalid(
+            "android key attestation requires at least 2 certificates",
         ));
     }
     let mut parsed: Vec<X509Certificate<'_>> = Vec::with_capacity(ders.len());
     for der in &ders {
-        let (_, cert) = X509Certificate::from_der(der)
-            .map_err(|_| HwKeyError::InvalidAttestation("malformed X.509 certificate".into()))?;
+        let (rest, cert) =
+            X509Certificate::from_der(der).map_err(|_| invalid("malformed X.509 certificate"))?;
+        if !rest.is_empty() {
+            return Err(invalid("trailing data after an X.509 certificate"));
+        }
         parsed.push(cert);
     }
+    let oid = Oid::from(ANDROID_KEY_ATTESTATION_OID).map_err(|_| invalid("invalid OID"))?;
 
     let now = ASN1Time::now();
     for (idx, cert) in parsed.iter().enumerate() {
         if !cert.validity().is_valid_at(now) {
-            return Err(HwKeyError::InvalidAttestation(format!(
+            return Err(invalid(format!(
                 "certificate {idx} is expired or not yet valid"
             )));
         }
         if idx + 1 < parsed.len() {
             let issuer = &parsed[idx + 1];
             if cert.issuer() != issuer.subject() {
-                return Err(HwKeyError::InvalidAttestation(format!(
+                return Err(invalid(format!(
                     "certificate {idx} issuer does not match parent subject"
                 )));
             }
-            cert.verify_signature(Some(issuer.public_key())).map_err(|_| {
-                HwKeyError::InvalidAttestation(format!(
-                    "certificate {idx} signature verification failed"
-                ))
-            })?;
+            cert.verify_signature(Some(issuer.public_key()))
+                .map_err(|_| invalid(format!("certificate {idx} signature verification failed")))?;
+        }
+        if idx == 0 {
+            // The leaf is the attested key, never an issuer.
+            if cert
+                .basic_constraints()
+                .map_err(|_| invalid("certificate 0 has malformed basic constraints"))?
+                .is_some_and(|constraints| constraints.value.ca)
+            {
+                return Err(invalid("the attested leaf certificate must not be a CA"));
+            }
+        } else {
+            require_ca(cert, idx, idx - 1)?;
+            if has_attestation_extension(cert, &oid) {
+                return Err(invalid(format!(
+                    "certificate {idx} is not the leaf but carries the key attestation extension"
+                )));
+            }
         }
     }
 
     let leaf = &parsed[0];
-    if leaf.public_key().raw != spki_der {
-        return Err(HwKeyError::InvalidAttestation(
-            "leaf certificate public key does not match registered key".into(),
+    if !same_p256_key(leaf.public_key().raw, spki_der) {
+        return Err(invalid(
+            "leaf certificate public key does not match registered key",
         ));
     }
 
-    let oid = Oid::from(ANDROID_KEY_ATTESTATION_OID)
-        .map_err(|_| HwKeyError::InvalidAttestation("invalid OID".into()))?;
     let ext = leaf
         .get_extension_unique(&oid)
-        .map_err(|_| HwKeyError::InvalidAttestation("duplicate key attestation extension".into()))?
-        .ok_or_else(|| {
-            HwKeyError::InvalidAttestation("missing Android Key Attestation extension".into())
-        })?;
+        .map_err(|_| invalid("duplicate key attestation extension"))?
+        .ok_or_else(|| invalid("missing Android Key Attestation extension"))?;
     let key_desc = parse_android_key_description(ext.value)?;
     if !constant_time_eq(&key_desc.challenge, nonce.as_bytes()) {
-        return Err(HwKeyError::InvalidAttestation(
-            "attestation challenge does not match nonce".into(),
-        ));
+        return Err(invalid("attestation challenge does not match nonce"));
     }
-    let min_level = match backing {
-        HardwareKeyBacking::Strongbox => 2,
-        HardwareKeyBacking::Tee => 1,
-        _ => unreachable!(),
-    };
-    if key_desc.attestation_security_level < min_level
-        || key_desc.keymaster_security_level < min_level
+    if key_desc.attestation_security_level != expected_level
+        || key_desc.keymaster_security_level != expected_level
     {
-        return Err(HwKeyError::InvalidAttestation(format!(
-            "security level (att={}, km={}) does not meet backing {}",
+        return Err(invalid(format!(
+            "security level (att={}, km={}) does not match the claimed backing {}",
             key_desc.attestation_security_level,
             key_desc.keymaster_security_level,
             backing.as_str()
         )));
     }
+    // A hardware-backed key's origin and purposes are enforced by the secure hardware, so they
+    // must be in its list; the software-enforced list is not trusted for them.
+    match key_desc.hardware_enforced.origin {
+        Some(ORIGIN_GENERATED) => {}
+        Some(origin) => {
+            return Err(invalid(format!(
+                "the key was not generated in secure hardware (origin {origin})"
+            )));
+        }
+        None => return Err(invalid("the hardware-enforced key origin is missing")),
+    }
+    if !key_desc.hardware_enforced.purposes.contains(&PURPOSE_SIGN) {
+        return Err(invalid("the attested key is not a signing key"));
+    }
 
     let root = parsed.last().expect("non-empty chain");
-    root.verify_signature(Some(root.public_key())).map_err(|_| {
-        HwKeyError::InvalidAttestation("root self-signature verification failed".into())
-    })?;
+    root.verify_signature(Some(root.public_key()))
+        .map_err(|_| invalid("root self-signature verification failed"))?;
     let root_spki_fp = spki_fingerprint(root.public_key().raw);
     let root_pinned = trusted_roots
         .iter()
         .any(|pinned| constant_time_eq(pinned.as_bytes(), root_spki_fp.as_bytes()));
-    let status = if root_pinned {
-        HardwareKeyAttestationStatus::Verified
-    } else {
-        return Err(HwKeyError::InvalidAttestation(format!(
+    if !root_pinned {
+        return Err(invalid(format!(
             "untrusted attestation root {root_spki_fp}"
         )));
-    };
+    }
+
+    let serials: Vec<String> = parsed
+        .iter()
+        .map(|cert| revocation::serial_from_bytes(cert.raw_serial()))
+        .collect();
+    if let Some((serial, status)) =
+        revocation::check_serials(status_list, serials.iter().map(String::as_str))
+    {
+        return Err(invalid(format!(
+            "attestation certificate {serial} is {} in the Android attestation status list",
+            status.to_ascii_lowercase()
+        )));
+    }
 
     Ok(AttestationOutcome {
-        status,
+        status: HardwareKeyAttestationStatus::Verified,
         format: Some("android_key_attestation".into()),
         details: Some(json!({
             "attestation_version": key_desc.attestation_version,
@@ -240,6 +371,8 @@ fn verify_android_attestation(
             "keymaster_security_level": key_desc.keymaster_security_level,
             "root_spki_sha256": root_spki_fp,
             "chain_length": parsed.len(),
+            "cert_serials": serials,
+            "revocation_list_checked": status_list.is_some(),
         })),
     })
 }
@@ -317,26 +450,65 @@ fn parse_apple_app_attest(obj_b64: Option<&str>) -> Result<AttestationOutcome, H
     })
 }
 
+/// The parts of an `AuthorizationList` Core checks.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct AuthorizationList {
+    /// `purpose [1] EXPLICIT SET OF INTEGER`.
+    purposes: Vec<i64>,
+    /// `origin [702] EXPLICIT INTEGER`.
+    origin: Option<i64>,
+}
+
+#[derive(Debug)]
 struct AndroidKeyDescription {
     attestation_version: i64,
     attestation_security_level: i64,
     keymaster_security_level: i64,
     challenge: Vec<u8>,
+    hardware_enforced: AuthorizationList,
 }
 
-fn read_tlv(input: &[u8]) -> Result<(u8, &[u8], &[u8]), HwKeyError> {
-    let (&tag, rest) = input
+/// One DER element: the identifier octet's class and constructed bits, the tag number (also
+/// in the high-tag-number form, as Android uses for tags above 30), the value and the rest.
+struct Element<'a> {
+    class_bits: u8,
+    tag: u32,
+    value: &'a [u8],
+    rest: &'a [u8],
+}
+
+fn read_element(input: &[u8]) -> Result<Element<'_>, HwKeyError> {
+    let (&first, mut rest) = input
         .split_first()
-        .ok_or_else(|| HwKeyError::InvalidAttestation("truncated DER element".into()))?;
+        .ok_or_else(|| invalid("truncated DER element"))?;
+    let mut tag = u32::from(first & 0x1f);
+    if tag == 0x1f {
+        tag = 0;
+        let mut octets = 0;
+        loop {
+            let (&byte, next) = rest
+                .split_first()
+                .ok_or_else(|| invalid("truncated DER tag"))?;
+            rest = next;
+            octets += 1;
+            if octets > 4 || (octets == 1 && byte == 0x80) {
+                return Err(invalid("invalid DER tag"));
+            }
+            tag = (tag << 7) | u32::from(byte & 0x7f);
+            if byte & 0x80 == 0 {
+                break;
+            }
+        }
+    }
     let (&len_byte, rest) = rest
         .split_first()
-        .ok_or_else(|| HwKeyError::InvalidAttestation("truncated DER length".into()))?;
-    let (len, body_start) = if len_byte & 0x80 == 0 {
+        .ok_or_else(|| invalid("truncated DER length"))?;
+    let (len, body) = if len_byte & 0x80 == 0 {
         (usize::from(len_byte), rest)
     } else {
         let count = usize::from(len_byte & 0x7f);
         if count == 0 || count > 4 || rest.len() < count {
-            return Err(HwKeyError::InvalidAttestation("invalid DER length".into()));
+            return Err(invalid("invalid DER length"));
         }
         let mut val = 0usize;
         for &b in &rest[..count] {
@@ -344,15 +516,37 @@ fn read_tlv(input: &[u8]) -> Result<(u8, &[u8], &[u8]), HwKeyError> {
         }
         (val, &rest[count..])
     };
-    if body_start.len() < len {
-        return Err(HwKeyError::InvalidAttestation("truncated DER value".into()));
+    if body.len() < len {
+        return Err(invalid("truncated DER value"));
     }
-    Ok((tag, &body_start[..len], &body_start[len..]))
+    Ok(Element {
+        class_bits: first & 0xe0,
+        tag,
+        value: &body[..len],
+        rest: &body[len..],
+    })
+}
+
+/// Reads one universal element with identifier octet `expected`.
+fn read_universal<'a>(
+    input: &'a [u8],
+    expected: u8,
+    what: &str,
+) -> Result<(&'a [u8], &'a [u8]), HwKeyError> {
+    let element = read_element(input)?;
+    let identifier = u8::try_from(element.tag)
+        .ok()
+        .filter(|tag| *tag <= 30)
+        .map(|tag| element.class_bits | tag);
+    if identifier != Some(expected) {
+        return Err(invalid(format!("expected {what}")));
+    }
+    Ok((element.value, element.rest))
 }
 
 fn read_der_int(bytes: &[u8]) -> Result<i64, HwKeyError> {
     if bytes.is_empty() || bytes.len() > 8 {
-        return Err(HwKeyError::InvalidAttestation("invalid DER integer".into()));
+        return Err(invalid("invalid DER integer"));
     }
     let mut val: i64 = if bytes[0] & 0x80 != 0 { -1 } else { 0 };
     for &b in bytes {
@@ -361,52 +555,73 @@ fn read_der_int(bytes: &[u8]) -> Result<i64, HwKeyError> {
     Ok(val)
 }
 
+/// Context-specific, constructed (`[n] EXPLICIT`).
+const CONTEXT_CONSTRUCTED: u8 = 0xa0;
+const TAG_PURPOSE: u32 = 1;
+const TAG_ORIGIN: u32 = 702;
+
+/// Parses the fields Core checks from an `AuthorizationList` (a SEQUENCE of explicitly tagged,
+/// optional fields; unknown fields are skipped).
+fn parse_authorization_list(mut list: &[u8]) -> Result<AuthorizationList, HwKeyError> {
+    let mut parsed = AuthorizationList::default();
+    while !list.is_empty() {
+        let element = read_element(list)?;
+        list = element.rest;
+        if element.class_bits != CONTEXT_CONSTRUCTED {
+            return Err(invalid("malformed AuthorizationList entry"));
+        }
+        match element.tag {
+            TAG_PURPOSE => {
+                let (mut set, rest) = read_universal(element.value, 0x31, "purpose SET")?;
+                if !rest.is_empty() {
+                    return Err(invalid("trailing data after purpose"));
+                }
+                while !set.is_empty() {
+                    let (value, next) = read_universal(set, 0x02, "purpose INTEGER")?;
+                    parsed.purposes.push(read_der_int(value)?);
+                    set = next;
+                }
+            }
+            TAG_ORIGIN => {
+                let (value, rest) = read_universal(element.value, 0x02, "origin INTEGER")?;
+                if !rest.is_empty() || parsed.origin.is_some() {
+                    return Err(invalid("malformed origin"));
+                }
+                parsed.origin = Some(read_der_int(value)?);
+            }
+            _ => {}
+        }
+    }
+    Ok(parsed)
+}
+
 /// Parses ASN.1 `KeyDescription` from the Android Key Attestation extension bytes.
 ///
-/// `KeyDescription ::= SEQUENCE { attestationVersion INTEGER, attestationSecurityLevel ENUMERATED,
-///   keymasterVersion INTEGER, keymasterSecurityLevel ENUMERATED, attestationChallenge OCTET STRING, ... }`
+/// `KeyDescription ::= SEQUENCE { attestationVersion INTEGER, attestationSecurityLevel
+///   ENUMERATED, keyMintVersion INTEGER, keyMintSecurityLevel ENUMERATED, attestationChallenge
+///   OCTET STRING, uniqueId OCTET STRING, softwareEnforced AuthorizationList,
+///   hardwareEnforced AuthorizationList, ... }`
 fn parse_android_key_description(ext_bytes: &[u8]) -> Result<AndroidKeyDescription, HwKeyError> {
-    let (tag, mut seq, trailing) = read_tlv(ext_bytes)?;
-    if tag != 0x30 || !trailing.is_empty() {
-        return Err(HwKeyError::InvalidAttestation(
-            "KeyDescription must be a DER SEQUENCE".into(),
-        ));
+    let (seq, trailing) = read_universal(ext_bytes, 0x30, "KeyDescription SEQUENCE")?;
+    if !trailing.is_empty() {
+        return Err(invalid("KeyDescription must be a DER SEQUENCE"));
     }
-    let (t1, v1, r1) = read_tlv(seq)?;
-    if t1 != 0x02 {
-        return Err(HwKeyError::InvalidAttestation("expected attestationVersion".into()));
-    }
-    let attestation_version = read_der_int(v1)?;
-    seq = r1;
-
-    let (t2, v2, r2) = read_tlv(seq)?;
-    if t2 != 0x0a {
-        return Err(HwKeyError::InvalidAttestation("expected attestationSecurityLevel".into()));
-    }
-    let attestation_security_level = read_der_int(v2)?;
-    seq = r2;
-
-    let (t3, _v3, r3) = read_tlv(seq)?;
-    if t3 != 0x02 {
-        return Err(HwKeyError::InvalidAttestation("expected keymasterVersion".into()));
-    }
-    seq = r3;
-
-    let (t4, v4, r4) = read_tlv(seq)?;
-    if t4 != 0x0a {
-        return Err(HwKeyError::InvalidAttestation("expected keymasterSecurityLevel".into()));
-    }
-    let keymaster_security_level = read_der_int(v4)?;
-    seq = r4;
-
-    let (t5, v5, _r5) = read_tlv(seq)?;
-    if t5 != 0x04 {
-        return Err(HwKeyError::InvalidAttestation("expected attestationChallenge".into()));
-    }
+    let (value, seq) = read_universal(seq, 0x02, "attestationVersion")?;
+    let attestation_version = read_der_int(value)?;
+    let (value, seq) = read_universal(seq, 0x0a, "attestationSecurityLevel")?;
+    let attestation_security_level = read_der_int(value)?;
+    let (_, seq) = read_universal(seq, 0x02, "keymasterVersion")?;
+    let (value, seq) = read_universal(seq, 0x0a, "keymasterSecurityLevel")?;
+    let keymaster_security_level = read_der_int(value)?;
+    let (challenge, seq) = read_universal(seq, 0x04, "attestationChallenge")?;
+    let (_, seq) = read_universal(seq, 0x04, "uniqueId")?;
+    let (_, seq) = read_universal(seq, 0x30, "softwareEnforced")?;
+    let (hardware, _) = read_universal(seq, 0x30, "hardwareEnforced")?;
     Ok(AndroidKeyDescription {
         attestation_version,
         attestation_security_level,
         keymaster_security_level,
-        challenge: v5.to_vec(),
+        challenge: challenge.to_vec(),
+        hardware_enforced: parse_authorization_list(hardware)?,
     })
 }
