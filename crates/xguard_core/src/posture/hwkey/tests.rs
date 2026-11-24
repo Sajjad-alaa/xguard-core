@@ -12,9 +12,11 @@ use xguard_common::db::models::device_hardware_key::{
 use xguard_proto::client_types::HardwareKeyAttestation;
 
 use super::{
-    CHALLENGE_TTL, HwKeyChallengeStore, HwKeyError, attestation::verify_attestation_with_roots,
+    CHALLENGE_TTL, HwKeyChallengeStore, HwKeyError, MAX_SIGN_CHALLENGES_PER_DEVICE,
+    SIGN_CHALLENGE_TTL, SIGN_CHALLENGE_WINDOW, SIGN_CHALLENGES_PER_WINDOW,
+    SIGNATURE_FAILURE_LOG_INTERVAL, SignPurpose, attestation::verify_attestation_with_roots,
     connect_message, mfa_start_message, parse_spki_p256, register_message, report_message,
-    spki_fingerprint, verify_signature,
+    rotate_message, spki_fingerprint, verify_signature,
 };
 
 #[test]
@@ -40,9 +42,23 @@ fn spki_sign_and_verify_roundtrip() {
     assert!(verify_signature(&parsed_der, &bad_msg, &sig_b64).is_err());
 
     // Register / connect / MFA messages remain domain separated.
+    let n = "c".repeat(64);
     assert_ne!(
-        connect_message(1, "pk", 100, "nonce-1234567890", "dig"),
-        mfa_start_message(1, "pk", 100, "nonce-1234567890", "dig")
+        connect_message(1, "pk", &n, "dig"),
+        mfa_start_message(1, "pk", &n, "dig")
+    );
+    assert_eq!(
+        String::from_utf8(connect_message(1, "pk", &n, "dig")).unwrap(),
+        format!("xguard-posture-connect-v2\n1\npk\n{n}\ndig")
+    );
+    assert_eq!(
+        String::from_utf8(mfa_start_message(5, "wg", &n, "")).unwrap(),
+        format!("xguard-mfa-start-v2\n5\nwg\n{n}\n")
+    );
+    assert_eq!(
+        String::from_utf8(rotate_message("wg", &n, "old", "new", HardwareKeyBacking::Tpm))
+            .unwrap(),
+        format!("xguard-hwkey-rotate-v1\nwg\n{n}\nold\nnew\ntpm")
     );
     let reg = register_message("pk", &"n".repeat(64), HardwareKeyBacking::Tpm, &fp);
     let reg_sig: p256::ecdsa::DerSignature = sk.sign(&reg);
@@ -50,7 +66,7 @@ fn spki_sign_and_verify_roundtrip() {
 }
 
 #[test]
-fn challenge_store_enforces_single_use_ttl_and_connect_replay() {
+fn registration_challenge_store_enforces_single_use_and_ttl() {
     let store = HwKeyChallengeStore::new();
     let t0 = Instant::now();
     let nonce = store.issue_challenge(10, t0).unwrap();
@@ -78,19 +94,182 @@ fn challenge_store_enforces_single_use_ttl_and_connect_replay() {
         Err(HwKeyError::InvalidNonce("no pending challenge"))
     );
 
-    // Connect/MFA replay cache.
-    let unix = 1_790_000_000;
+}
+
+#[test]
+fn sign_challenge_is_single_use_and_bound_to_device_purpose_and_location() {
+    let store = HwKeyChallengeStore::new();
+    let t0 = Instant::now();
+    let nonce = store
+        .issue_sign_challenge(10, SignPurpose::PostureConnect, 3, t0)
+        .unwrap();
+    assert_eq!(nonce.len(), 64);
     store
-        .check_and_record_connect_nonce(10, "client-nonce-123456", unix, unix, t1)
+        .consume_sign_challenge(10, SignPurpose::PostureConnect, 3, &nonce, t0)
+        .unwrap();
+    // Single use.
+    assert_eq!(
+        store.consume_sign_challenge(10, SignPurpose::PostureConnect, 3, &nonce, t0),
+        Err(HwKeyError::InvalidNonce("unknown challenge"))
+    );
+
+    // Wrong purpose, wrong location: refused and burnt.
+    for (purpose, location) in [(SignPurpose::MfaStart, 3), (SignPurpose::PostureConnect, 4)] {
+        let nonce = store
+            .issue_sign_challenge(10, SignPurpose::PostureConnect, 3, t0)
+            .unwrap();
+        assert_eq!(
+            store.consume_sign_challenge(10, purpose, location, &nonce, t0),
+            Err(HwKeyError::InvalidNonce(
+                "challenge issued for another purpose or location"
+            ))
+        );
+        assert_eq!(
+            store.consume_sign_challenge(10, SignPurpose::PostureConnect, 3, &nonce, t0),
+            Err(HwKeyError::InvalidNonce("unknown challenge"))
+        );
+    }
+
+    // Another device cannot use it, and it stays valid for its owner.
+    let nonce = store
+        .issue_sign_challenge(10, SignPurpose::MfaStart, 3, t0)
         .unwrap();
     assert_eq!(
-        store.check_and_record_connect_nonce(10, "client-nonce-123456", unix, unix + 5, t1),
-        Err(HwKeyError::Replay)
+        store.consume_sign_challenge(11, SignPurpose::MfaStart, 3, &nonce, t0),
+        Err(HwKeyError::InvalidNonce("unknown challenge"))
     );
+    store
+        .consume_sign_challenge(10, SignPurpose::MfaStart, 3, &nonce, t0)
+        .unwrap();
+
+    // Malformed nonces (uppercase, short, non-hex) are refused before any lookup.
+    let upper = store
+        .issue_sign_challenge(10, SignPurpose::KeyRotate, 0, t0)
+        .unwrap()
+        .to_ascii_uppercase();
+    for bad in [upper.as_str(), "abc", &"g".repeat(64), ""] {
+        assert_eq!(
+            store.consume_sign_challenge(10, SignPurpose::KeyRotate, 0, bad, t0),
+            Err(HwKeyError::InvalidNonce("malformed challenge nonce"))
+        );
+    }
+}
+
+#[test]
+fn sign_challenge_expires_and_time_math_is_overflow_safe() {
+    let store = HwKeyChallengeStore::new();
+    let t0 = Instant::now() + Duration::from_secs(3600);
+    let nonce = store
+        .issue_sign_challenge(1, SignPurpose::MfaStart, 2, t0)
+        .unwrap();
     assert_eq!(
-        store.check_and_record_connect_nonce(10, "fresh-nonce-123456", unix - 200, unix, t1),
-        Err(HwKeyError::TimestampSkew)
+        store.consume_sign_challenge(
+            1,
+            SignPurpose::MfaStart,
+            2,
+            &nonce,
+            t0 + SIGN_CHALLENGE_TTL + Duration::from_secs(1)
+        ),
+        Err(HwKeyError::InvalidNonce("challenge expired"))
     );
+    // A clock that went backwards (now before issue) neither panics nor wraps.
+    let nonce = store
+        .issue_sign_challenge(1, SignPurpose::MfaStart, 2, t0)
+        .unwrap();
+    store
+        .consume_sign_challenge(
+            1,
+            SignPurpose::MfaStart,
+            2,
+            &nonce,
+            t0 - Duration::from_secs(3000),
+        )
+        .unwrap();
+    // Exactly at the TTL is still valid.
+    let nonce = store
+        .issue_sign_challenge(1, SignPurpose::MfaStart, 2, t0)
+        .unwrap();
+    store
+        .consume_sign_challenge(1, SignPurpose::MfaStart, 2, &nonce, t0 + SIGN_CHALLENGE_TTL)
+        .unwrap();
+}
+
+#[test]
+fn sign_challenges_are_capped_per_device() {
+    let store = HwKeyChallengeStore::new();
+    let t0 = Instant::now();
+    let nonces: Vec<String> = (0..=MAX_SIGN_CHALLENGES_PER_DEVICE)
+        .map(|_| {
+            store
+                .issue_sign_challenge(7, SignPurpose::PostureConnect, 1, t0)
+                .unwrap()
+        })
+        .collect();
+    // The oldest was evicted; the newest ones remain.
+    assert_eq!(
+        store.consume_sign_challenge(7, SignPurpose::PostureConnect, 1, &nonces[0], t0),
+        Err(HwKeyError::InvalidNonce("unknown challenge"))
+    );
+    store
+        .consume_sign_challenge(7, SignPurpose::PostureConnect, 1, &nonces[1], t0)
+        .unwrap();
+
+    // Issuance rate per device: the window's budget, then refused, other devices unaffected.
+    let issued = u32::try_from(MAX_SIGN_CHALLENGES_PER_DEVICE).unwrap() + 1;
+    for _ in issued..SIGN_CHALLENGES_PER_WINDOW {
+        store
+            .issue_sign_challenge(7, SignPurpose::PostureConnect, 1, t0)
+            .unwrap();
+    }
+    assert_eq!(
+        store.issue_sign_challenge(7, SignPurpose::PostureConnect, 1, t0),
+        Err(HwKeyError::RateLimited)
+    );
+    store
+        .issue_sign_challenge(8, SignPurpose::PostureConnect, 1, t0)
+        .unwrap();
+    // The budget comes back with the next window.
+    store
+        .issue_sign_challenge(7, SignPurpose::PostureConnect, 1, t0 + SIGN_CHALLENGE_WINDOW)
+        .unwrap();
+    // Tests may lift the limit.
+    store.set_rate_limit(false);
+    for _ in 0..SIGN_CHALLENGES_PER_WINDOW * 2 {
+        store
+            .issue_sign_challenge(9, SignPurpose::MfaStart, 1, t0)
+            .unwrap();
+    }
+    // Revocation clears the device's nonces.
+    let nonce = store
+        .issue_sign_challenge(9, SignPurpose::MfaStart, 1, t0)
+        .unwrap();
+    store.clear_device(9);
+    assert!(
+        store
+            .consume_sign_challenge(9, SignPurpose::MfaStart, 1, &nonce, t0)
+            .is_err()
+    );
+}
+
+#[test]
+fn signature_failures_are_logged_on_change_only() {
+    let store = HwKeyChallengeStore::new();
+    let t0 = Instant::now();
+    assert_eq!(store.should_log_signature_failure(1, "missing", t0), Some(0));
+    assert_eq!(store.should_log_signature_failure(1, "missing", t0), None);
+    // Alternating reasons does not get more events through.
+    assert_eq!(store.should_log_signature_failure(1, "bad", t0), None);
+    assert_eq!(store.should_log_signature_failure(1, "missing", t0), None);
+    // Another device is independent.
+    assert_eq!(store.should_log_signature_failure(2, "missing", t0), Some(0));
+    // Logged again after the interval, with the count of failures not logged.
+    assert_eq!(
+        store.should_log_signature_failure(1, "bad", t0 + SIGNATURE_FAILURE_LOG_INTERVAL),
+        Some(3)
+    );
+    // A valid signature ends the failing state: the next failure is a change again.
+    store.signature_succeeded(1);
+    assert_eq!(store.should_log_signature_failure(1, "bad", t0), Some(0));
 }
 
 fn der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {

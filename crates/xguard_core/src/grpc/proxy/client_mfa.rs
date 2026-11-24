@@ -5,7 +5,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use chrono::Utc;
 use sqlx::{PgPool, Postgres, pool::PoolConnection};
 use tokio::{
     sync::{mpsc::UnboundedSender, oneshot},
@@ -35,9 +34,11 @@ use xguard_proto::{
     client_types::{
         ClientMfaFinishRequest, ClientMfaFinishResponse, ClientMfaStartRequest,
         ClientMfaStartResponse, DeviceKeyChallengeRequest, DeviceKeyChallengeResponse,
-        DeviceKeyRegisterRequest, DeviceKeyRegisterResponse, DevicePostureFacts,
+        DeviceKeyRegisterRequest, DeviceKeyRegisterResponse, DeviceKeyRotateRequest,
+        DevicePostureFacts, DeviceSignChallengeRequest, DeviceSignChallengeResponse,
         HardwareKeyAttestationStatus as ProtoHardwareKeyAttestationStatus,
-        HardwareKeyBacking as ProtoHardwareKeyBacking, HardwareKeySignature, MfaAdvanced,
+        HardwareKeyBacking as ProtoHardwareKeyBacking, HardwareKeySignature,
+        HardwareKeySignaturePurpose, MfaAdvanced,
         MfaAwaitingExternal, MfaBiometricSignature, MfaCodeCredential, MfaCompleted,
         MfaFido2Assertion, MfaFido2Challenge, MfaFlowApproveRequest, MfaFlowRemoteRejected,
         MfaFlowRemoteRequest, MfaFlowRemoteResponse, MfaFlowStartAccepted, MfaFlowStartRejected,
@@ -812,7 +813,7 @@ impl ClientMfaServer {
 
         let (ip, _user_agent) = parse_client_ip_agent(&info).map_err(Status::internal)?;
 
-        let initiate_key = format!("{}:{}", location.id, device.id);
+        let initiate_key = signature_throttle_key(location.id, device.id);
         if ThrottleScope::VpnMfaInitiate
             .is_blocked(&self.pool, &initiate_key)
             .await
@@ -828,11 +829,11 @@ impl ClientMfaServer {
             .verify_connect_or_mfa_hwkey(
                 &device,
                 &user,
-                Some(&location),
-                Some(ip),
+                &location,
+                ip,
                 hardware_signature,
                 posture,
-                true,
+                hwkey::SignPurpose::MfaStart,
             )
             .await?;
 
@@ -1042,6 +1043,11 @@ impl ClientMfaServer {
         Ok(device)
     }
 
+    /// Writes a hardware key signature failure to the activity log, at most once per device
+    /// while the failure does not change (see
+    /// [`hwkey::HwKeyChallengeStore::should_log_signature_failure`]): these requests are not
+    /// authenticated by the key, so anyone knowing a device's public key could otherwise fill
+    /// the log.
     fn emit_hwkey_signature_failed(
         &self,
         user: &User<Id>,
@@ -1051,6 +1057,19 @@ impl ClientMfaServer {
         key_fingerprint: Option<String>,
         reason: String,
     ) {
+        let Some(suppressed) = self.continuous.hwkey_store().should_log_signature_failure(
+            device.id,
+            &reason,
+            Instant::now(),
+        ) else {
+            debug!("Hardware key signature failure of {device} repeated: {reason}");
+            return;
+        };
+        let reason = if suppressed > 0 {
+            format!("{reason} ({suppressed} similar failures not logged)")
+        } else {
+            reason
+        };
         let context =
             BidiRequestContext::new(user.id, user.username.clone(), ip, device.name.clone());
         if let Err(err) = self.emit_event(BidiStreamEvent {
@@ -1068,16 +1087,23 @@ impl ClientMfaServer {
         }
     }
 
+    /// Verifies the hardware key signature of a posture connect or MFA start.
+    ///
+    /// A device without a registered key passes (legacy and unregistered devices). A device
+    /// with a key must sign the canonical message over a nonce Core issued to it for this
+    /// purpose and location ([`Self::device_sign_challenge`]); the nonce is consumed first, so
+    /// it is single use whatever the outcome. Every failure is charged to the device's
+    /// `VpnMfaInitiate` throttle and logged only when the failure changes.
     #[allow(clippy::too_many_arguments)]
     async fn verify_connect_or_mfa_hwkey(
         &self,
         device: &Device<Id>,
         user: &User<Id>,
-        location: Option<&WireguardNetwork<Id>>,
-        ip: Option<IpAddr>,
+        location: &WireguardNetwork<Id>,
+        ip: IpAddr,
         hw_sig: Option<&HardwareKeySignature>,
         posture: Option<&DevicePostureFacts>,
-        is_mfa_start: bool,
+        purpose: hwkey::SignPurpose,
     ) -> Result<Option<DeviceHardwareKey>, Status> {
         let hwkey = DeviceHardwareKey::find_by_device(&self.pool, device.id)
             .await
@@ -1093,20 +1119,48 @@ impl ClientMfaServer {
             return Err(device_revoked_status());
         }
 
-        let fail = |reason: String| {
-            self.emit_hwkey_signature_failed(
-                user,
-                device,
-                location,
-                ip,
-                Some(key_row.fingerprint.clone()),
-                reason.clone(),
-            );
-            Err(posture_signature_invalid_status(&reason))
+        let reason = match self.check_connect_or_mfa_signature(
+            device, key_row, location, hw_sig, posture, purpose,
+        ) {
+            Ok(()) => {
+                self.continuous.hwkey_store().signature_succeeded(device.id);
+                if let Err(err) = DeviceHardwareKey::touch_verified(&self.pool, device.id).await {
+                    warn!("Failed to update last_verified_at for {device}: {err}");
+                }
+                return Ok(hwkey);
+            }
+            Err(reason) => reason,
         };
+        match ThrottleScope::VpnMfaInitiate
+            .hit(&self.pool, &signature_throttle_key(location.id, device.id))
+            .await
+        {
+            Ok(_) => {}
+            Err(err) => error!("Failed to charge the hardware key signature throttle: {err}"),
+        }
+        self.emit_hwkey_signature_failed(
+            user,
+            device,
+            Some(location),
+            Some(ip),
+            Some(key_row.fingerprint.clone()),
+            reason.clone(),
+        );
+        Err(posture_signature_invalid_status(&reason))
+    }
 
+    /// The checks of [`Self::verify_connect_or_mfa_hwkey`]; returns the failure reason.
+    fn check_connect_or_mfa_signature(
+        &self,
+        device: &Device<Id>,
+        key_row: &DeviceHardwareKey,
+        location: &WireguardNetwork<Id>,
+        hw_sig: Option<&HardwareKeySignature>,
+        posture: Option<&DevicePostureFacts>,
+        purpose: hwkey::SignPurpose,
+    ) -> Result<(), String> {
         let Some(sig) = hw_sig else {
-            return fail("missing hardware key signature".to_owned());
+            return Err("missing hardware key signature".to_owned());
         };
         if sig.key_fingerprint.is_empty()
             || !constant_time_eq(
@@ -1114,50 +1168,244 @@ impl ClientMfaServer {
                 key_row.fingerprint.as_bytes(),
             )
         {
-            return fail("hardware key fingerprint mismatch".to_owned());
+            return Err("hardware key fingerprint mismatch".to_owned());
         }
-        let location_id = location.map_or(0, |l| l.id);
+        self.continuous
+            .hwkey_store()
+            .consume_sign_challenge(device.id, purpose, location.id, &sig.nonce, Instant::now())
+            .map_err(|err| err.to_string())?;
         let facts_digest = posture
             .map(crate::posture::continuous::digest::facts_digest)
             .unwrap_or_default();
-        let msg = if is_mfa_start {
-            hwkey::mfa_start_message(
-                location_id,
+        let msg = match purpose {
+            hwkey::SignPurpose::MfaStart => hwkey::mfa_start_message(
+                location.id,
                 &device.wireguard_pubkey,
-                sig.timestamp,
                 &sig.nonce,
                 &facts_digest,
-            )
-        } else {
-            hwkey::connect_message(
-                location_id,
-                &device.wireguard_pubkey,
-                sig.timestamp,
-                &sig.nonce,
-                &facts_digest,
-            )
+            ),
+            hwkey::SignPurpose::PostureConnect | hwkey::SignPurpose::KeyRotate => {
+                hwkey::connect_message(
+                    location.id,
+                    &device.wireguard_pubkey,
+                    &sig.nonce,
+                    &facts_digest,
+                )
+            }
         };
-        if let Err(err) = hwkey::verify_signature(&key_row.public_key_spki, &msg, &sig.signature)
-        {
-            return fail(err.to_string());
+        hwkey::verify_signature(&key_row.public_key_spki, &msg, &sig.signature)
+            .map_err(|err| err.to_string())
+    }
+
+    /// Issues a single-use nonce for signing a posture connect, an MFA start or a key rotation
+    /// with the device's hardware key, bound to the device, the purpose and the location.
+    /// Authenticated with the device's polling token; at most a few nonces per device are
+    /// outstanding and issuance is rate-limited per device.
+    #[instrument(skip_all)]
+    pub async fn device_sign_challenge(
+        &self,
+        request: DeviceSignChallengeRequest,
+    ) -> Result<DeviceSignChallengeResponse, Status> {
+        let device = self
+            .authenticate_device_polling_token(&request.pubkey, &request.token)
+            .await?;
+        let purpose = match HardwareKeySignaturePurpose::try_from(request.purpose) {
+            Ok(HardwareKeySignaturePurpose::PostureConnect) => hwkey::SignPurpose::PostureConnect,
+            Ok(HardwareKeySignaturePurpose::MfaStart) => hwkey::SignPurpose::MfaStart,
+            Ok(HardwareKeySignaturePurpose::KeyRotate) => hwkey::SignPurpose::KeyRotate,
+            Ok(HardwareKeySignaturePurpose::Unspecified) | Err(_) => {
+                return Err(Status::invalid_argument("invalid signature purpose"));
+            }
+        };
+        match purpose {
+            hwkey::SignPurpose::KeyRotate if request.location_id != 0 => {
+                return Err(Status::invalid_argument(
+                    "key rotation challenges have no location",
+                ));
+            }
+            hwkey::SignPurpose::PostureConnect | hwkey::SignPurpose::MfaStart
+                if request.location_id <= 0 =>
+            {
+                return Err(Status::invalid_argument("invalid location"));
+            }
+            _ => {}
         }
-        if let Err(err) = self
+        let key = DeviceHardwareKey::find_by_device(&self.pool, device.id)
+            .await
+            .map_err(|err| {
+                error!("Device sign challenge: failed to load hardware key: {err}");
+                Status::internal("unexpected error")
+            })?;
+        match key {
+            Some(key) if !key.is_active() => return Err(device_revoked_status()),
+            None if purpose == hwkey::SignPurpose::KeyRotate => {
+                return Err(Status::failed_precondition(
+                    "the device has no hardware key to rotate",
+                ));
+            }
+            _ => {}
+        }
+        let nonce = self
             .continuous
             .hwkey_store()
-            .check_and_record_connect_nonce(
+            .issue_sign_challenge(device.id, purpose, request.location_id, Instant::now())
+            .map_err(hwkey_error_to_status)?;
+        Ok(DeviceSignChallengeResponse {
+            nonce,
+            expires_in_secs: u32::try_from(hwkey::SIGN_CHALLENGE_TTL.as_secs()).unwrap_or(120),
+        })
+    }
+
+    /// Replaces the device's active hardware key. The old key signs the rotation (so only its
+    /// holder can rotate), the new key proves possession like at registration, and the nonce
+    /// comes from [`Self::device_sign_challenge`] with purpose `KEY_ROTATE`. Otherwise an
+    /// administrator revokes the key. A rotation to the registered key itself only confirms
+    /// that the caller holds it.
+    #[instrument(skip_all)]
+    pub async fn device_key_rotate(
+        &self,
+        request: DeviceKeyRotateRequest,
+        info: Option<proxy::DeviceInfo>,
+    ) -> Result<DeviceKeyRegisterResponse, Status> {
+        let device = self
+            .authenticate_device_polling_token(&request.pubkey, &request.token)
+            .await?;
+        let user = User::find_by_id(&self.pool, device.user_id)
+            .await
+            .map_err(|err| {
+                error!("Device key rotate: failed to load user: {err}");
+                Status::internal("unexpected error")
+            })?
+            .ok_or_else(|| Status::internal("unexpected error"))?;
+        let (ip, _user_agent) = parse_client_ip_agent(&info).map_err(Status::internal)?;
+        let old = DeviceHardwareKey::find_by_device(&self.pool, device.id)
+            .await
+            .map_err(|err| {
+                error!("Device key rotate: failed to load hardware key: {err}");
+                Status::internal("unexpected error")
+            })?
+            .ok_or_else(|| Status::failed_precondition("the device has no hardware key to rotate"))?;
+        if !old.is_active() {
+            return Err(device_revoked_status());
+        }
+        let backing = parse_proto_backing(request.backing)?;
+        let (canonical_spki, _, fingerprint) = hwkey::parse_spki_p256(&request.public_key_spki_b64)
+            .map_err(|err| Status::invalid_argument(err.to_string()))?;
+        // A "rotation" to the registered key itself, signed by it, confirms possession of the
+        // registered key without changing anything (a client that lost its local record).
+        let confirm_only = constant_time_eq(fingerprint.as_bytes(), old.fingerprint.as_bytes());
+        if confirm_only && backing != old.backing {
+            return Err(Status::invalid_argument("the key's backing cannot change"));
+        }
+        self.continuous
+            .hwkey_store()
+            .consume_sign_challenge(
                 device.id,
-                &sig.nonce,
-                sig.timestamp,
-                Utc::now().timestamp(),
+                hwkey::SignPurpose::KeyRotate,
+                0,
+                &request.nonce,
                 Instant::now(),
             )
-        {
-            return fail(err.to_string());
+            .map_err(hwkey_error_to_status)?;
+
+        let rotate_msg = hwkey::rotate_message(
+            &request.pubkey,
+            &request.nonce,
+            &old.fingerprint,
+            &fingerprint,
+            backing,
+        );
+        let reg_msg = hwkey::register_message(&request.pubkey, &request.nonce, backing, &fingerprint);
+        let checked = hwkey::verify_signature(
+            &old.public_key_spki,
+            &rotate_msg,
+            &request.old_key_signature,
+        )
+        .map_err(|err| format!("old key: {err}"))
+        .and_then(|()| {
+            hwkey::verify_signature(&canonical_spki, &reg_msg, &request.proof_signature)
+                .map_err(|err| format!("new key: {err}"))
+        });
+        if let Err(reason) = checked {
+            self.emit_hwkey_signature_failed(
+                &user,
+                &device,
+                None,
+                Some(ip),
+                Some(old.fingerprint.clone()),
+                format!("key rotation refused: {reason}"),
+            );
+            return Err(posture_signature_invalid_status(&reason));
         }
-        if let Err(err) = DeviceHardwareKey::touch_verified(&self.pool, device.id).await {
-            warn!("Failed to update last_verified_at for {device}: {err}");
+        self.continuous.hwkey_store().signature_succeeded(device.id);
+        if confirm_only {
+            debug!("Device {device} confirmed possession of its hardware key");
+            return Ok(DeviceKeyRegisterResponse {
+                fingerprint: old.fingerprint,
+                backing: to_proto_backing(old.backing) as i32,
+                attestation_status: to_proto_attestation_status(old.attestation_status) as i32,
+            });
         }
-        Ok(hwkey)
+        let attestation = hwkey::attestation::verify_attestation(
+            &canonical_spki,
+            &request.nonce,
+            backing,
+            request.attestation.as_ref(),
+        )
+        .map_err(hwkey_error_to_status)?;
+
+        let rotated = DeviceHardwareKey::rotate(
+            &self.pool,
+            device.id,
+            &old.fingerprint,
+            &canonical_spki,
+            &fingerprint,
+            backing,
+            attestation.status,
+            attestation.format.as_deref(),
+            attestation.details.as_ref(),
+        )
+        .await
+        .map_err(|err| {
+            error!("Device key rotate: failed to save hardware key: {err}");
+            Status::internal("unexpected error")
+        })?;
+        if !rotated {
+            // Revoked or rotated concurrently.
+            return Err(Status::aborted("the hardware key changed; try again"));
+        }
+        // Cached keys of continuous posture sessions are stale now.
+        self.continuous.remove_device(device.id);
+        info!(
+            "Rotated hardware key of device {device} from {} to {} ({fingerprint})",
+            old.fingerprint,
+            backing.as_str()
+        );
+        let context = BidiRequestContext::new(
+            user.id,
+            user.username.clone(),
+            ip,
+            device.name.clone(),
+        );
+        if let Err(err) = self.emit_event(BidiStreamEvent {
+            context,
+            event: BidiStreamEventType::DesktopClientMfa(Box::new(
+                DesktopClientMfaEvent::HardwareKeyRegistered {
+                    device,
+                    fingerprint: fingerprint.clone(),
+                    backing,
+                    attestation_status: attestation.status,
+                    previous_fingerprint: Some(old.fingerprint),
+                },
+            )),
+        }) {
+            error!("Failed to emit hardware key rotated event: {err}");
+        }
+        Ok(DeviceKeyRegisterResponse {
+            fingerprint,
+            backing: to_proto_backing(backing) as i32,
+            attestation_status: to_proto_attestation_status(attestation.status) as i32,
+        })
     }
 
     /// Issues a single-use 256-bit registration challenge for a device's hardware key.
@@ -1303,6 +1551,7 @@ impl ClientMfaServer {
                     fingerprint: fingerprint.clone(),
                     backing,
                     attestation_status: attestation.status,
+                    previous_fingerprint: None,
                 },
             )),
         }) {
@@ -1364,15 +1613,28 @@ impl ClientMfaServer {
         Self::validate_location_access(&self.pool, &location, &device, &user_info).await?;
         let (ip, _user_agent) = parse_client_ip_agent(&info).map_err(Status::internal)?;
 
+        // Bad or missing hardware key signatures count against the same per device and
+        // location budget as MFA starts.
+        if ThrottleScope::VpnMfaInitiate
+            .is_blocked(&self.pool, &signature_throttle_key(location.id, device.id))
+            .await
+            .map_err(|err| {
+                error!("Failed to read the posture connect throttle: {err}");
+                Status::internal("unexpected error")
+            })?
+        {
+            return Err(Status::from(InitiateError::TooManyRequests));
+        }
+
         let hwkey = self
             .verify_connect_or_mfa_hwkey(
                 &device,
                 &user,
-                Some(&location),
-                Some(ip),
+                &location,
+                ip,
                 request.hardware_signature.as_ref(),
                 request.posture.as_ref(),
-                false,
+                hwkey::SignPurpose::PostureConnect,
             )
             .await?;
         let hwkey_fp = hwkey.filter(|k| k.is_active()).map(|k| k.fingerprint);
@@ -2090,6 +2352,11 @@ impl From<Status> for MfaStartRejection {
     }
 }
 
+/// The `VpnMfaInitiate` throttle key of a device in a location (as the MFA engine's).
+fn signature_throttle_key(location_id: Id, device_id: Id) -> String {
+    format!("{location_id}:{device_id}")
+}
+
 fn parse_proto_backing(raw: i32) -> Result<HardwareKeyBacking, Status> {
     match ProtoHardwareKeyBacking::try_from(raw) {
         Ok(ProtoHardwareKeyBacking::Software) => Ok(HardwareKeyBacking::Software),
@@ -2129,9 +2396,7 @@ fn hwkey_error_to_status(err: hwkey::HwKeyError) -> Status {
         hwkey::HwKeyError::InvalidPublicKey(_)
         | hwkey::HwKeyError::InvalidNonce(_)
         | hwkey::HwKeyError::InvalidAttestation(_) => Status::invalid_argument(err.to_string()),
-        hwkey::HwKeyError::InvalidSignature(_)
-        | hwkey::HwKeyError::TimestampSkew
-        | hwkey::HwKeyError::Replay => posture_signature_invalid_status(&err.to_string()),
+        hwkey::HwKeyError::InvalidSignature(_) => posture_signature_invalid_status(&err.to_string()),
     }
 }
 

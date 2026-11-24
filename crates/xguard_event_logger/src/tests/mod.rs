@@ -230,6 +230,33 @@ fn test_maps_superseded_mfa_login_to_its_own_event_and_description() {
     );
 }
 
+/// A rotation reuses the registration event, with the replaced key in its metadata.
+#[test]
+fn test_hardware_key_rotation_is_logged_with_the_previous_key() {
+    let event = BidiStreamEvent {
+        context: sample_bidi_context(),
+        event: BidiStreamEventType::DesktopClientMfa(Box::new(
+            DesktopClientMfaEvent::HardwareKeyRegistered {
+                device: sample_device(),
+                fingerprint: "abcdef0123456789".repeat(4),
+                backing: xguard_common::db::models::device_hardware_key::HardwareKeyBacking::Tpm,
+                attestation_status: xguard_common::db::models::device_hardware_key::HardwareKeyAttestationStatus::Reported,
+                previous_fingerprint: Some("0123456789abcdef".repeat(4)),
+            },
+        )),
+    };
+    let result = map_to_activity_log_event(EventLoggerMessage::from_bidi_event(event));
+    assert_eq!(result.event, EventType::DeviceHardwareKeyRegistered);
+    let description = result.description.expect("expected a description");
+    assert!(
+        description.starts_with("Rotated hardware key of device"),
+        "{description}"
+    );
+    assert!(description.contains("0123456789ab"), "{description}");
+    let metadata = result.metadata.expect("metadata");
+    assert_eq!(metadata["previous_fingerprint"], "0123456789abcdef".repeat(4));
+}
+
 // Helper struct for testing mapping of all existing events
 // to activity log entries
 struct EventTestCase {
@@ -1785,6 +1812,7 @@ fn bidi_event_cases() -> Vec<EventTestCase> {
                         backing:
                             xguard_common::db::models::device_hardware_key::HardwareKeyBacking::Tpm,
                         attestation_status: xguard_common::db::models::device_hardware_key::HardwareKeyAttestationStatus::Reported,
+                        previous_fingerprint: None,
                     },
                 )),
                 None,

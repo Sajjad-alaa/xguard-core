@@ -2489,8 +2489,8 @@ mod posture {
             DeviceHardwareKey, HardwareKeyBacking as DbBacking,
         };
         use xguard_proto::client_types::{
-            DeviceKeyChallengeRequest, DeviceKeyRegisterRequest,
-            HardwareKeyBacking as ProtoBacking, HardwareKeySignature,
+            DeviceKeyChallengeRequest, DeviceKeyRegisterRequest, DeviceSignChallengeRequest,
+            HardwareKeyBacking as ProtoBacking, HardwareKeySignature, HardwareKeySignaturePurpose,
         };
 
         let pool = setup_pool(options).await;
@@ -2591,22 +2591,30 @@ mod posture {
         }
         assert!(saw_sig_fail);
 
-        // 3. Valid signature passes and updates last_verified_at; replay is refused.
+        // 3. Valid signature over a Core nonce passes and updates last_verified_at; replay is
+        // refused. The (unused) timestamp may hold any value without overflow.
         let raw_facts = facts(true);
         let digest = crate::posture::continuous::digest::facts_digest(&raw_facts);
-        let ts = Utc::now().timestamp();
-        let conn_nonce = "connect-nonce-12345678".to_owned();
+        let conn_nonce = server
+            .device_sign_challenge(DeviceSignChallengeRequest {
+                pubkey: device.wireguard_pubkey.clone(),
+                token: token.clone(),
+                location_id: location.id,
+                purpose: HardwareKeySignaturePurpose::PostureConnect as i32,
+            })
+            .await
+            .unwrap()
+            .nonce;
         let conn_msg = crate::posture::hwkey::connect_message(
             location.id,
             &device.wireguard_pubkey,
-            ts,
             &conn_nonce,
             &digest,
         );
         let conn_sig: DerSignature = sk.sign(&conn_msg);
         let hw_sig = HardwareKeySignature {
             key_fingerprint: fp.clone(),
-            timestamp: ts,
+            timestamp: i64::MIN,
             nonce: conn_nonce,
             signature: BASE64.encode(conn_sig.as_bytes()),
         };
@@ -2647,15 +2655,23 @@ mod posture {
             CoreErrorCode::PostureSignatureInvalid
         );
 
-        // 4. MFA start requires valid hardware signature too.
+        // 4. MFA start requires a valid signature over an MFA start nonce too.
         location.mfa_enabled = true;
         location.save(&pool).await.unwrap();
         create_and_assign_mfa_flow(&pool, location.id).await;
-        let mfa_nonce = "mfa-start-nonce-123456".to_owned();
+        let mfa_nonce = server
+            .device_sign_challenge(DeviceSignChallengeRequest {
+                pubkey: device.wireguard_pubkey.clone(),
+                token: token.clone(),
+                location_id: location.id,
+                purpose: HardwareKeySignaturePurpose::MfaStart as i32,
+            })
+            .await
+            .unwrap()
+            .nonce;
         let mfa_msg = crate::posture::hwkey::mfa_start_message(
             location.id,
             &device.wireguard_pubkey,
-            ts,
             &mfa_nonce,
             &digest,
         );
@@ -2669,7 +2685,7 @@ mod posture {
                     posture: Some(raw_facts),
                     hardware_signature: Some(HardwareKeySignature {
                         key_fingerprint: fp.clone(),
-                        timestamp: ts,
+                        timestamp: i64::MAX,
                         nonce: mfa_nonce,
                         signature: BASE64.encode(mfa_sig.as_bytes()),
                     }),
@@ -2695,5 +2711,415 @@ mod posture {
             CoreError::from(revoked_err).code(),
             CoreErrorCode::DeviceRevoked
         );
+    }
+
+    /// Registers a fresh P-256 key for `device` and returns it with its fingerprint.
+    async fn register_test_key(
+        server: &ClientMfaServer,
+        device: &Device<Id>,
+        token: &str,
+    ) -> (p256::ecdsa::SigningKey, String) {
+        use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+        use p256::{
+            ecdsa::{DerSignature, SigningKey, signature::Signer},
+            pkcs8::EncodePublicKey,
+        };
+        use xguard_common::db::models::device_hardware_key::HardwareKeyBacking as DbBacking;
+        use xguard_proto::client_types::{
+            DeviceKeyChallengeRequest, DeviceKeyRegisterRequest,
+            HardwareKeyBacking as ProtoBacking,
+        };
+        let ch = server
+            .device_key_challenge(DeviceKeyChallengeRequest {
+                pubkey: device.wireguard_pubkey.clone(),
+                token: token.to_owned(),
+            })
+            .await
+            .unwrap();
+        let sk = SigningKey::random(&mut rand::rngs::OsRng);
+        let spki_der = sk.verifying_key().to_public_key_der().unwrap();
+        let fp = crate::posture::hwkey::spki_fingerprint(spki_der.as_bytes());
+        let msg = crate::posture::hwkey::register_message(
+            &device.wireguard_pubkey,
+            &ch.nonce,
+            DbBacking::Tpm,
+            &fp,
+        );
+        let sig: DerSignature = sk.sign(&msg);
+        server
+            .device_key_register(
+                DeviceKeyRegisterRequest {
+                    pubkey: device.wireguard_pubkey.clone(),
+                    token: token.to_owned(),
+                    nonce: ch.nonce,
+                    public_key_spki_b64: BASE64.encode(spki_der.as_bytes()),
+                    backing: ProtoBacking::Tpm as i32,
+                    proof_signature: BASE64.encode(sig.as_bytes()),
+                    attestation: None,
+                },
+                device_info(),
+            )
+            .await
+            .unwrap();
+        (sk, fp)
+    }
+
+    #[sqlx::test]
+    async fn test_sign_challenge_binding_throttle_events_and_rotation(
+        _: PgPoolOptions,
+        options: PgConnectOptions,
+    ) {
+        use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+        use p256::{
+            ecdsa::{DerSignature, SigningKey, signature::Signer},
+            pkcs8::EncodePublicKey,
+        };
+        use xguard_common::db::models::{
+            ThrottleScope,
+            device_hardware_key::{DeviceHardwareKey, HardwareKeyBacking as DbBacking},
+        };
+        use xguard_proto::client_types::{
+            DeviceKeyRotateRequest, DeviceSignChallengeRequest,
+            HardwareKeyBacking as ProtoBacking, HardwareKeySignature, HardwareKeySignaturePurpose,
+        };
+
+        let pool = setup_pool(options).await;
+        initialize_current_settings(&pool).await.unwrap();
+        let mut location = create_mfa_location(&pool).await;
+        location.mfa_enabled = false;
+        location.save(&pool).await.unwrap();
+        let user = create_user(&pool).await;
+        let device = create_device(&pool, user.id).await;
+        let other = create_device(&pool, user.id).await;
+        attach_device_to_location(&pool, location.id, device.id).await;
+        attach_policy(&pool, location.id, false).await;
+        let new_token = |device_id| {
+            let pool = pool.clone();
+            async move {
+                let (token, secret) = PollingToken::new(device_id);
+                token.save(&pool).await.unwrap();
+                secret
+            }
+        };
+        let token = new_token(device.id).await;
+        let other_token = new_token(other.id).await;
+        let (server, mut event_rx, _gateway_rx) = make_server(pool.clone());
+        let (sk, fp) = register_test_key(&server, &device, &token).await;
+        register_test_key(&server, &other, &other_token).await;
+
+        let challenge = |pubkey: &str, token: &str, location_id: Id, purpose| {
+            server.device_sign_challenge(DeviceSignChallengeRequest {
+                pubkey: pubkey.to_owned(),
+                token: token.to_owned(),
+                location_id,
+                purpose: purpose as i32,
+            })
+        };
+        // Input validation and authentication.
+        for (location_id, purpose, code) in [
+            (location.id, HardwareKeySignaturePurpose::Unspecified, Code::InvalidArgument),
+            (location.id, HardwareKeySignaturePurpose::KeyRotate, Code::InvalidArgument),
+            (0, HardwareKeySignaturePurpose::PostureConnect, Code::InvalidArgument),
+            (-1, HardwareKeySignaturePurpose::MfaStart, Code::InvalidArgument),
+        ] {
+            let err = challenge(&device.wireguard_pubkey, &token, location_id, purpose)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), code, "{location_id} {purpose:?}");
+        }
+        let err = challenge(
+            &device.wireguard_pubkey,
+            "wrong-token",
+            location.id,
+            HardwareKeySignaturePurpose::PostureConnect,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), Code::Unauthenticated);
+
+        let raw_facts = facts(true);
+        let digest = crate::posture::continuous::digest::facts_digest(&raw_facts);
+        let connect = |nonce: String, msg_location: Id, key: &SigningKey| {
+            let msg = crate::posture::hwkey::connect_message(
+                msg_location,
+                &device.wireguard_pubkey,
+                &nonce,
+                &digest,
+            );
+            let sig: DerSignature = key.sign(&msg);
+            server.posture_connect(
+                PostureConnectRequest {
+                    location_id: location.id,
+                    pubkey: device.wireguard_pubkey.clone(),
+                    token: token.clone(),
+                    posture: Some(raw_facts.clone()),
+                    hardware_signature: Some(HardwareKeySignature {
+                        key_fingerprint: crate::posture::hwkey::spki_fingerprint(
+                            key.verifying_key().to_public_key_der().unwrap().as_bytes(),
+                        ),
+                        timestamp: 0,
+                        nonce,
+                        signature: BASE64.encode(sig.as_bytes()),
+                    }),
+                },
+                device_info(),
+            )
+        };
+        fn refused<T: std::fmt::Debug>(result: Result<T, tonic::Status>) {
+            assert_eq!(
+                CoreError::from(result.unwrap_err()).code(),
+                CoreErrorCode::PostureSignatureInvalid
+            );
+        }
+
+        while event_rx.try_recv().is_ok() {}
+        // An MFA start nonce does not sign a posture connect.
+        let nonce = challenge(
+            &device.wireguard_pubkey,
+            &token,
+            location.id,
+            HardwareKeySignaturePurpose::MfaStart,
+        )
+        .await
+        .unwrap()
+        .nonce;
+        refused(connect(nonce, location.id, &sk).await);
+        // A nonce for another location does not either.
+        let nonce = challenge(
+            &device.wireguard_pubkey,
+            &token,
+            location.id + 1000,
+            HardwareKeySignaturePurpose::PostureConnect,
+        )
+        .await
+        .unwrap()
+        .nonce;
+        refused(connect(nonce, location.id + 1000, &sk).await);
+        // Nor one issued to another device.
+        let nonce = challenge(
+            &other.wireguard_pubkey,
+            &other_token,
+            location.id,
+            HardwareKeySignaturePurpose::PostureConnect,
+        )
+        .await
+        .unwrap()
+        .nonce;
+        refused(connect(nonce, location.id, &sk).await);
+        // A client-chosen nonce (the old timestamp scheme) is refused.
+        refused(connect("ab".repeat(32), location.id, &sk).await);
+
+        // Every failure is charged to the device's MFA initiate throttle, but the same
+        // failure reaches the activity log once.
+        let throttle_key = format!("{}:{}", location.id, device.id);
+        assert_eq!(
+            ThrottleScope::VpnMfaInitiate
+                .attempts(&pool, &throttle_key)
+                .await,
+            Some(4)
+        );
+        let mut failures = 0;
+        while let Ok(event) = event_rx.try_recv() {
+            if let BidiStreamEventType::DesktopClientMfa(event) = event.event
+                && matches!(*event, DesktopClientMfaEvent::HardwareKeySignatureFailed { .. })
+            {
+                failures += 1;
+            }
+        }
+        assert_eq!(failures, 1);
+
+        // The right nonce signs; then the log is reset.
+        let nonce = challenge(
+            &device.wireguard_pubkey,
+            &token,
+            location.id,
+            HardwareKeySignaturePurpose::PostureConnect,
+        )
+        .await
+        .unwrap()
+        .nonce;
+        connect(nonce, location.id, &sk).await.unwrap();
+
+        // Rotation: needs a KEY_ROTATE nonce, the old key's signature and the new key's proof.
+        let new_sk = SigningKey::random(&mut rand::rngs::OsRng);
+        let new_spki = new_sk.verifying_key().to_public_key_der().unwrap();
+        let new_fp = crate::posture::hwkey::spki_fingerprint(new_spki.as_bytes());
+        let rotate = |nonce: String, old_signer: &SigningKey| {
+            let rotate_msg = crate::posture::hwkey::rotate_message(
+                &device.wireguard_pubkey,
+                &nonce,
+                &fp,
+                &new_fp,
+                DbBacking::Tpm,
+            );
+            let reg_msg = crate::posture::hwkey::register_message(
+                &device.wireguard_pubkey,
+                &nonce,
+                DbBacking::Tpm,
+                &new_fp,
+            );
+            let old_sig: DerSignature = old_signer.sign(&rotate_msg);
+            let new_sig: DerSignature = new_sk.sign(&reg_msg);
+            server.device_key_rotate(
+                DeviceKeyRotateRequest {
+                    pubkey: device.wireguard_pubkey.clone(),
+                    token: token.clone(),
+                    nonce,
+                    public_key_spki_b64: BASE64.encode(new_spki.as_bytes()),
+                    backing: ProtoBacking::Tpm as i32,
+                    proof_signature: BASE64.encode(new_sig.as_bytes()),
+                    old_key_signature: BASE64.encode(old_sig.as_bytes()),
+                    attestation: None,
+                },
+                device_info(),
+            )
+        };
+        let rotate_nonce = || {
+            challenge(
+                &device.wireguard_pubkey,
+                &token,
+                0,
+                HardwareKeySignaturePurpose::KeyRotate,
+            )
+        };
+        // Signed by someone else than the old key: refused, nothing changes.
+        let nonce = rotate_nonce().await.unwrap().nonce;
+        refused(rotate(nonce, &new_sk).await);
+        // A rotation to the registered key itself, signed by it, confirms possession and
+        // changes nothing; signed by another key it is refused.
+        let self_rotate = |nonce: String, signer: &SigningKey| {
+            let msg = crate::posture::hwkey::rotate_message(
+                &device.wireguard_pubkey,
+                &nonce,
+                &fp,
+                &fp,
+                DbBacking::Tpm,
+            );
+            let reg = crate::posture::hwkey::register_message(
+                &device.wireguard_pubkey,
+                &nonce,
+                DbBacking::Tpm,
+                &fp,
+            );
+            let old_sig: DerSignature = signer.sign(&msg);
+            let new_sig: DerSignature = signer.sign(&reg);
+            server.device_key_rotate(
+                DeviceKeyRotateRequest {
+                    pubkey: device.wireguard_pubkey.clone(),
+                    token: token.clone(),
+                    nonce,
+                    public_key_spki_b64: BASE64.encode(
+                        sk.verifying_key().to_public_key_der().unwrap().as_bytes(),
+                    ),
+                    backing: ProtoBacking::Tpm as i32,
+                    proof_signature: BASE64.encode(new_sig.as_bytes()),
+                    old_key_signature: BASE64.encode(old_sig.as_bytes()),
+                    attestation: None,
+                },
+                device_info(),
+            )
+        };
+        let nonce = rotate_nonce().await.unwrap().nonce;
+        assert_eq!(self_rotate(nonce, &sk).await.unwrap().fingerprint, fp);
+        let nonce = rotate_nonce().await.unwrap().nonce;
+        refused(self_rotate(nonce, &new_sk).await);
+        // A connect nonce cannot rotate.
+        let nonce = challenge(
+            &device.wireguard_pubkey,
+            &token,
+            location.id,
+            HardwareKeySignaturePurpose::PostureConnect,
+        )
+        .await
+        .unwrap()
+        .nonce;
+        assert_eq!(
+            rotate(nonce, &sk).await.unwrap_err().code(),
+            Code::InvalidArgument
+        );
+        assert_eq!(
+            DeviceHardwareKey::find_by_device(&pool, device.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .fingerprint,
+            fp
+        );
+        while event_rx.try_recv().is_ok() {}
+        let nonce = rotate_nonce().await.unwrap().nonce;
+        let rotated = rotate(nonce, &sk).await.unwrap();
+        assert_eq!(rotated.fingerprint, new_fp);
+        let row = DeviceHardwareKey::find_by_device(&pool, device.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.fingerprint, new_fp);
+        assert!(row.is_active());
+        let mut saw_rotation = false;
+        while let Ok(event) = event_rx.try_recv() {
+            if let BidiStreamEventType::DesktopClientMfa(event) = event.event
+                && let DesktopClientMfaEvent::HardwareKeyRegistered {
+                    previous_fingerprint,
+                    ..
+                } = *event
+            {
+                assert_eq!(previous_fingerprint.as_deref(), Some(fp.as_str()));
+                saw_rotation = true;
+            }
+        }
+        assert!(saw_rotation);
+
+        // The old key no longer signs; the new one does.
+        ThrottleScope::VpnMfaInitiate
+            .end_window(&pool, &throttle_key)
+            .await;
+        let nonce = challenge(
+            &device.wireguard_pubkey,
+            &token,
+            location.id,
+            HardwareKeySignaturePurpose::PostureConnect,
+        )
+        .await
+        .unwrap()
+        .nonce;
+        refused(connect(nonce, location.id, &sk).await);
+        let nonce = challenge(
+            &device.wireguard_pubkey,
+            &token,
+            location.id,
+            HardwareKeySignaturePurpose::PostureConnect,
+        )
+        .await
+        .unwrap()
+        .nonce;
+        connect(nonce, location.id, &new_sk).await.unwrap();
+
+        // A device without a key has nothing to rotate; legacy devices without a key still
+        // connect unsigned.
+        let legacy = create_device(&pool, user.id).await;
+        attach_device_to_location(&pool, location.id, legacy.id).await;
+        let legacy_token = new_token(legacy.id).await;
+        let err = challenge(
+            &legacy.wireguard_pubkey,
+            &legacy_token,
+            0,
+            HardwareKeySignaturePurpose::KeyRotate,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), Code::FailedPrecondition);
+        server
+            .posture_connect(
+                PostureConnectRequest {
+                    location_id: location.id,
+                    pubkey: legacy.wireguard_pubkey.clone(),
+                    token: legacy_token,
+                    posture: Some(facts(true)),
+                    hardware_signature: None,
+                },
+                device_info(),
+            )
+            .await
+            .unwrap();
     }
 }
