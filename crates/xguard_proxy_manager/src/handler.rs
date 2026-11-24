@@ -931,6 +931,32 @@ impl ProxyHandler {
                     }
                 }
             }
+            // Hardware device identity: Core-issued nonce for a signed connect, MFA start or key
+            // rotation.
+            Some(core_request::Payload::DeviceSignChallenge(request)) => {
+                match boxed(services.client_mfa.device_sign_challenge(request)).await {
+                    Ok(response) => Some(core_response::Payload::DeviceSignChallenge(response)),
+                    Err(err) => {
+                        debug!("device sign challenge refused: {err}");
+                        Some(core_response::Payload::CoreError(err.into()))
+                    }
+                }
+            }
+            Some(core_request::Payload::DeviceKeyRotate(request)) => {
+                match boxed(
+                    services
+                        .client_mfa
+                        .device_key_rotate(request, received.device_info),
+                )
+                .await
+                {
+                    Ok(response) => Some(core_response::Payload::DeviceKeyRotate(response)),
+                    Err(err) => {
+                        debug!("device key rotate refused: {err}");
+                        Some(core_response::Payload::CoreError(err.into()))
+                    }
+                }
+            }
             // rpc ClientMfaFinish (ClientMfaFinishRequest) returns (ClientMfaFinishResponse)
             Some(core_request::Payload::ClientMfaFinish(request)) => {
                 match boxed(

@@ -947,12 +947,21 @@ fn map_to_activity_log_event(message: EventLoggerMessage) -> ActivityLogEvent<No
                     device,
                     fingerprint,
                     backing,
+                    previous_fingerprint,
                     ..
-                } => Some(format!(
-                    "Registered {} hardware key ({}) for device {device}",
-                    backing.display_name(),
-                    &fingerprint[..fingerprint.len().min(12)]
-                )),
+                } => Some(match previous_fingerprint {
+                    Some(previous) => format!(
+                        "Rotated hardware key of device {device} from {} to {} key ({})",
+                        &previous[..previous.len().min(12)],
+                        backing.display_name(),
+                        &fingerprint[..fingerprint.len().min(12)]
+                    ),
+                    None => format!(
+                        "Registered {} hardware key ({}) for device {device}",
+                        backing.display_name(),
+                        &fingerprint[..fingerprint.len().min(12)]
+                    ),
+                }),
                 DesktopClientMfaEvent::HardwareKeySignatureFailed {
                     device,
                     location,
@@ -1131,6 +1140,7 @@ fn map_to_activity_log_event(message: EventLoggerMessage) -> ActivityLogEvent<No
                     fingerprint,
                     backing,
                     attestation_status,
+                    previous_fingerprint,
                 } => (
                     EventType::DeviceHardwareKeyRegistered,
                     serde_json::to_value(DeviceHardwareKeyRegisteredMetadata {
@@ -1138,6 +1148,7 @@ fn map_to_activity_log_event(message: EventLoggerMessage) -> ActivityLogEvent<No
                         fingerprint,
                         backing,
                         attestation_status,
+                        previous_fingerprint,
                     })
                     .ok(),
                 ),

@@ -619,6 +619,8 @@ pub enum DesktopClientMfaEvent {
         backing: xguard_common::db::models::device_hardware_key::HardwareKeyBacking,
         attestation_status:
             xguard_common::db::models::device_hardware_key::HardwareKeyAttestationStatus,
+        /// Set when the key replaced this one through a rotation signed by the old key.
+        previous_fingerprint: Option<String>,
     },
     /// Hardware-bound key signature verification failed during connect, MFA start, or report.
     HardwareKeySignatureFailed {

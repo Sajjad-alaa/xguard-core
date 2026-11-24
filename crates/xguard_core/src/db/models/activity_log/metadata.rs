@@ -788,6 +788,9 @@ pub struct DeviceHardwareKeyRegisteredMetadata {
     pub backing: xguard_common::db::models::device_hardware_key::HardwareKeyBacking,
     pub attestation_status:
         xguard_common::db::models::device_hardware_key::HardwareKeyAttestationStatus,
+    /// The key this one replaced (rotation signed by the old key).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_fingerprint: Option<String>,
 }
 
 /// Hardware-bound device key signature verification failed during connect, MFA start, or report.

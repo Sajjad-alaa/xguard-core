@@ -680,8 +680,8 @@ async fn test_continuous_posture_hardware_key_signatures(
     use xguard_common::db::models::device_hardware_key::HardwareKeyBacking as DbBacking;
     use xguard_core::posture::{continuous::digest::facts_digest, hwkey};
     use xguard_proto::client_types::{
-        DeviceKeyChallengeRequest, DeviceKeyRegisterRequest, HardwareKeyBacking as ProtoBacking,
-        HardwareKeySignature,
+        DeviceKeyChallengeRequest, DeviceKeyRegisterRequest, DeviceSignChallengeRequest,
+        HardwareKeyBacking as ProtoBacking, HardwareKeySignature, HardwareKeySignaturePurpose,
     };
 
     let mut context = HandlerTestContext::new(options).await;
@@ -739,15 +739,32 @@ async fn test_continuous_posture_hardware_key_signatures(
         Some(core_response::Payload::DeviceKeyRegister(_))
     ));
 
-    // Signed PostureConnect succeeds.
+    // Signed PostureConnect over a Core-issued nonce (requested through the proxy) succeeds.
+    context.mock_proxy().send_request(CoreRequest {
+        id: 30,
+        device_info: Some(make_device_info()),
+        payload: Some(core_request::Payload::DeviceSignChallenge(
+            DeviceSignChallengeRequest {
+                pubkey: device.wireguard_pubkey.clone(),
+                token: token.clone(),
+                location_id: network.id,
+                purpose: HardwareKeySignaturePurpose::PostureConnect as i32,
+            },
+        )),
+    });
+    let Some(core_response::Payload::DeviceSignChallenge(sign_ch)) =
+        context.mock_proxy_mut().recv_outbound().await.payload
+    else {
+        panic!("expected DeviceSignChallenge");
+    };
+    assert_eq!(sign_ch.expires_in_secs, 120);
     let ok_facts = facts(true);
     let ok_digest = facts_digest(&ok_facts);
-    let ts = chrono::Utc::now().timestamp();
-    let conn_nonce = "cont-connect-nonce-123456";
+    let ts = 0;
+    let conn_nonce = sign_ch.nonce.as_str();
     let conn_msg = hwkey::connect_message(
         network.id,
         &device.wireguard_pubkey,
-        ts,
         conn_nonce,
         &ok_digest,
     );
