@@ -8,9 +8,8 @@ use xguard_common::db::models::device_hardware_key::HardwareKeyBacking;
 use super::{
     CHALLENGE_TTL, HwKeyChallengeStore, HwKeyError, MAX_SIGN_CHALLENGES_PER_DEVICE,
     SIGN_CHALLENGE_TTL, SIGN_CHALLENGE_WINDOW, SIGN_CHALLENGES_PER_WINDOW,
-    SIGNATURE_FAILURE_LOG_INTERVAL, SignPurpose, attestation::verify_attestation_with_roots,
-    connect_message, mfa_start_message, parse_spki_p256, register_message, report_message,
-    rotate_message, spki_fingerprint, verify_signature,
+    SIGNATURE_FAILURE_LOG_INTERVAL, SignPurpose, connect_message, mfa_start_message,
+    parse_spki_p256, register_message, report_message, rotate_message, verify_signature,
 };
 
 #[test]
