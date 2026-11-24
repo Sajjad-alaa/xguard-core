@@ -220,6 +220,15 @@ pub struct XGuardConfig {
     /// Set to 0 to disable rate limiting.
     #[arg(long, env = "XGUARD_RATELIMIT_BURST", default_value_t = 0)]
     pub rate_limit_burst: u32,
+
+    /// Google's Android attestation revocation status list, fetched at most once a day and
+    /// checked when Android devices register hardware keys. An empty value turns the check off.
+    #[arg(
+        long,
+        env = "XGUARD_ANDROID_ATTESTATION_STATUS_URL",
+        default_value = "https://android.googleapis.com/attestation/status"
+    )]
+    pub android_attestation_status_url: String,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, ValueEnum)]
@@ -407,6 +416,7 @@ impl XGuardConfig {
             adopt_edge_token: None,
             rate_limit_per_second: 0,
             rate_limit_burst: 0,
+            android_attestation_status_url: String::new(),
         };
 
         config

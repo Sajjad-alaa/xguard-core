@@ -360,6 +360,7 @@ fn map_finish_core_error(error: FinishCoreError) -> FinishError {
         FinishCoreError::SessionNotFound => FinishError::SessionNotFound,
         FinishCoreError::UninitializedStep => FinishError::UninitializedStep,
         FinishCoreError::StaleAttempt => FinishError::StaleAttempt,
+        FinishCoreError::Unauthorized => FinishError::Unauthorized,
         FinishCoreError::PostureRejected(failed) => FinishError::PostureRejected(failed),
         FinishCoreError::ConnectionLimitReached(limit) => {
             FinishError::ConnectionLimitReached(limit)

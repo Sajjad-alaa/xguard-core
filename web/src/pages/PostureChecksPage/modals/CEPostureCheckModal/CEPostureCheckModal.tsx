@@ -28,7 +28,13 @@ import { SizedBox } from '../../../../shared/xguard-ui/components/SizedBox/Sized
 import { Snackbar } from '../../../../shared/xguard-ui/providers/snackbar/snackbar';
 import { ThemeSpacing } from '../../../../shared/xguard-ui/types';
 import { isPresent } from '../../../../shared/xguard-ui/utils/isPresent';
-import { ageOptions, CHOICE_CUSTOM, hardwareKeyOptions, versionOptions } from './choices';
+import {
+  ageOptions,
+  CHOICE_CUSTOM,
+  HWKEY_OFF,
+  hardwareKeyOptions,
+  versionOptions,
+} from './choices';
 import { actionOptions, graceOptions, intervalOptions } from './continuous';
 import {
   type AgeField,
@@ -109,6 +115,7 @@ const errorMessage = (error: unknown) =>
     : m.posture_checks_save_failed();
 
 type BoolField =
+  | `${DevicePostureOsType}_hardware_key_attested`
   | 'windows_disk_encryption'
   | 'windows_firewall'
   | 'windows_screen_lock'
@@ -224,6 +231,14 @@ const ModalContent = ({
     macos_domain: s.values.macos_domain,
     linux_domain: s.values.linux_domain,
   }));
+  // The attestation requirement only shows with a minimum key backing.
+  const hwKeys = useStore(form.store, (s) => ({
+    windows: s.values.windows_hardware_key,
+    macos: s.values.macos_hardware_key,
+    linux: s.values.linux_hardware_key,
+    ios: s.values.ios_hardware_key,
+    android: s.values.android_hardware_key,
+  }));
   const agents = versions.probes?.edr_agents ?? FALLBACK_AGENTS;
 
   const checkbox = (name: BoolField, text: string) => (
@@ -288,15 +303,34 @@ const ModalContent = ({
     </div>
   );
   const help = (text: string) => <p className="os-rule-help">{text}</p>;
+  /**
+   * The hardware-backed key check: a minimum backing, and with it the option to require that a
+   * verified platform attestation proves the backing (otherwise it is only reported).
+   */
   const hwKeySelect = (os: DevicePostureOsType) => (
-    <form.AppField name={`${os}_hardware_key`}>
-      {(field) => (
-        <field.FormSelect
-          label={m.posture_checks_form_label_hardware_key()}
-          options={hardwareKeyOptions(os)}
-        />
+    <div className="probe-group" data-testid={`${os}-hardware-key`}>
+      <form.AppField name={`${os}_hardware_key`}>
+        {(field) => (
+          <field.FormSelect
+            label={m.posture_checks_form_label_hardware_key()}
+            options={hardwareKeyOptions(os)}
+          />
+        )}
+      </form.AppField>
+      {hwKeys[os] !== HWKEY_OFF && (
+        <>
+          {checkbox(
+            `${os}_hardware_key_attested`,
+            m.posture_checks_condition_hwkey_attested(),
+          )}
+          {help(
+            os === 'android'
+              ? m.posture_checks_form_help_hwkey_android()
+              : m.posture_checks_form_help_hwkey_unverified(),
+          )}
+        </>
       )}
-    </form.AppField>
+    </div>
   );
   /** The enterprise probes of a desktop system, below its other checks. */
   const desktopProbes = (os: DesktopSystem, mdmLabel: string, helpText: string) => (

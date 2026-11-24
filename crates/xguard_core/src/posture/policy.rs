@@ -103,6 +103,10 @@ pub enum ApiOsRule {
         /// Minimum hardware key backing required on Windows (`tpm`).
         #[serde(default)]
         hardware_key_min_backing: Option<HardwareKeyBacking>,
+        /// The device key's backing must be proven by a verified platform attestation (needs
+        /// `hardware_key_min_backing`). Without it the backing is only reported by the client.
+        #[serde(default)]
+        hardware_key_attestation_required: Option<bool>,
     },
     Macos {
         #[serde(default)]
@@ -152,6 +156,10 @@ pub enum ApiOsRule {
         /// Minimum hardware key backing required on macOS (`secure_enclave`).
         #[serde(default)]
         hardware_key_min_backing: Option<HardwareKeyBacking>,
+        /// The device key's backing must be proven by a verified platform attestation (needs
+        /// `hardware_key_min_backing`). Without it the backing is only reported by the client.
+        #[serde(default)]
+        hardware_key_attestation_required: Option<bool>,
     },
     Linux {
         #[serde(default)]
@@ -199,6 +207,10 @@ pub enum ApiOsRule {
         /// Minimum hardware key backing required on Linux (`tpm`).
         #[serde(default)]
         hardware_key_min_backing: Option<HardwareKeyBacking>,
+        /// The device key's backing must be proven by a verified platform attestation (needs
+        /// `hardware_key_min_backing`). Without it the backing is only reported by the client.
+        #[serde(default)]
+        hardware_key_attestation_required: Option<bool>,
     },
     Ios {
         #[serde(default)]
@@ -216,6 +228,10 @@ pub enum ApiOsRule {
         /// Minimum hardware key backing required on iOS (`secure_enclave`).
         #[serde(default)]
         hardware_key_min_backing: Option<HardwareKeyBacking>,
+        /// The device key's backing must be proven by a verified platform attestation (needs
+        /// `hardware_key_min_backing`). Without it the backing is only reported by the client.
+        #[serde(default)]
+        hardware_key_attestation_required: Option<bool>,
     },
     Android {
         #[serde(default)]
@@ -240,6 +256,10 @@ pub enum ApiOsRule {
         /// Minimum hardware key backing required on Android (`tee` or `strongbox`).
         #[serde(default)]
         hardware_key_min_backing: Option<HardwareKeyBacking>,
+        /// The device key's backing must be proven by a verified platform attestation (needs
+        /// `hardware_key_min_backing`). Without it the backing is only reported by the client.
+        #[serde(default)]
+        hardware_key_attestation_required: Option<bool>,
     },
 }
 
@@ -495,6 +515,7 @@ impl ApiOsRule {
                 ip_forwarding_disabled_required,
                 ad_domain_name,
                 hardware_key_min_backing,
+                hardware_key_attestation_required,
             } => {
                 rule.min_os_version =
                     validate_version(min_os_version.as_ref(), os, "The Windows version")?;
@@ -505,7 +526,13 @@ impl ApiOsRule {
                 rule.ad_domain_joined_required = ad_domain_joined_required;
                 rule.security_update_max_age =
                     validate_age(windows_security_update_max_age, "The security update age")?;
-                rule.hardware_key_min_backing = validate_hwkey_backing(os, hardware_key_min_backing)?;
+                rule.hardware_key_min_backing =
+                    validate_hwkey_backing(os, hardware_key_min_backing)?;
+                rule.hardware_key_attestation_required = validate_hwkey_attestation(
+                    os,
+                    rule.hardware_key_min_backing,
+                    hardware_key_attestation_required,
+                )?;
                 apply_desktop_probes(
                     &mut rule,
                     DesktopProbes {
@@ -538,6 +565,7 @@ impl ApiOsRule {
                 ip_forwarding_disabled_required,
                 ad_domain_name,
                 hardware_key_min_backing,
+                hardware_key_attestation_required,
             } => {
                 rule.min_os_version =
                     validate_version(min_os_version.as_ref(), os, "The macOS version")?;
@@ -549,7 +577,13 @@ impl ApiOsRule {
                 rule.ad_domain_joined_required = ad_domain_joined_required;
                 rule.security_update_max_age =
                     validate_age(security_update_max_age, "The security update age")?;
-                rule.hardware_key_min_backing = validate_hwkey_backing(os, hardware_key_min_backing)?;
+                rule.hardware_key_min_backing =
+                    validate_hwkey_backing(os, hardware_key_min_backing)?;
+                rule.hardware_key_attestation_required = validate_hwkey_attestation(
+                    os,
+                    rule.hardware_key_min_backing,
+                    hardware_key_attestation_required,
+                )?;
                 apply_desktop_probes(
                     &mut rule,
                     DesktopProbes {
@@ -581,6 +615,7 @@ impl ApiOsRule {
                 ip_forwarding_disabled_required,
                 ad_domain_name,
                 hardware_key_min_backing,
+                hardware_key_attestation_required,
             } => {
                 rule.min_kernel_version =
                     validate_version(min_kernel_version.as_ref(), os, "The kernel version")?;
@@ -591,7 +626,13 @@ impl ApiOsRule {
                 rule.ad_domain_joined_required = ad_domain_joined_required;
                 rule.security_update_max_age =
                     validate_age(security_update_max_age, "The security update age")?;
-                rule.hardware_key_min_backing = validate_hwkey_backing(os, hardware_key_min_backing)?;
+                rule.hardware_key_min_backing =
+                    validate_hwkey_backing(os, hardware_key_min_backing)?;
+                rule.hardware_key_attestation_required = validate_hwkey_attestation(
+                    os,
+                    rule.hardware_key_min_backing,
+                    hardware_key_attestation_required,
+                )?;
                 apply_desktop_probes(
                     &mut rule,
                     DesktopProbes {
@@ -612,13 +653,20 @@ impl ApiOsRule {
                 disk_encryption_required,
                 mdm_enrolled_required,
                 hardware_key_min_backing,
+                hardware_key_attestation_required,
             } => {
                 rule.min_os_version =
                     validate_version(min_os_version.as_ref(), os, "The iOS version")?;
                 rule.screen_lock_required = screen_lock_required;
                 rule.disk_encryption_required = disk_encryption_required;
                 rule.mdm_enrolled_required = mdm_enrolled_required;
-                rule.hardware_key_min_backing = validate_hwkey_backing(os, hardware_key_min_backing)?;
+                rule.hardware_key_min_backing =
+                    validate_hwkey_backing(os, hardware_key_min_backing)?;
+                rule.hardware_key_attestation_required = validate_hwkey_attestation(
+                    os,
+                    rule.hardware_key_min_backing,
+                    hardware_key_attestation_required,
+                )?;
             }
             Self::Android {
                 min_os_version,
@@ -629,6 +677,7 @@ impl ApiOsRule {
                 mdm_enrolled_required,
                 developer_mode_disabled_required,
                 hardware_key_min_backing,
+                hardware_key_attestation_required,
             } => {
                 rule.min_os_version =
                     validate_version(min_os_version.as_ref(), os, "The Android version")?;
@@ -641,7 +690,13 @@ impl ApiOsRule {
                 )?;
                 rule.screen_lock_required = screen_lock_required;
                 rule.disk_encryption_required = disk_encryption_required;
-                rule.hardware_key_min_backing = validate_hwkey_backing(os, hardware_key_min_backing)?;
+                rule.hardware_key_min_backing =
+                    validate_hwkey_backing(os, hardware_key_min_backing)?;
+                rule.hardware_key_attestation_required = validate_hwkey_attestation(
+                    os,
+                    rule.hardware_key_min_backing,
+                    hardware_key_attestation_required,
+                )?;
             }
         }
         Ok(rule)
@@ -668,6 +723,7 @@ impl ApiOsRule {
                 ip_forwarding_disabled_required: rule.ip_forwarding_disabled_required,
                 ad_domain_name: rule.ad_domain_name.clone(),
                 hardware_key_min_backing: rule.hardware_key_min_backing,
+                hardware_key_attestation_required: rule.hardware_key_attestation_required,
             },
             OsType::Macos => Self::Macos {
                 min_os_version: version(&rule.min_os_version),
@@ -687,6 +743,7 @@ impl ApiOsRule {
                 ip_forwarding_disabled_required: rule.ip_forwarding_disabled_required,
                 ad_domain_name: rule.ad_domain_name.clone(),
                 hardware_key_min_backing: rule.hardware_key_min_backing,
+                hardware_key_attestation_required: rule.hardware_key_attestation_required,
             },
             OsType::Linux => Self::Linux {
                 min_kernel_version: version(&rule.min_kernel_version),
@@ -705,6 +762,7 @@ impl ApiOsRule {
                 ip_forwarding_disabled_required: rule.ip_forwarding_disabled_required,
                 ad_domain_name: rule.ad_domain_name.clone(),
                 hardware_key_min_backing: rule.hardware_key_min_backing,
+                hardware_key_attestation_required: rule.hardware_key_attestation_required,
             },
             OsType::Ios => Self::Ios {
                 min_os_version: version(&rule.min_os_version),
@@ -712,6 +770,7 @@ impl ApiOsRule {
                 disk_encryption_required: rule.disk_encryption_required,
                 mdm_enrolled_required: rule.mdm_enrolled_required,
                 hardware_key_min_backing: rule.hardware_key_min_backing,
+                hardware_key_attestation_required: rule.hardware_key_attestation_required,
             },
             OsType::Android => Self::Android {
                 min_os_version: version(&rule.min_os_version),
@@ -722,6 +781,7 @@ impl ApiOsRule {
                 mdm_enrolled_required: rule.mdm_enrolled_required,
                 developer_mode_disabled_required: rule.developer_mode_disabled_required,
                 hardware_key_min_backing: rule.hardware_key_min_backing,
+                hardware_key_attestation_required: rule.hardware_key_attestation_required,
             },
         }
     }
@@ -742,6 +802,25 @@ fn validate_hwkey_backing(
         )));
     }
     Ok(Some(backing))
+}
+
+/// "Require verified attestation" needs a minimum backing on the same rule; `false` is stored
+/// as `None` (not required).
+fn validate_hwkey_attestation(
+    os: OsType,
+    backing: Option<HardwareKeyBacking>,
+    required: Option<bool>,
+) -> Result<Option<bool>, PolicyError> {
+    if required != Some(true) {
+        return Ok(None);
+    }
+    if backing.is_none() {
+        return Err(invalid(format!(
+            "{}: requiring a verified key attestation needs a minimum hardware key backing.",
+            os.display_name()
+        )));
+    }
+    Ok(Some(true))
 }
 
 /// A validated policy, ready to store. Rules carry posture ID 0 until the policy is saved.
@@ -1281,6 +1360,46 @@ mod tests {
             }))
             .unwrap();
             assert!(edit.validate().is_err(), "{os} + {backing} must fail");
+        }
+    }
+
+    #[test]
+    fn hardware_key_attestation_requirement_validation() {
+        for os in ["windows", "macos", "linux", "ios", "android"] {
+            let backing = match os {
+                "windows" | "linux" => "tpm",
+                "macos" | "ios" => "secure_enclave",
+                _ => "tee",
+            };
+            // Needs a minimum backing on the same rule.
+            let edit: EditDevicePosture = serde_json::from_value(json!({
+                "name": "p",
+                "os_rules": [{"os_type": os, "hardware_key_attestation_required": true}],
+            }))
+            .unwrap();
+            assert!(edit.validate().is_err(), "{os}");
+            // Round trip; `false` is stored as "not required".
+            for (required, stored) in [(true, Some(true)), (false, None)] {
+                let edit: EditDevicePosture = serde_json::from_value(json!({
+                    "name": "p",
+                    "os_rules": [{"os_type": os, "hardware_key_min_backing": backing,
+                                  "hardware_key_attestation_required": required}],
+                }))
+                .unwrap();
+                let policy = edit.validate().unwrap();
+                let rule = &policy.os_rules[0];
+                assert_eq!(rule.hardware_key_attestation_required, stored, "{os}");
+                let api = serde_json::to_value(ApiOsRule::from_db_rule(rule)).unwrap();
+                assert_eq!(
+                    api["hardware_key_attestation_required"],
+                    json!(stored),
+                    "{os}"
+                );
+                assert_eq!(
+                    ApiOsRule::from_db_rule(rule).into_db_rule(0).unwrap(),
+                    *rule
+                );
+            }
         }
     }
 }

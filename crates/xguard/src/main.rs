@@ -434,6 +434,10 @@ async fn main() -> Result<(), anyhow::Error> {
                 bidi_event_tx.clone()
             )
         ) => bail!("Continuous posture deadline task returned early"),
+        () = xguard_core::posture::hwkey::attestation::revocation::run(
+            pool.clone(),
+            config.android_attestation_status_url.clone()
+        ) => bail!("Android attestation status list task returned early"),
         () = xguard_core::dirsync::worker::run_worker(
             pool.clone(),
             dirsync_tx.clone(),

@@ -16,7 +16,7 @@ use xguard_common::db::{
     models::device_posture::{LocationScanSettings, PostureAction},
 };
 
-use super::digest::is_digest;
+use super::{digest::is_digest, enforce::enforced_action};
 use crate::sso::constant_time_eq;
 
 /// Device and location.
@@ -42,6 +42,18 @@ const QUARANTINE_IDLE: Duration = Duration::from_hours(24);
 pub const MAX_SESSIONS: usize = 250_000;
 /// The failure recorded when a device stops reporting.
 pub const REPORTS_STOPPED: &str = "posture reports stopped";
+/// First delay before retrying an enforcement that failed (a database or gateway error); it
+/// doubles with every attempt...
+const RETRY_BASE: Duration = Duration::from_secs(5);
+/// ...up to this.
+pub const RETRY_MAX: Duration = Duration::from_mins(5);
+
+/// The delay before enforcement attempt `attempts + 1` (`attempts` failed so far, at least 1).
+#[must_use]
+pub fn retry_delay(attempts: u32) -> Duration {
+    let doublings = attempts.saturating_sub(1).min(16);
+    RETRY_BASE.saturating_mul(1 << doublings).min(RETRY_MAX)
+}
 
 /// The continuous posture settings of a location.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,6 +135,20 @@ pub enum Compliance {
     },
 }
 
+/// A failure that is not enforced yet. The session's compliance only becomes `Failing` once
+/// the action was applied, so a failed enforcement (a database error, say) is retried from
+/// the deadline set instead of leaving a failing device connected.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingEnforcement {
+    checks: Vec<String>,
+    reports_stopped: bool,
+    /// Whether enforcing it writes the activity log event (false when the device was already
+    /// failing and only the action is applied).
+    log: bool,
+    /// Failed attempts so far.
+    attempts: u32,
+}
+
 #[derive(Clone, Debug)]
 struct Nonce {
     value: String,
@@ -148,6 +174,8 @@ pub struct SessionState {
     generation: u64,
     deadline: Option<Instant>,
     pub compliance: Compliance,
+    /// A failure whose enforcement has not completed.
+    pending: Option<PendingEnforcement>,
     pub quarantined: bool,
     bucket: TokenBucket,
     last_seen: Instant,
@@ -181,6 +209,7 @@ impl SessionState {
             } else {
                 Compliance::Compliant
             },
+            pending: None,
             quarantined,
             bucket: TokenBucket::new(now),
             last_seen: now,
@@ -199,6 +228,18 @@ impl SessionState {
     #[must_use]
     pub fn digest(&self) -> Option<&str> {
         self.digest.as_deref()
+    }
+
+    /// Whether a failure of this session still waits for its enforcement.
+    #[must_use]
+    pub fn enforcement_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// When the session's next deadline (heartbeat or enforcement retry) falls.
+    #[must_use]
+    pub fn deadline(&self) -> Option<Instant> {
+        self.deadline
     }
 }
 
@@ -245,14 +286,17 @@ pub enum Transition {
     },
 }
 
-/// A session whose device stopped reporting.
+/// A session whose deadline passed: its device stopped reporting, or the enforcement of a
+/// failure is retried.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Expired {
     pub key: Key,
     pub session_id: Option<Id>,
     pub action: PostureAction,
-    /// Whether this is a change (the session was compliant). Already failing sessions are
-    /// not reported again.
+    pub checks: Vec<String>,
+    pub reports_stopped: bool,
+    /// Whether this is a change to log (the session was compliant). Already failing sessions
+    /// are not reported again.
     pub transition: bool,
 }
 
@@ -271,6 +315,10 @@ pub struct Store {
     sessions: HashMap<Key, SessionState>,
     /// Device public key to device ID, for reports.
     by_pubkey: HashMap<String, Id>,
+    /// The other way round, so forgetting a device does not scan every key.
+    pubkey_of: HashMap<Id, String>,
+    /// The tracked locations of each device, so removals do not scan every session.
+    locations_of: HashMap<Id, HashSet<Id>>,
     deadlines: BTreeSet<(Instant, Key)>,
 }
 
@@ -358,20 +406,38 @@ impl Store {
             state.last_sequence = old.last_sequence;
         }
         self.sessions.insert(key, state);
+        self.locations_of.entry(key.0).or_default().insert(key.1);
         if session_id.is_some() && !quarantined {
             self.set_deadline(key, Some(settings.deadline(started)));
         }
         true
     }
 
-    /// Stops tracking a session.
+    /// Stops tracking a session. Constant time: the per-device index tells whether the device
+    /// has other sessions.
     pub fn remove(&mut self, key: &Key) -> Option<SessionState> {
         self.set_deadline(*key, None);
         let state = self.sessions.remove(key)?;
-        if !self.sessions.keys().any(|(device, _)| *device == key.0) {
-            self.by_pubkey.retain(|_, device| *device != key.0);
+        let device_gone = match self.locations_of.get_mut(&key.0) {
+            Some(locations) => {
+                locations.remove(&key.1);
+                locations.is_empty()
+            }
+            None => true,
+        };
+        if device_gone {
+            self.locations_of.remove(&key.0);
+            self.forget_pubkey(key.0);
         }
         Some(state)
+    }
+
+    fn forget_pubkey(&mut self, device_id: Id) {
+        if let Some(pubkey) = self.pubkey_of.remove(&device_id)
+            && self.by_pubkey.get(&pubkey) == Some(&device_id)
+        {
+            self.by_pubkey.remove(&pubkey);
+        }
     }
 
     /// Records the device's public key and token digests after it authenticated against the
@@ -379,6 +445,13 @@ impl Store {
     pub fn set_credentials(&mut self, key: Key, pubkey: &str, token_digests: Vec<String>) {
         if let Some(state) = self.sessions.get_mut(&key) {
             state.token_digests = token_digests;
+            // A device whose WireGuard key changed is found by its new key only.
+            if let Some(old) = self.pubkey_of.insert(key.0, pubkey.to_owned())
+                && old != pubkey
+                && self.by_pubkey.get(&old) == Some(&key.0)
+            {
+                self.by_pubkey.remove(&old);
+            }
             self.by_pubkey.insert(pubkey.to_owned(), key.0);
         }
     }
@@ -399,16 +472,22 @@ impl Store {
 
     /// Removes all tracked sessions and identity mappings for `device_id`.
     pub fn remove_device(&mut self, device_id: Id) {
-        let keys: Vec<Key> = self
-            .sessions
-            .keys()
-            .copied()
-            .filter(|(id, _)| *id == device_id)
-            .collect();
-        for key in keys {
-            self.remove(&key);
+        let locations: Vec<Id> = self
+            .locations_of
+            .get(&device_id)
+            .map(|locations| locations.iter().copied().collect())
+            .unwrap_or_default();
+        for location_id in locations {
+            self.remove(&(device_id, location_id));
         }
-        self.by_pubkey.retain(|_, id| *id != device_id);
+        self.locations_of.remove(&device_id);
+        self.forget_pubkey(device_id);
+    }
+
+    /// The number of tracked devices (for tests and metrics).
+    #[must_use]
+    pub fn device_count(&self) -> usize {
+        self.locations_of.len()
     }
 
     /// The tracked session of `pubkey` in `location_id` when `token_digest` is one of its
@@ -506,6 +585,10 @@ impl Store {
     }
 
     /// Records the evaluation of a full report. Returns the change of compliance, if any.
+    ///
+    /// The change is not committed yet: the caller enforces it and then calls
+    /// [`Self::commit_failure`] or [`Self::commit_restored`], or [`Self::enforcement_failed`]
+    /// when the enforcement did not complete (the change is then retried).
     pub fn apply_evaluation(
         &mut self,
         key: &Key,
@@ -520,28 +603,116 @@ impl Store {
         state.generation = generation;
         let deadline = (state.session_id.is_some() && !state.quarantined)
             .then(|| state.settings.deadline(now));
-        let previous = std::mem::replace(
-            &mut state.compliance,
-            if failures.is_empty() {
-                Compliance::Compliant
-            } else {
-                Compliance::Failing {
+        let compliant = state.compliance == Compliance::Compliant;
+        let transition = match (compliant, failures.is_empty()) {
+            (true, false) => {
+                let attempts = state.pending.as_ref().map_or(0, |pending| pending.attempts);
+                state.pending = Some(PendingEnforcement {
                     checks: failures.to_vec(),
                     reports_stopped: false,
+                    log: true,
+                    attempts,
+                });
+                Some(Transition::Failed {
+                    checks: failures.to_vec(),
+                    reports_stopped: false,
+                })
+            }
+            (true, true) => {
+                // Complies again before a pending failure was enforced: nothing to enforce.
+                state.pending = None;
+                None
+            }
+            (false, false) => {
+                let previous = match &state.compliance {
+                    Compliance::Failing { checks, .. } => checks.as_slice(),
+                    Compliance::Compliant => &[],
+                };
+                // Still failing, but now with a stricter action (a forbidden process started
+                // on an `alert` location): enforce it as a new failure.
+                let action = state.settings.action;
+                if enforced_action(action, failures) > enforced_action(action, previous)
+                    && state.session_id.is_some()
+                    && !state.quarantined
+                {
+                    let attempts = state.pending.as_ref().map_or(0, |pending| pending.attempts);
+                    state.pending = Some(PendingEnforcement {
+                        checks: failures.to_vec(),
+                        reports_stopped: false,
+                        log: true,
+                        attempts,
+                    });
+                    self.set_deadline(*key, deadline);
+                    return Some(Transition::Failed {
+                        checks: failures.to_vec(),
+                        reports_stopped: false,
+                    });
                 }
-            },
-        );
-        let was_quarantined = state.quarantined;
-        let transition = match (&previous, failures.is_empty()) {
-            (Compliance::Compliant, false) => Some(Transition::Failed {
-                checks: failures.to_vec(),
-                reports_stopped: false,
+                if let Some(pending) = &mut state.pending {
+                    pending.checks = failures.to_vec();
+                }
+                state.compliance = Compliance::Failing {
+                    checks: failures.to_vec(),
+                    reports_stopped: false,
+                };
+                None
+            }
+            (false, true) => Some(Transition::Restored {
+                was_quarantined: state.quarantined,
             }),
-            (Compliance::Failing { .. }, true) => Some(Transition::Restored { was_quarantined }),
-            _ => None,
         };
         self.set_deadline(*key, deadline);
         transition
+    }
+
+    /// The failure was enforced: the session is failing now, and gone (or quarantined) when the
+    /// action ended it.
+    pub fn commit_failure(&mut self, key: &Key, session_ended: bool, quarantined: bool) {
+        if let Some(state) = self.sessions.get_mut(key) {
+            let pending = state.pending.take();
+            state.compliance = match pending {
+                Some(pending) => Compliance::Failing {
+                    checks: pending.checks,
+                    reports_stopped: pending.reports_stopped,
+                },
+                // Complied again meanwhile; a quarantine still needs a compliant report.
+                None if quarantined => Compliance::Failing {
+                    checks: vec![xguard_proto::POSTURE_QUARANTINED_REASON.to_owned()],
+                    reports_stopped: false,
+                },
+                None => state.compliance.clone(),
+            };
+        }
+        if quarantined {
+            self.set_quarantined(key, true);
+        } else if session_ended {
+            self.remove(key);
+        }
+    }
+
+    /// The device complies again and its quarantine (if any) was lifted.
+    pub fn commit_restored(&mut self, key: &Key, session_ended: bool) {
+        if let Some(state) = self.sessions.get_mut(key) {
+            state.compliance = Compliance::Compliant;
+            state.pending = None;
+        }
+        if session_ended {
+            self.remove(key);
+        }
+    }
+
+    /// The enforcement of a change did not complete. The next report must carry full facts
+    /// (so the change is evaluated and enforced again); a pending failure is also retried from
+    /// the deadline set after [`retry_delay`]. Returns that delay.
+    pub fn enforcement_failed(&mut self, key: &Key, now: Instant) -> Option<Duration> {
+        let state = self.sessions.get_mut(key)?;
+        state.digest = None;
+        state.session_id?;
+        let pending = state.pending.as_mut()?;
+        pending.attempts = pending.attempts.saturating_add(1);
+        let delay = retry_delay(pending.attempts);
+        self.set_deadline(*key, Some(now + delay));
+        Some(delay)
     }
 
     /// Marks the device quarantined (no deadline: it is not connected any more).
@@ -550,6 +721,7 @@ impl Store {
             state.quarantined = quarantined;
             if quarantined {
                 state.session_id = None;
+                state.pending = None;
             }
         }
         if quarantined {
@@ -557,7 +729,10 @@ impl Store {
         }
     }
 
-    /// Takes the sessions whose deadline passed and marks them as having stopped reporting.
+    /// Takes the sessions whose deadline passed: a session with a failure whose enforcement did
+    /// not complete is retried; any other session stopped reporting. Nothing is committed here:
+    /// the caller enforces and then calls [`Self::commit_failure`] or
+    /// [`Self::enforcement_failed`].
     pub fn expire(&mut self, now: Instant) -> Vec<Expired> {
         let mut expired = Vec::new();
         while let Some(&(at, key)) = self.deadlines.first() {
@@ -569,18 +744,43 @@ impl Store {
                 continue;
             };
             state.deadline = None;
-            let transition = state.compliance == Compliance::Compliant;
-            state.compliance = Compliance::Failing {
-                checks: vec![REPORTS_STOPPED.to_owned()],
-                reports_stopped: true,
-            };
             // The next report must re-evaluate full facts.
             state.digest = None;
+            if state.pending.is_none() {
+                let (checks, log) = match &state.compliance {
+                    Compliance::Compliant => (vec![REPORTS_STOPPED.to_owned()], true),
+                    // Already failing and only alerting: nothing new to do.
+                    Compliance::Failing { checks, .. }
+                        if enforced_action(state.settings.action, checks)
+                            == PostureAction::Alert =>
+                    {
+                        continue;
+                    }
+                    // Already failing (and logged): apply the action again, keeping the
+                    // checks that decide it.
+                    Compliance::Failing { checks, .. } => {
+                        let mut checks = checks.clone();
+                        if !checks.iter().any(|check| check == REPORTS_STOPPED) {
+                            checks.push(REPORTS_STOPPED.to_owned());
+                        }
+                        (checks, false)
+                    }
+                };
+                state.pending = Some(PendingEnforcement {
+                    checks,
+                    reports_stopped: true,
+                    log,
+                    attempts: 0,
+                });
+            }
+            let pending = state.pending.as_ref().expect("set above");
             expired.push(Expired {
                 key,
                 session_id: state.session_id,
                 action: state.settings.action,
-                transition,
+                checks: pending.checks.clone(),
+                reports_stopped: pending.reports_stopped,
+                transition: pending.log,
             });
         }
         expired
@@ -637,6 +837,38 @@ impl Store {
             .collect();
         for key in stale {
             self.remove(&key);
+        }
+        // Failing sessions whose enforcement did not complete: retry now. A failing session
+        // that is still connected although its action ends sessions (the enforcement failed,
+        // or the action became stricter than `alert`) is enforced too.
+        let mut retry = Vec::new();
+        for key in &seen {
+            let Some(state) = self.sessions.get_mut(key) else {
+                continue;
+            };
+            if state.quarantined || state.session_id.is_none() {
+                continue;
+            }
+            if state.pending.is_none()
+                && let Compliance::Failing {
+                    checks,
+                    reports_stopped,
+                } = &state.compliance
+                && enforced_action(state.settings.action, checks) != PostureAction::Alert
+            {
+                state.pending = Some(PendingEnforcement {
+                    checks: checks.clone(),
+                    reports_stopped: *reports_stopped,
+                    log: false,
+                    attempts: 0,
+                });
+                retry.push(*key);
+            } else if state.pending.is_some() && state.deadline.is_none() {
+                retry.push(*key);
+            }
+        }
+        for key in retry {
+            self.set_deadline(key, Some(now));
         }
     }
 }

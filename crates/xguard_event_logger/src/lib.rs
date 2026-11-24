@@ -18,6 +18,7 @@ use xguard_core::{
             DeviceHardwareKeyRevokedMetadata, DeviceHardwareKeySignatureFailedMetadata,
             DeviceMetadata, DeviceModifiedMetadata,
             DevicePostureCheckMetadata, DevicePostureComplianceMetadata,
+            DevicePostureForbiddenProcessMetadata,
             DevicePostureDuplicatedMetadata, DevicePostureLocationsMetadata, DevicePostureMetadata,
             DevicePostureModifiedMetadata, DevicePostureQuarantineMetadata,
             DirectorySyncStartedMetadata, DirectorySyncTestedMetadata,
@@ -190,6 +191,7 @@ fn bidi_event_module(event_type: &EventType) -> ActivityLogModule {
         | EventType::DevicePostureCheckFailed
         | EventType::DevicePostureComplianceLost
         | EventType::DevicePostureComplianceRestored
+        | EventType::DevicePostureForbiddenProcessDisconnect
         | EventType::DeviceHardwareKeyRegistered
         | EventType::DeviceHardwareKeySignatureFailed => ActivityLogModule::Posture,
         _ => ActivityLogModule::Vpn,
@@ -943,6 +945,17 @@ fn map_to_activity_log_event(message: EventLoggerMessage) -> ActivityLogEvent<No
                          {location} again"
                     )
                 }),
+                DesktopClientMfaEvent::PostureForbiddenProcessDisconnect {
+                    device,
+                    location,
+                    processes,
+                    ..
+                } => Some(format!(
+                    "Disconnected device {device} from location {location} because a forbidden \
+                     process runs (always at least a disconnect, although the policies only \
+                     alert): {}",
+                    processes.join("; ")
+                )),
                 DesktopClientMfaEvent::HardwareKeyRegistered {
                     device,
                     fingerprint,
@@ -1131,6 +1144,24 @@ fn map_to_activity_log_event(message: EventLoggerMessage) -> ActivityLogEvent<No
                         reports_stopped: false,
                         quarantine_lifted,
                         facts: None,
+                        hardware_key_fingerprint,
+                    })
+                    .ok(),
+                ),
+                DesktopClientMfaEvent::PostureForbiddenProcessDisconnect {
+                    device,
+                    location,
+                    processes,
+                    configured_action,
+                    hardware_key_fingerprint,
+                } => (
+                    EventType::DevicePostureForbiddenProcessDisconnect,
+                    serde_json::to_value(DevicePostureForbiddenProcessMetadata {
+                        location,
+                        device,
+                        processes,
+                        configured_action,
+                        action: xguard_common::db::models::device_posture::PostureAction::Disconnect,
                         hardware_key_fingerprint,
                     })
                     .ok(),

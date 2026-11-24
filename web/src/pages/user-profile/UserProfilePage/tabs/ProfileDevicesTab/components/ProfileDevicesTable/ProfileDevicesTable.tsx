@@ -21,6 +21,7 @@ import { useApp } from '../../../../../../../shared/hooks/useApp';
 import { useAuth } from '../../../../../../../shared/hooks/useAuth';
 import { getClientSettingsQueryOptions } from '../../../../../../../shared/query';
 import { displayDate } from '../../../../../../../shared/utils/displayDate';
+import { hardwareKeyBackingLabel } from '../../../../../../../shared/utils/hardwareKey';
 import { Badge } from '../../../../../../../shared/xguard-ui/components/Badge/Badge';
 import { Button } from '../../../../../../../shared/xguard-ui/components/Button/Button';
 import type { ButtonProps } from '../../../../../../../shared/xguard-ui/components/Button/types';
@@ -303,6 +304,7 @@ const DevicesTable = ({ rowData }: { rowData: RowData[] }) => {
                   />
                 </TooltipTrigger>
                 <TooltipContent>
+                  <p>{hardwareKeyBackingLabel(info.row.original.hardware_key)}</p>
                   <p>{info.row.original.hardware_key.fingerprint}</p>
                 </TooltipContent>
               </TooltipProvider>

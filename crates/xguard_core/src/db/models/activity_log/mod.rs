@@ -171,6 +171,7 @@ pub enum EventType {
     DevicePostureCheckFailed,
     DevicePostureComplianceLost,
     DevicePostureComplianceRestored,
+    DevicePostureForbiddenProcessDisconnect,
     DevicePostureQuarantineReleased,
     DeviceHardwareKeyRegistered,
     DeviceHardwareKeySignatureFailed,

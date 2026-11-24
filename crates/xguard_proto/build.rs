@@ -21,10 +21,13 @@ fn main() -> Result<(), Box<dyn Error>> {
             "NewDevice",
             "PasswordResetRequest",
             "PostureChallengeRequest",
+            "PostureConnectRequest",
             "PostureReportRequest",
             // Polling tokens.
             "DeviceSignChallengeRequest",
             "DeviceKeyRotateRequest",
+            "DeviceKeyChallengeRequest",
+            "DeviceKeyRegisterRequest",
         ])
         .protoc_arg("--experimental_allow_proto3_optional")
         .compile_protos(

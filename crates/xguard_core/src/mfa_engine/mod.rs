@@ -158,6 +158,7 @@ enum CompleteFlowOutcome {
         gateway_command: Option<Box<GatewayCommand>>,
         events: Vec<BidiStreamEvent>,
     },
+    DeviceRejected,
 }
 
 pub(in crate::mfa_engine) struct LoadedFinishContext {
@@ -431,6 +432,7 @@ impl MfaEngine {
                 }
                 Err(FinishCoreError::PostureRejected(failed_checks))
             }
+            CompleteFlowOutcome::DeviceRejected => Err(FinishCoreError::Unauthorized),
         }
     }
 
@@ -445,6 +447,34 @@ impl MfaEngine {
         ctx: &MfaSessionContext,
         context: BidiRequestContext,
     ) -> Result<CompleteFlowOutcome, FinishCoreError> {
+        let device_configured = Device::find_by_id(&mut *transaction, ctx.device.id)
+            .await
+            .map_err(|err| {
+                error!("Failed to reload device {} on MFA completion: {err}", ctx.device);
+                FinishCoreError::Internal
+            })?
+            .is_some_and(|device| device.configured);
+        let hwkey = xguard_common::db::models::device_hardware_key::DeviceHardwareKey::find_by_device(
+            &mut *transaction,
+            ctx.device.id,
+        )
+        .await
+        .map_err(|err| {
+            error!("Failed to load hardware key for {}: {err}", ctx.device);
+            FinishCoreError::Internal
+        })?;
+        if !device_configured || hwkey.as_ref().is_some_and(|key| !key.is_active()) {
+            warn!(
+                "Refusing MFA completion for unconfigured or revoked device {} in {}",
+                ctx.device, ctx.location
+            );
+            session.delete(&mut *transaction).await.map_err(|err| {
+                error!("Failed to delete invalidated MFA session: {err}");
+                FinishCoreError::Internal
+            })?;
+            return Ok(CompleteFlowOutcome::DeviceRejected);
+        }
+
         let Ok(Some(network_device)) =
             WireguardNetworkDevice::find(&mut *transaction, ctx.device.id, ctx.location.id).await
         else {
@@ -487,15 +517,6 @@ impl MfaEngine {
                 })?;
                 (result, None, false)
             };
-        let hwkey = xguard_common::db::models::device_hardware_key::DeviceHardwareKey::find_by_device(
-            &mut *transaction,
-            ctx.device.id,
-        )
-        .await
-        .map_err(|err| {
-            error!("Failed to load hardware key for {}: {err}", ctx.device);
-            FinishCoreError::Internal
-        })?;
         let hwkey_fp = hwkey.filter(|k| k.is_active()).map(|k| k.fingerprint);
         let posture_event = match posture_result {
             crate::posture::PostureResult::Pass => emit_passed.then(|| BidiStreamEvent {

@@ -959,6 +959,7 @@ fn map_step_finish_core_error(error: FinishCoreError) -> StepFinishError {
         FinishCoreError::SessionNotFound => StepFinishError::SessionNotFound,
         FinishCoreError::UninitializedStep => StepFinishError::UninitializedStep,
         FinishCoreError::StaleAttempt => StepFinishError::StaleAttempt,
+        FinishCoreError::Unauthorized => StepFinishError::Unauthorized,
         FinishCoreError::PostureRejected(failed) => StepFinishError::PostureRejected(failed),
         FinishCoreError::ConnectionLimitReached(limit) => {
             StepFinishError::ConnectionLimitReached(limit)

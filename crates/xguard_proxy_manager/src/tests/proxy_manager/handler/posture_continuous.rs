@@ -41,7 +41,7 @@ use super::support::{
 };
 use crate::tests::common::HandlerTestContext;
 
-async fn attach_policy(pool: &PgPool, location_id: Id, action: PostureAction) {
+pub(super) async fn attach_policy(pool: &PgPool, location_id: Id, action: PostureAction) {
     let mut conn = pool.acquire().await.unwrap();
     let posture = DevicePosture {
         id: NoId,
@@ -76,7 +76,7 @@ async fn attach_policy(pool: &PgPool, location_id: Id, action: PostureAction) {
         .unwrap();
 }
 
-fn facts(disk_encrypted: bool) -> DevicePostureFacts {
+pub(super) fn facts(disk_encrypted: bool) -> DevicePostureFacts {
     DevicePostureFacts {
         os: PostureOs::Linux as i32,
         client_version: "2.4.0".into(),
@@ -88,17 +88,17 @@ fn facts(disk_encrypted: bool) -> DevicePostureFacts {
 }
 
 /// A connected device in a posture-checked location.
-struct Connected {
-    context: HandlerTestContext,
-    network: WireguardNetwork<Id>,
-    device: Device<Id>,
-    token: String,
+pub(super) struct Connected {
+    pub(super) context: HandlerTestContext,
+    pub(super) network: WireguardNetwork<Id>,
+    pub(super) device: Device<Id>,
+    pub(super) token: String,
     next_id: u64,
-    sequence: u64,
+    pub(super) sequence: u64,
 }
 
 impl Connected {
-    async fn new(options: PgConnectOptions, action: PostureAction) -> Self {
+    pub(super) async fn new(options: PgConnectOptions, action: PostureAction) -> Self {
         let mut context = HandlerTestContext::new(options).await;
         complete_proxy_handshake(&mut context).await;
         let network = create_network(&context.pool).await;
@@ -131,7 +131,7 @@ impl Connected {
         connected
     }
 
-    async fn send(&mut self, payload: core_request::Payload) -> CoreResponse {
+    pub(super) async fn send(&mut self, payload: core_request::Payload) -> CoreResponse {
         let id = self.next_id;
         self.next_id += 1;
         self.context.mock_proxy().send_request(CoreRequest {
@@ -144,7 +144,7 @@ impl Connected {
         response
     }
 
-    async fn posture_connect(&mut self, disk_encrypted: bool) -> CoreResponse {
+    pub(super) async fn posture_connect(&mut self, disk_encrypted: bool) -> CoreResponse {
         let payload = core_request::Payload::PostureConnect(PostureConnectRequest {
             location_id: self.network.id,
             pubkey: self.device.wireguard_pubkey.clone(),
@@ -155,7 +155,7 @@ impl Connected {
         self.send(payload).await
     }
 
-    async fn challenge_raw(&mut self, token: &str) -> CoreResponse {
+    pub(super) async fn challenge_raw(&mut self, token: &str) -> CoreResponse {
         let payload = core_request::Payload::PostureChallenge(PostureChallengeRequest {
             location_id: self.network.id,
             pubkey: self.device.wireguard_pubkey.clone(),
@@ -164,7 +164,7 @@ impl Connected {
         self.send(payload).await
     }
 
-    async fn challenge(&mut self) -> PostureChallenge {
+    pub(super) async fn challenge(&mut self) -> PostureChallenge {
         let token = self.token.clone();
         match self.challenge_raw(&token).await.payload {
             Some(core_response::Payload::PostureChallenge(challenge)) => challenge,
@@ -175,7 +175,7 @@ impl Connected {
         }
     }
 
-    async fn report_raw(
+    pub(super) async fn report_raw(
         &mut self,
         nonce: &str,
         sequence: u64,
@@ -197,7 +197,7 @@ impl Connected {
     }
 
     /// Sends a report with the next sequence number and expects an accepted response.
-    async fn report(
+    pub(super) async fn report(
         &mut self,
         nonce: &str,
         facts: Option<DevicePostureFacts>,
@@ -216,7 +216,7 @@ impl Connected {
         }
     }
 
-    fn drain_events(&mut self) -> Vec<DesktopClientMfaEvent> {
+    pub(super) fn drain_events(&mut self) -> Vec<DesktopClientMfaEvent> {
         let mut events = Vec::new();
         while let Ok(event) = self.context.bidi_events_rx.try_recv() {
             if let BidiStreamEventType::DesktopClientMfa(event) = event.event {
@@ -226,7 +226,7 @@ impl Connected {
         events
     }
 
-    fn compliance_events(&mut self) -> Vec<DesktopClientMfaEvent> {
+    pub(super) fn compliance_events(&mut self) -> Vec<DesktopClientMfaEvent> {
         self.drain_events()
             .into_iter()
             .filter(|event| {
@@ -239,7 +239,7 @@ impl Connected {
             .collect()
     }
 
-    async fn active_session(&self) -> Option<VpnClientSession<Id>> {
+    pub(super) async fn active_session(&self) -> Option<VpnClientSession<Id>> {
         VpnClientSession::try_get_active_session(
             &self.context.pool,
             self.network.id,
@@ -250,7 +250,7 @@ impl Connected {
     }
 }
 
-fn status(response: &PostureReportResponse) -> PostureReportStatus {
+pub(super) fn status(response: &PostureReportResponse) -> PostureReportStatus {
     PostureReportStatus::try_from(response.status).unwrap()
 }
 

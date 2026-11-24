@@ -2911,3 +2911,123 @@ async fn test_finish_step_rejects_method_not_in_current_step(
         super::multi_step::StepFinishError::StaleAttempt
     ));
 }
+
+#[sqlx::test]
+async fn test_complete_flow_refuses_unconfigured_or_revoked_device(
+    _: PgPoolOptions,
+    options: PgConnectOptions,
+) {
+    let pool = setup_pool(options).await;
+    initialize_current_settings(&pool)
+        .await
+        .expect("failed to init settings");
+    let location = create_mfa_location(&pool).await;
+    create_and_assign_flow(&pool, location.id, vec![vec![VpnClientMfaMethod::Totp]]).await;
+    let mut user = create_user(&pool).await;
+    setup_user_totp_and_email(&pool, &mut user).await;
+    let device = create_device(&pool, user.id).await;
+    attach_device_to_location(&pool, location.id, device.id).await;
+
+    let (flow_id, step_methods) = resolve_flow(&pool, location.id, user.id).await;
+    let (engine, _event_rx, mut gateway_rx) = make_engine(pool.clone());
+
+    let StartResult::Accepted(outcome) = engine
+        .start_multi_step(
+            &location,
+            &device,
+            &user,
+            flow_id,
+            step_methods.clone(),
+            vec![VpnClientMfaMethod::Totp],
+        )
+        .await
+        .expect("start should succeed")
+    else {
+        panic!("expected an accepted plan");
+    };
+
+    // Simulate a hardware-key revoke marking the device unconfigured mid-flow.
+    sqlx::query("UPDATE device SET configured = false WHERE id = $1")
+        .bind(device.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let err = engine
+        .finish_step(
+            outcome.token,
+            code_proof(outcome.step_attempt_id, totp_code(&user)),
+            test_ip(),
+        )
+        .await
+        .expect_err("completion must reject an unconfigured device");
+    assert!(matches!(err, super::multi_step::StepFinishError::Unauthorized));
+    assert_eq!(session_count(&pool, location.id, device.id).await, 0);
+    assert!(gateway_rx.try_recv().is_err());
+
+    let vpn_sessions =
+        VpnClientSession::get_all_active_device_sessions_in_location(&pool, location.id, device.id)
+            .await
+            .unwrap();
+    assert!(vpn_sessions.is_empty());
+
+    // Also verify the revoked-hardware-key check independently of `configured = false`.
+    let device_with_revoked_key = Device::new(
+        "mfa-revoked-key-device".to_owned(),
+        "mfa-revoked-key-pubkey".to_owned(),
+        user.id,
+        DeviceType::User,
+        None,
+        true,
+    )
+    .save(&pool)
+    .await
+    .unwrap();
+    attach_device_to_location(&pool, location.id, device_with_revoked_key.id).await;
+    assert!(
+        xguard_common::db::models::device_hardware_key::DeviceHardwareKey::insert_if_absent(
+            &pool,
+            device_with_revoked_key.id,
+            &[0x30u8; 91],
+            &"b".repeat(64),
+            xguard_common::db::models::device_hardware_key::HardwareKeyBacking::Tpm,
+            xguard_common::db::models::device_hardware_key::HardwareKeyAttestationStatus::Reported,
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+    );
+    xguard_common::db::models::device_hardware_key::DeviceHardwareKey::revoke(
+        &pool,
+        device_with_revoked_key.id,
+        user.id,
+    )
+    .await
+    .unwrap();
+
+    let StartResult::Accepted(outcome2) = engine
+        .start_multi_step(
+            &location,
+            &device_with_revoked_key,
+            &user,
+            flow_id,
+            step_methods.clone(),
+            vec![VpnClientMfaMethod::Totp],
+        )
+        .await
+        .expect("start should succeed")
+    else {
+        panic!("expected an accepted plan");
+    };
+    let err2 = engine
+        .finish_step(
+            outcome2.token,
+            code_proof(outcome2.step_attempt_id, totp_code(&user)),
+            test_ip(),
+        )
+        .await
+        .expect_err("completion must reject a device with a revoked hardware key");
+    assert!(matches!(err2, super::multi_step::StepFinishError::Unauthorized));
+    assert_eq!(session_count(&pool, location.id, device_with_revoked_key.id).await, 0);
+}

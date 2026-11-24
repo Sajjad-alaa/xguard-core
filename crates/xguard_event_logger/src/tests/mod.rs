@@ -1786,6 +1786,25 @@ fn bidi_event_cases() -> Vec<EventTestCase> {
             description_contains: Some("disconnected and quarantined): posture reports stopped"),
         },
         EventTestCase {
+            name: "PostureForbiddenProcessDisconnect",
+            message: bidi_msg(
+                BidiStreamEventType::DesktopClientMfa(Box::new(
+                    DesktopClientMfaEvent::PostureForbiddenProcessDisconnect {
+                        location: location.clone(),
+                        device: device.clone(),
+                        processes: vec!["ngrok (/usr/local/bin/ngrok)".into()],
+                        configured_action:
+                            xguard_common::db::models::device_posture::PostureAction::Alert,
+                        hardware_key_fingerprint: None,
+                    },
+                )),
+                Some(location.clone()),
+            ),
+            event_type: EventType::DevicePostureForbiddenProcessDisconnect,
+            module: ActivityLogModule::Posture,
+            description_contains: Some("forbidden process runs"),
+        },
+        EventTestCase {
             name: "PostureComplianceRestored",
             message: bidi_msg(
                 BidiStreamEventType::DesktopClientMfa(Box::new(

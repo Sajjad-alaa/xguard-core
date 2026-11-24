@@ -14,7 +14,7 @@
 
 use chrono::NaiveDate;
 use xguard_common::db::models::{
-    device_hardware_key::DeviceHardwareKey,
+    device_hardware_key::{DeviceHardwareKey, HardwareKeyAttestationStatus},
     device_posture::{DevicePostureOsRule, DevicePostureWithRules, OsType},
 };
 
@@ -35,7 +35,7 @@ pub mod reason {
     pub const DEBUGGER_ATTACHED: &str = "debugger_attached";
     /// IP forwarding is on (anti-bridge).
     pub const IP_FORWARDING: &str = "ip_forwarding";
-    /// Required hardware-backed device key missing or software-backed.
+    /// Required hardware-backed device key missing, too weak, or not attested as required.
     pub const HARDWARE_KEY: &str = "hardware_key";
     /// Any other failed check.
     pub const POSTURE_CHECK: &str = "posture_check";
@@ -46,6 +46,12 @@ pub const FORBIDDEN_PROCESS_PREFIX: &str = "forbidden process running: ";
 const CLIENT_MODIFIED_MESSAGE: &str =
     "the XGuard client was modified (its files do not match the release)";
 const DEBUGGER_MESSAGE: &str = "a debugger is attached to the XGuard client";
+/// Prefixes of the hardware-backed device key failures; [`failure_reason_code`] relies on them.
+const HARDWARE_KEY_REQUIRED_PREFIX: &str = "a hardware-backed device key ";
+const HARDWARE_KEY_BACKING_PREFIX: &str = "device key backing ";
+const HARDWARE_KEY_ATTESTATION_PREFIX: &str = "the device key attestation ";
+/// Added to a key backing that no platform attestation proved.
+const REPORTED_NOT_VERIFIED: &str = ", reported by the client, not verified";
 const IP_FORWARDING_MESSAGE: &str =
     "IP forwarding is enabled on this device (it could route other networks into the VPN)";
 
@@ -60,8 +66,9 @@ pub fn failure_reason_code(failure: &str) -> &'static str {
         reason::DEBUGGER_ATTACHED
     } else if failure == IP_FORWARDING_MESSAGE {
         reason::IP_FORWARDING
-    } else if failure.contains("hardware-backed device key")
-        || failure.contains("software keys are not allowed")
+    } else if failure.starts_with(HARDWARE_KEY_REQUIRED_PREFIX)
+        || failure.starts_with(HARDWARE_KEY_BACKING_PREFIX)
+        || failure.starts_with(HARDWARE_KEY_ATTESTATION_PREFIX)
     {
         reason::HARDWARE_KEY
     } else {
@@ -109,10 +116,16 @@ impl PostureResult {
     /// Whether a process on the forbidden-process watchlist is running.
     #[must_use]
     pub fn has_forbidden_process(&self) -> bool {
-        self.failures()
-            .iter()
-            .any(|failure| failure.starts_with(FORBIDDEN_PROCESS_PREFIX))
+        has_forbidden_process(self.failures())
     }
+}
+
+/// Whether any of `failures` is a running forbidden process.
+#[must_use]
+pub fn has_forbidden_process(failures: &[String]) -> bool {
+    failures
+        .iter()
+        .any(|failure| failure_reason_code(failure) == reason::FORBIDDEN_PROCESS)
 }
 
 /// Evaluates `facts` against all `policies`. `today` is used for patch-level ages.
@@ -615,18 +628,54 @@ fn evaluate_rule(
         Missing::Unknown,
         failures,
     );
-    if let Some(min_backing) = rule.hardware_key_min_backing {
-        match hardware_key.filter(|k| k.is_active()) {
-            None => failures.push(format!(
-                "a hardware-backed device key ({}) is required",
-                min_backing.display_name()
-            )),
-            Some(key) if !key.backing.satisfies(min_backing) => failures.push(format!(
-                "device key backing ({}) does not meet the required {} (software keys are not allowed)",
-                key.backing.display_name(),
-                min_backing.display_name()
-            )),
-            Some(_) => {}
-        }
+    evaluate_hardware_key(rule, hardware_key, failures);
+}
+
+/// The hardware-backed device key check. The backing is what the client claimed when it
+/// registered the key; only a verified platform attestation proves it, so every message says
+/// when the backing was only reported.
+fn evaluate_hardware_key(
+    rule: &DevicePostureOsRule,
+    hardware_key: Option<&DeviceHardwareKey>,
+    failures: &mut Vec<String>,
+) {
+    let Some(min_backing) = rule.hardware_key_min_backing else {
+        return;
+    };
+    let Some(key) = hardware_key.filter(|key| key.is_active()) else {
+        failures.push(format!(
+            "{HARDWARE_KEY_REQUIRED_PREFIX}({}) is required",
+            min_backing.display_name()
+        ));
+        return;
+    };
+    let verified = key.attestation_status == HardwareKeyAttestationStatus::Verified;
+    if !key.backing.satisfies(min_backing) {
+        failures.push(format!(
+            "{HARDWARE_KEY_BACKING_PREFIX}({}{}) does not meet the required {} (software keys \
+             are not allowed)",
+            key.backing.display_name(),
+            if verified {
+                ", verified"
+            } else {
+                REPORTED_NOT_VERIFIED
+            },
+            min_backing.display_name()
+        ));
+        return;
+    }
+    if required(rule.hardware_key_attestation_required) && !verified {
+        failures.push(match key.attestation_status {
+            HardwareKeyAttestationStatus::Failed => format!(
+                "{HARDWARE_KEY_ATTESTATION_PREFIX}failed verification or was revoked, so its \
+                 {} backing is not proven",
+                key.backing.display_name()
+            ),
+            _ => format!(
+                "{HARDWARE_KEY_ATTESTATION_PREFIX}is not verified: its {} backing is only \
+                 reported by the client (a verified platform attestation is required)",
+                key.backing.display_name()
+            ),
+        });
     }
 }

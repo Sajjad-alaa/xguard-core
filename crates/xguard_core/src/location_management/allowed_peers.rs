@@ -478,4 +478,83 @@ mod test {
             ]
         );
     }
+
+    #[sqlx::test]
+    async fn test_get_location_allowed_peers_excludes_unconfigured_revoked_devices(
+        _: PgPoolOptions,
+        options: PgConnectOptions,
+    ) {
+        let pool = setup_pool(options).await;
+        let mut conn = pool.acquire().await.unwrap();
+        let user = User::new(
+            "revoked-peer",
+            Some("password123"),
+            "Revoked",
+            "Peer",
+            "revoked-peer@example.com",
+            None,
+        )
+        .save(&mut *conn)
+        .await
+        .unwrap();
+        let device = Device::new(
+            "revoked-dev".to_owned(),
+            "pubkey-revoked".to_owned(),
+            user.id,
+            DeviceType::User,
+            None,
+            false,
+        )
+        .save(&mut *conn)
+        .await
+        .unwrap();
+
+        let mut plain_network = WireguardNetwork::default()
+            .try_set_address("10.6.2.1/24")
+            .unwrap();
+        plain_network.name = "plain-revoked-check".to_owned();
+        plain_network.service_location_mode = ServiceLocationMode::Disabled;
+        plain_network.mfa_enabled = false;
+        let plain_network = plain_network.save(&mut *conn).await.unwrap();
+        WireguardNetworkDevice::new(
+            plain_network.id,
+            device.id,
+            vec![IpAddr::from_str("10.6.2.2").unwrap()],
+        )
+        .insert(&mut *conn)
+        .await
+        .unwrap();
+
+        let mut mfa_network = WireguardNetwork::default()
+            .try_set_address("10.6.3.1/24")
+            .unwrap();
+        mfa_network.name = "mfa-revoked-check".to_owned();
+        mfa_network.service_location_mode = ServiceLocationMode::Disabled;
+        mfa_network.mfa_enabled = true;
+        let mfa_network = mfa_network.save(&mut *conn).await.unwrap();
+        WireguardNetworkDevice::new(
+            mfa_network.id,
+            device.id,
+            vec![IpAddr::from_str("10.6.3.2").unwrap()],
+        )
+        .insert(&mut *conn)
+        .await
+        .unwrap();
+        let mut session = VpnClientSession::new(mfa_network.id, user.id, device.id, None, false);
+        session.preshared_key = Some("stale-psk".to_owned().into());
+        session.save(&mut *conn).await.unwrap();
+
+        assert!(
+            get_location_allowed_peers(&plain_network, &mut conn)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            get_location_allowed_peers(&mfa_network, &mut conn)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
 }
