@@ -3,9 +3,11 @@ import { m } from '../../../../paraglide/messages';
 import type {
   ApiDevicePosture,
   ApiDevicePostureOsRule,
+  CustomCheckGroup,
   DevicePostureVersionCatalog,
   DevicePostureVersionOption,
   EditDevicePostureRequest,
+  EdrMatchMode,
 } from '../../../../shared/api/types';
 import { nameValidator } from '../../../../shared/validators';
 import {
@@ -24,6 +26,7 @@ import {
   continuousFromPosture,
   continuousSchema,
 } from './continuous';
+import { sanitizeCustomCheckGroups, validateCustomCheckGroups } from './customChecks';
 
 /** A dotted version: 1 to 4 numbers, e.g. `14.5` or `10.0.22631`. */
 export const DOTTED_VERSION = /^\d{1,5}(\.\d{1,5}){0,3}$/;
@@ -105,6 +108,10 @@ export const canonicalThumbprint = (value: string): string | null => {
 const DESKTOP_SYSTEMS = ['windows', 'macos', 'linux'] as const;
 type DesktopSystem = (typeof DESKTOP_SYSTEMS)[number];
 
+const edrMatchMode = z.enum(['all', 'any', 'any_catalog']);
+const customCheckGroupsSchema = z.array(z.custom<CustomCheckGroup>());
+const CUSTOM_CHECK_SYSTEMS = ['windows', 'macos', 'linux', 'android'] as const;
+
 export const formSchema = z
   .object({
     name: z.string().trim().min(1, m.form_error_required()).max(64).pipe(nameValidator),
@@ -122,10 +129,15 @@ export const formSchema = z
     windows_firewall: z.boolean(),
     windows_screen_lock: z.boolean(),
     windows_antivirus: z.boolean(),
+    windows_security_center_required: z.boolean(),
+    windows_defender_realtime_required: z.boolean(),
+    windows_defender_signature_max_age: customAge,
     windows_domain: z.boolean(),
     windows_update_age_choice: choice,
     windows_update_age: customAge,
     windows_edr: z.set(z.string()),
+    windows_edr_match_mode: edrMatchMode,
+    windows_custom_checks: customCheckGroupsSchema,
     windows_root_ca: z.boolean(),
     windows_mdm: z.boolean(),
     windows_mdm_host: customText,
@@ -147,6 +159,8 @@ export const formSchema = z
     macos_update_age_choice: choice,
     macos_update_age: customAge,
     macos_edr: z.set(z.string()),
+    macos_edr_match_mode: edrMatchMode,
+    macos_custom_checks: customCheckGroupsSchema,
     macos_root_ca: z.boolean(),
     macos_mdm: z.boolean(),
     macos_mdm_host: customText,
@@ -167,6 +181,8 @@ export const formSchema = z
     linux_update_age_choice: choice,
     linux_update_age: customAge,
     linux_edr: z.set(z.string()),
+    linux_edr_match_mode: edrMatchMode,
+    linux_custom_checks: customCheckGroupsSchema,
     linux_root_ca: z.boolean(),
     linux_mdm: z.boolean(),
     linux_mdm_host: customText,
@@ -194,6 +210,7 @@ export const formSchema = z
     android_patch_age: customAge,
     android_mdm: z.boolean(),
     android_developer_off: z.boolean(),
+    android_custom_checks: customCheckGroupsSchema,
     android_hardware_key: choice,
     android_hardware_key_attested: z.boolean(),
     watchlist_enabled: z.boolean(),
@@ -298,6 +315,27 @@ export const formSchema = z
         });
       }
     }
+    if (values.windows && values.windows_defender_signature_max_age !== null) {
+      const days = values.windows_defender_signature_max_age;
+      if (!Number.isInteger(days) || days < 0 || days > MAX_AGE_DAYS) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['windows_defender_signature_max_age'],
+          message: m.posture_checks_form_error_defender_sig_age(),
+        });
+      }
+    }
+    for (const os of CUSTOM_CHECK_SYSTEMS) {
+      if (!values[os]) continue;
+      const err = validateCustomCheckGroups(values[`${os}_custom_checks`], os);
+      if (err) {
+        ctx.addIssue({
+          code: 'custom',
+          path: [`${os}_custom_checks`],
+          message: err,
+        });
+      }
+    }
   });
 
 export type FormFields = z.infer<typeof formSchema>;
@@ -318,10 +356,15 @@ export const emptyForm = (): FormFields => ({
   windows_firewall: false,
   windows_screen_lock: false,
   windows_antivirus: false,
+  windows_security_center_required: false,
+  windows_defender_realtime_required: false,
+  windows_defender_signature_max_age: null,
   windows_domain: false,
   windows_update_age_choice: CHOICE_ANY,
   windows_update_age: null,
   windows_edr: new Set<string>(),
+  windows_edr_match_mode: 'all',
+  windows_custom_checks: [],
   windows_root_ca: false,
   windows_mdm: false,
   windows_mdm_host: null,
@@ -343,6 +386,8 @@ export const emptyForm = (): FormFields => ({
   macos_update_age_choice: CHOICE_ANY,
   macos_update_age: null,
   macos_edr: new Set<string>(),
+  macos_edr_match_mode: 'all',
+  macos_custom_checks: [],
   macos_root_ca: false,
   macos_mdm: false,
   macos_mdm_host: null,
@@ -363,6 +408,8 @@ export const emptyForm = (): FormFields => ({
   linux_update_age_choice: CHOICE_ANY,
   linux_update_age: null,
   linux_edr: new Set<string>(),
+  linux_edr_match_mode: 'all',
+  linux_custom_checks: [],
   linux_root_ca: false,
   linux_mdm: false,
   linux_mdm_host: null,
@@ -390,6 +437,7 @@ export const emptyForm = (): FormFields => ({
   android_patch_age: null,
   android_mdm: false,
   android_developer_off: false,
+  android_custom_checks: [],
   android_hardware_key: HWKEY_OFF,
   android_hardware_key_attested: false,
   watchlist_enabled: false,
@@ -406,6 +454,8 @@ const setDesktopProbes = (
   os: DesktopSystem,
   rule: {
     required_edr_agents?: string[] | null;
+    edr_match_mode?: EdrMatchMode | null;
+    custom_check_groups?: CustomCheckGroup[] | null;
     trust_anchor_required?: boolean | null;
     mdm_enrolled_required?: boolean | null;
     mdm_server_host?: string | null;
@@ -416,6 +466,11 @@ const setDesktopProbes = (
   },
 ) => {
   form[`${os}_edr`] = new Set(rule.required_edr_agents ?? []);
+  form[`${os}_edr_match_mode`] = rule.edr_match_mode ?? 'all';
+  form[`${os}_custom_checks`] = (rule.custom_check_groups ?? []).map((group) => ({
+    ...group,
+    conditions: [...group.conditions],
+  }));
   form[`${os}_root_ca`] = rule.trust_anchor_required === true;
   form[`${os}_mdm`] = rule.mdm_enrolled_required === true;
   form[`${os}_mdm_host`] = rule.mdm_server_host ?? null;
@@ -491,6 +546,12 @@ export const postureToForm = (
         form.windows_firewall = rule.firewall_required === true;
         form.windows_screen_lock = rule.screen_lock_required === true;
         form.windows_antivirus = rule.antivirus_required === true;
+        form.windows_security_center_required =
+          rule.windows_security_center_required === true;
+        form.windows_defender_realtime_required =
+          rule.defender_realtime_required === true;
+        form.windows_defender_signature_max_age =
+          rule.defender_signature_max_age_days ?? null;
         form.windows_domain = rule.ad_domain_joined_required === true;
         setAge(form, 'windows_update_age', rule.windows_security_update_max_age);
         form.windows_hardware_key = toHardwareKeyChoice(rule.hardware_key_min_backing);
@@ -545,6 +606,10 @@ export const postureToForm = (
         setAge(form, 'android_patch_age', rule.android_security_patch_level_max_age);
         form.android_mdm = rule.mdm_enrolled_required === true;
         form.android_developer_off = rule.developer_mode_disabled_required === true;
+        form.android_custom_checks = (rule.custom_check_groups ?? []).map((group) => ({
+          ...group,
+          conditions: [...group.conditions],
+        }));
         form.android_hardware_key = toHardwareKeyChoice(rule.hardware_key_min_backing);
         form.android_hardware_key_attested =
           rule.hardware_key_attestation_required === true;
@@ -574,10 +639,14 @@ const age = (values: FormFields, field: AgeField) =>
  */
 const desktopProbes = (values: FormFields, os: DesktopSystem) => {
   const agents = [...values[`${os}_edr`]].sort();
+  const mode = values[`${os}_edr_match_mode`];
+  const customChecks = sanitizeCustomCheckGroups(values[`${os}_custom_checks`], os);
   const host = values[`${os}_mdm`] ? text(values[`${os}_mdm_host`]) : null;
   const domain = values[`${os}_domain`] ? text(values[`${os}_domain_name`]) : null;
   return {
     ...(agents.length > 0 && { required_edr_agents: agents }),
+    ...(mode !== 'all' && { edr_match_mode: mode }),
+    ...(customChecks.length > 0 && { custom_check_groups: customChecks }),
     ...(values[`${os}_root_ca`] && { trust_anchor_required: true }),
     ...(values[`${os}_mdm`] && { mdm_enrolled_required: true }),
     ...(host !== null && { mdm_server_host: host }),
@@ -619,6 +688,15 @@ export const formToRequest = (values: FormFields): EditDevicePostureRequest => {
       firewall_required: flag(values.windows_firewall),
       screen_lock_required: flag(values.windows_screen_lock),
       antivirus_required: flag(values.windows_antivirus),
+      ...(values.windows_security_center_required && {
+        windows_security_center_required: true,
+      }),
+      ...(values.windows_defender_realtime_required && {
+        defender_realtime_required: true,
+      }),
+      ...(values.windows_defender_signature_max_age !== null && {
+        defender_signature_max_age_days: values.windows_defender_signature_max_age,
+      }),
       ad_domain_joined_required: flag(values.windows_domain),
       windows_security_update_max_age: age(values, 'windows_update_age'),
       ...hwKeyRule(values.windows_hardware_key, values.windows_hardware_key_attested),
@@ -665,6 +743,10 @@ export const formToRequest = (values: FormFields): EditDevicePostureRequest => {
     });
   }
   if (values.android) {
+    const androidCustomChecks = sanitizeCustomCheckGroups(
+      values.android_custom_checks,
+      'android',
+    );
     os_rules.push({
       os_type: 'android',
       min_os_version: version(values, 'android_version'),
@@ -674,6 +756,7 @@ export const formToRequest = (values: FormFields): EditDevicePostureRequest => {
       disk_encryption_required: flag(values.android_disk_encryption),
       ...(values.android_mdm && { mdm_enrolled_required: true }),
       ...(values.android_developer_off && { developer_mode_disabled_required: true }),
+      ...(androidCustomChecks.length > 0 && { custom_check_groups: androidCustomChecks }),
       ...hwKeyRule(values.android_hardware_key, values.android_hardware_key_attested),
     });
   }

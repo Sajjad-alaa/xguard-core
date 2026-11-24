@@ -327,17 +327,12 @@ pub fn to_wire_device_config(
     })
 }
 
-/// The posture probe inputs sent to the client, `None` when the location's policies have no
-/// watchlist and no root CA thumbprints.
+/// The posture probe inputs sent to the client, `None` when nothing in the location's policies
+/// needs probing.
 fn posture_probe_config(
     lists: &xguard_common::db::models::device_posture::PostureProbeLists,
 ) -> Option<xguard_proto::client_types::PostureProbeConfig> {
-    (!lists.forbidden_processes.is_empty() || !lists.trusted_root_sha256.is_empty()).then(|| {
-        xguard_proto::client_types::PostureProbeConfig {
-            forbidden_processes: lists.forbidden_processes.clone(),
-            trusted_root_sha256: lists.trusted_root_sha256.clone(),
-        }
-    })
+    crate::posture::custom_checks::build_probe_config(lists)
 }
 
 /// Parses `DeviceInfo` returning client IP address and user agent.

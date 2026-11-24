@@ -1197,10 +1197,54 @@ export type ClientSettings = SettingsEnterprise;
 /** A partial update; `group_client_traffic_policies` replaces every group override. */
 export type ClientSettingsPatch = Partial<ClientSettings>;
 
-/** Enterprise probe settings of a Windows, macOS or Linux rule (facts revision 3). */
+/** How required AV/EDR agents in an OS rule are matched against reported agents. */
+export type EdrMatchMode = 'all' | 'any' | 'any_catalog';
+
+/** Admin-defined custom posture condition kind (`facts_revision >= 4`). */
+export type CustomCheckKind =
+  | 'process'
+  | 'file_exists'
+  | 'file_hash'
+  | 'file_version'
+  | 'registry'
+  | 'service'
+  | 'application'
+  | 'config_profile';
+
+export type CustomCheckExpect = 'present' | 'absent';
+export type GroupLogic = 'all' | 'any';
+export type RegistryOperator = 'exists' | 'equals' | 'contains' | 'at_least';
+export type ServiceState = 'installed' | 'running';
+
+export interface CustomCheckCondition {
+  id?: string;
+  kind: CustomCheckKind;
+  expect?: CustomCheckExpect;
+  label?: string | null;
+  name?: string | null;
+  path?: string | null;
+  signer?: string | null;
+  sha256?: string | null;
+  min_version?: string | null;
+  registry_value_name?: string | null;
+  registry_op?: RegistryOperator | null;
+  registry_expected?: string | null;
+  service_state?: ServiceState | null;
+  profile_id?: string | null;
+}
+
+export interface CustomCheckGroup {
+  id: string;
+  logic: GroupLogic;
+  conditions: CustomCheckCondition[];
+}
+
+/** Enterprise probe settings of a Windows, macOS or Linux rule (facts revision 3+). */
 export interface DesktopProbeRule {
   /** Named EDR agents (IDs from the catalog) that must run, signed by their vendor. */
   required_edr_agents?: string[];
+  edr_match_mode?: EdrMatchMode;
+  custom_check_groups?: CustomCheckGroup[];
   trust_anchor_required?: boolean | null;
   mdm_enrolled_required?: boolean | null;
   /** Expected management server host; needs `mdm_enrolled_required`. */
@@ -1243,6 +1287,9 @@ export type ApiDevicePostureOsRule =
       antivirus_required: boolean | null;
       ad_domain_joined_required: boolean | null;
       windows_security_update_max_age: number | null;
+      windows_security_center_required?: boolean;
+      defender_realtime_required?: boolean;
+      defender_signature_max_age_days?: number | null;
       hardware_key_min_backing?: HardwareKeyBacking | null;
       hardware_key_attestation_required?: boolean | null;
     } & DesktopProbeRule)
@@ -1278,6 +1325,7 @@ export type ApiDevicePostureOsRule =
       disk_encryption_required?: boolean | null;
       /** Managed app configuration present. */
       mdm_enrolled_required?: boolean | null;
+      custom_check_groups?: CustomCheckGroup[];
       hardware_key_min_backing?: HardwareKeyBacking | null;
       hardware_key_attestation_required?: boolean | null;
     }
@@ -1292,6 +1340,7 @@ export type ApiDevicePostureOsRule =
       mdm_enrolled_required?: boolean | null;
       /** Developer options and USB debugging off. */
       developer_mode_disabled_required?: boolean | null;
+      custom_check_groups?: CustomCheckGroup[];
       hardware_key_min_backing?: HardwareKeyBacking | null;
       hardware_key_attestation_required?: boolean | null;
     };
@@ -1360,13 +1409,34 @@ export interface DevicePostureVersionCatalog {
 export interface DevicePostureEdrAgent {
   id: string;
   label: string;
+  vendor?: string;
+  category?: string;
   platforms: DevicePostureOsType[];
 }
 
 export interface DevicePostureProbeCatalog {
+  catalog_version?: string;
+  catalog_updated_notes?: string;
   edr_agents: DevicePostureEdrAgent[];
   default_forbidden_processes: string[];
   remote_access_tools: string[];
+}
+
+export type CustomCheckOutcome = 'true' | 'false' | 'unknown';
+
+export interface CustomCheckResultFact {
+  id: string;
+  outcome: CustomCheckOutcome;
+  matched_detail?: string | null;
+}
+
+export interface WindowsAvStatusFact {
+  product_name: string;
+  product_state?: number | null;
+  enabled: boolean;
+  definitions_up_to_date: boolean;
+  realtime_protection_enabled?: boolean | null;
+  signature_age_days?: number | null;
 }
 
 /** Facts a client reported about its device: an attestation, not proof. */
@@ -1406,6 +1476,11 @@ export interface DevicePostureFacts {
   domain_name?: string | null;
   developer_options_enabled?: boolean | null;
   adb_enabled?: boolean | null;
+  // Custom posture checks & AV/EDR catalog facts (facts revision 4).
+  custom_check_results?: CustomCheckResultFact[];
+  windows_av_products?: WindowsAvStatusFact[];
+  catalog_version?: string | null;
+  av_signature_age_days?: number | null;
 }
 
 export interface DevicePostureSnapshot {

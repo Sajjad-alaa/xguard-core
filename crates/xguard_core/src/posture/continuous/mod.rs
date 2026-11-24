@@ -120,7 +120,10 @@ fn action_to_proto(action: PostureAction) -> PostureEnforcementAction {
     }
 }
 
-fn challenge_to_proto(challenge: Challenge) -> PostureChallenge {
+fn challenge_to_proto(
+    challenge: Challenge,
+    probes: Option<xguard_proto::client_types::PostureProbeConfig>,
+) -> PostureChallenge {
     let secs = |duration: Duration| u32::try_from(duration.as_secs()).unwrap_or(u32::MAX);
     PostureChallenge {
         nonce: challenge.nonce,
@@ -130,6 +133,7 @@ fn challenge_to_proto(challenge: Challenge) -> PostureChallenge {
         full_report_required: challenge.full_report_required,
         expires_in_secs: secs(challenge.expires_in),
         last_sequence: challenge.last_sequence,
+        probes,
     }
 }
 
@@ -382,32 +386,43 @@ impl ContinuousPosture {
         let started = session.map_or(now, |session| {
             started_at(session.created_at, now, self.started)
         });
-        let mut store = self.store();
-        if !store.upsert(
-            key,
-            session_id,
-            Settings::from_db(&settings),
-            quarantined,
-            generation(),
-            started,
-            now,
-        ) {
-            error!("Continuous posture is tracking too many sessions; refusing {device}");
-            return Err(Status::resource_exhausted("too many monitored sessions"));
-        }
-        store.set_credentials(key, &request.pubkey, tokens);
-        store.set_hardware_key(&key, active_hwkey);
-        if !cached {
-            self.take_rate(&mut store, &key, now)?;
-        }
-        let challenge = store
-            .challenge(&key, generation(), now)
-            .ok_or_else(|| Status::internal("unexpected error"))?;
+        let challenge = {
+            let mut store = self.store();
+            if !store.upsert(
+                key,
+                session_id,
+                Settings::from_db(&settings),
+                quarantined,
+                generation(),
+                started,
+                now,
+            ) {
+                error!("Continuous posture is tracking too many sessions; refusing {device}");
+                return Err(Status::resource_exhausted("too many monitored sessions"));
+            }
+            store.set_credentials(key, &request.pubkey, tokens);
+            store.set_hardware_key(&key, active_hwkey);
+            if !cached {
+                self.take_rate(&mut store, &key, now)?;
+            }
+            store
+                .challenge(&key, generation(), now)
+                .ok_or_else(|| Status::internal("unexpected error"))?
+        };
+        let probes = {
+            let Ok(mut conn) = pool.acquire().await else {
+                return Ok(challenge_to_proto(challenge, None));
+            };
+            super::probe_config_for_location(&mut conn, request.location_id)
+                .await
+                .ok()
+                .flatten()
+        };
         debug!(
             "Issued a posture challenge to device {device} for location {}",
             request.location_id
         );
-        Ok(challenge_to_proto(challenge))
+        Ok(challenge_to_proto(challenge, probes))
     }
 
     /// Handles a report: checks its nonce and sequence number, evaluates full facts, and
@@ -512,13 +527,20 @@ impl ContinuousPosture {
                 debug!("Refused a posture report for {key:?}: {rejection:?}");
                 rejection_status(rejection)
             })?;
+        let probes = match pool.acquire().await {
+            Ok(mut conn) => super::probe_config_for_location(&mut conn, key.1)
+                .await
+                .ok()
+                .flatten(),
+            Err(_) => None,
+        };
         match plan {
-            ReportPlan::Heartbeat => Ok(self.respond(&key, None, Outcome::default(), None, now)),
+            ReportPlan::Heartbeat => Ok(self.respond(&key, None, Outcome::default(), None, probes, now)),
             ReportPlan::FullRequired => {
                 let mut store = self.store();
                 let challenge = store.challenge(&key, generation, now).map(|mut challenge| {
                     challenge.full_report_required = true;
-                    challenge_to_proto(challenge)
+                    challenge_to_proto(challenge, probes)
                 });
                 Ok(PostureReportResponse {
                     status: PostureReportStatus::FullReportRequired.into(),
@@ -541,8 +563,18 @@ impl ContinuousPosture {
                     cached_verified_fp: cached_verified_fp.as_deref(),
                 };
                 let raw = request.facts.unwrap_or_default();
-                self.evaluate_full(pool, channels, key, &raw, &token_digest, &sig_ctx, ip, now)
-                    .await
+                self.evaluate_full(
+                    pool,
+                    channels,
+                    key,
+                    &raw,
+                    &token_digest,
+                    &sig_ctx,
+                    probes,
+                    ip,
+                    now,
+                )
+                .await
             }
         }
     }
@@ -556,6 +588,7 @@ impl ContinuousPosture {
         raw: &xguard_proto::client_types::DevicePostureFacts,
         token_digest: &str,
         sig_ctx: &ReportSigContext<'_>,
+        probes: Option<xguard_proto::client_types::PostureProbeConfig>,
         ip: Option<IpAddr>,
         now: Instant,
     ) -> Result<PostureReportResponse, Status> {
@@ -743,6 +776,7 @@ impl ContinuousPosture {
             Some(digest),
             outcome,
             Some((result.failures(), action)),
+            probes,
             now,
         ))
     }
@@ -776,6 +810,7 @@ impl ContinuousPosture {
         digest: Option<String>,
         outcome: Outcome,
         evaluated: Option<(&[String], PostureAction)>,
+        probes: Option<xguard_proto::client_types::PostureProbeConfig>,
         now: Instant,
     ) -> PostureReportResponse {
         let mut store = self.store();
@@ -807,7 +842,7 @@ impl ContinuousPosture {
         let session_ended = outcome.session_ended || state.session_id.is_none();
         let next = store
             .challenge(key, generation(), now)
-            .map(challenge_to_proto);
+            .map(|challenge| challenge_to_proto(challenge, probes));
         PostureReportResponse {
             status: status.into(),
             failed_checks,

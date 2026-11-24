@@ -7,7 +7,7 @@
 use chrono::{DateTime, NaiveDate};
 use serde::{Deserialize, Serialize};
 use xguard_common::db::models::device_posture::OsType;
-use xguard_proto::client_types::{DevicePostureFacts, PostureOs};
+use xguard_proto::client_types::{DevicePostureFacts, PostureCheckOutcome, PostureOs};
 
 use super::{
     probes::{self, MAX_PROCESS_NAME_LEN, MAX_TRUSTED_ROOTS},
@@ -27,16 +27,57 @@ pub const FACTS_REVISION_ALL_PLATFORMS: u32 = 2;
 /// process watchlist, root CAs, MDM, self-integrity, debugger, IP forwarding, the joined domain
 /// and Android developer options.
 pub const FACTS_REVISION_ENTERPRISE_PROBES: u32 = 3;
+/// The facts revision of clients that evaluate custom posture checks, dynamic AV/EDR catalog
+/// entries, and Windows Security Center / Defender AV status.
+pub const FACTS_REVISION_CUSTOM_CHECKS: u32 = 4;
 
 /// Most EDR agents kept from a report.
-const MAX_EDR_AGENTS: usize = 16;
+const MAX_EDR_AGENTS: usize = 40;
+/// Most custom check results kept from a report.
+const MAX_CUSTOM_CHECK_RESULTS: usize = 100;
+/// Most Windows AV products kept from a report.
+const MAX_WINDOWS_AV_PRODUCTS: usize = 16;
 /// Most watchlist matches kept from a report (more still fail, the first ones are listed).
 const MAX_PROCESS_MATCHES: usize = 8;
-/// Stored facts stay below the snapshot limit of the database (16 KiB): above this size the
-/// optional paths and signers are dropped.
-const MAX_FACTS_JSON: usize = 12 * 1024;
-/// Longest executable path kept.
-const MAX_PATH_LEN: usize = 256;
+/// Stored facts stay below the snapshot limit of the database (32 KiB): above this size
+/// optional details are dropped.
+const MAX_FACTS_JSON: usize = 24 * 1024;
+/// Longest executable path / detail kept.
+const MAX_PATH_LEN: usize = 512;
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum CustomCheckOutcomeFact {
+    True,
+    False,
+    Unknown,
+}
+
+/// Evaluation outcome reported by the client for one custom check condition.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct CustomCheckResultFact {
+    pub id: String,
+    pub outcome: CustomCheckOutcomeFact,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_detail: Option<String>,
+}
+
+/// Windows Security Center (`root/SecurityCenter2 AntiVirusProduct`) and Defender status.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct WindowsAvStatusFact {
+    pub product_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub product_state: Option<u32>,
+    pub enabled: bool,
+    pub definitions_up_to_date: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub realtime_protection_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_age_days: Option<u32>,
+}
 
 /// The health of one named EDR agent, as reported.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
@@ -113,6 +154,15 @@ pub struct PostureFacts {
     pub developer_options_enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adb_enabled: Option<bool>,
+    // Custom checks and catalog AV/EDR facts (facts revision 4).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_check_results: Vec<CustomCheckResultFact>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub windows_av_products: Vec<WindowsAvStatusFact>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub av_signature_age_days: Option<u32>,
 }
 
 /// Keeps a version-like string only when it is short, printable ASCII and starts with a number.
@@ -162,6 +212,50 @@ fn edr_agents(facts: &DevicePostureFacts) -> Vec<EdrAgentFact> {
     agents.sort_by(|a, b| a.id.cmp(&b.id));
     agents.dedup_by(|a, b| a.id == b.id);
     agents
+}
+
+fn custom_check_results(facts: &DevicePostureFacts) -> Vec<CustomCheckResultFact> {
+    let mut results: Vec<CustomCheckResultFact> = facts
+        .custom_check_results
+        .iter()
+        .filter_map(|item| {
+            let id = capped_string(Some(&item.id), 64)?;
+            let outcome = match PostureCheckOutcome::try_from(item.outcome) {
+                Ok(PostureCheckOutcome::True) => CustomCheckOutcomeFact::True,
+                Ok(PostureCheckOutcome::False) => CustomCheckOutcomeFact::False,
+                Ok(PostureCheckOutcome::Unknown) => CustomCheckOutcomeFact::Unknown,
+                Ok(PostureCheckOutcome::Unspecified) | Err(_) => return None,
+            };
+            Some(CustomCheckResultFact {
+                id,
+                outcome,
+                matched_detail: capped_string(item.matched_detail.as_deref(), MAX_PATH_LEN),
+            })
+        })
+        .take(MAX_CUSTOM_CHECK_RESULTS)
+        .collect();
+    results.sort_by(|a, b| a.id.cmp(&b.id));
+    results.dedup_by(|a, b| a.id == b.id);
+    results
+}
+
+fn windows_av_products(facts: &DevicePostureFacts) -> Vec<WindowsAvStatusFact> {
+    facts
+        .windows_av_products
+        .iter()
+        .filter_map(|item| {
+            let product_name = display_string(Some(&item.product_name))?;
+            Some(WindowsAvStatusFact {
+                product_name,
+                product_state: item.product_state,
+                enabled: item.enabled,
+                definitions_up_to_date: item.definitions_up_to_date,
+                realtime_protection_enabled: item.realtime_protection_enabled,
+                signature_age_days: item.signature_age_days.filter(|d| *d <= MAX_AGE_DAYS),
+            })
+        })
+        .take(MAX_WINDOWS_AV_PRODUCTS)
+        .collect()
 }
 
 fn process_matches(facts: &DevicePostureFacts) -> Vec<ProcessMatchFact> {
@@ -251,11 +345,17 @@ impl PostureFacts {
             domain_name: host_string(facts.domain_name.as_deref()),
             developer_options_enabled: facts.developer_options_enabled,
             adb_enabled: facts.adb_enabled,
+            custom_check_results: custom_check_results(facts),
+            windows_av_products: windows_av_products(facts),
+            catalog_version: capped_string(facts.catalog_version.as_deref(), 32),
+            av_signature_age_days: facts
+                .av_signature_age_days
+                .filter(|days| *days <= MAX_AGE_DAYS),
         }
         .shrink()
     }
 
-    /// Drops the optional paths and signers when the facts would not fit in a snapshot.
+    /// Drops optional details when the facts would not fit in a snapshot.
     fn shrink(mut self) -> Self {
         if serde_json::to_string(&self).map_or(0, |json| json.len()) > MAX_FACTS_JSON {
             for found in &mut self.forbidden_processes {
@@ -264,6 +364,9 @@ impl PostureFacts {
             }
             for agent in &mut self.edr_agents {
                 agent.signer = None;
+            }
+            for result in &mut self.custom_check_results {
+                result.matched_detail = None;
             }
         }
         self

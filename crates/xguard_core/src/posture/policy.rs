@@ -9,9 +9,9 @@ use xguard_common::{
         models::{
             device_hardware_key::HardwareKeyBacking,
             device_posture::{
-                DEFAULT_POSTURE_GRACE_REPORTS, DEFAULT_POSTURE_SCAN_INTERVAL, DevicePosture,
-                DevicePostureOsRule, DevicePostureWithRules, MAX_POSTURE_GRACE_REPORTS, OsType,
-                POSTURE_SCAN_INTERVALS, PostureAction,
+                CustomCheckGroup, DEFAULT_POSTURE_GRACE_REPORTS, DEFAULT_POSTURE_SCAN_INTERVAL,
+                DevicePosture, DevicePostureOsRule, DevicePostureWithRules, EdrMatchMode,
+                MAX_POSTURE_GRACE_REPORTS, OsType, POSTURE_SCAN_INTERVALS, PostureAction,
             },
         },
     },
@@ -19,6 +19,7 @@ use xguard_common::{
 };
 
 use super::{
+    custom_checks,
     probes::{self, ProbeCatalog},
     version::{DottedVersion, parse_client_version},
 };
@@ -79,6 +80,22 @@ pub enum ApiOsRule {
         /// EDR agents (IDs from the catalog) that must be running and signed by their vendor.
         #[serde(default)]
         required_edr_agents: Vec<String>,
+        /// How `required_edr_agents` is matched (`all`, `any`, or `any_catalog`).
+        #[serde(default)]
+        edr_match_mode: EdrMatchMode,
+        /// Require any registered antivirus in Windows Security Center enabled and up to date.
+        #[serde(default)]
+        windows_security_center_required: bool,
+        /// Require Microsoft Defender real-time protection on.
+        #[serde(default)]
+        defender_realtime_required: bool,
+        /// Maximum Microsoft Defender virus definition age in days.
+        #[serde(default)]
+        defender_signature_max_age_days: Option<i32>,
+        /// Admin-defined custom posture check groups (`all`/`any` conditions per group).
+        #[serde(default)]
+        #[cfg_attr(feature = "openapi", schema(value_type = Vec<CustomCheckGroup>))]
+        custom_check_groups: Vec<CustomCheckGroup>,
         /// The policy's corporate root CAs are in the machine trust store.
         #[serde(default)]
         trust_anchor_required: Option<bool>,
@@ -132,6 +149,13 @@ pub enum ApiOsRule {
         /// EDR agents (IDs from the catalog) that must be running and signed by their vendor.
         #[serde(default)]
         required_edr_agents: Vec<String>,
+        /// How `required_edr_agents` is matched (`all`, `any`, or `any_catalog`).
+        #[serde(default)]
+        edr_match_mode: EdrMatchMode,
+        /// Admin-defined custom posture check groups (`all`/`any` conditions per group).
+        #[serde(default)]
+        #[cfg_attr(feature = "openapi", schema(value_type = Vec<CustomCheckGroup>))]
+        custom_check_groups: Vec<CustomCheckGroup>,
         /// The policy's corporate root CAs are in the machine trust store.
         #[serde(default)]
         trust_anchor_required: Option<bool>,
@@ -183,6 +207,13 @@ pub enum ApiOsRule {
         /// EDR agents (IDs from the catalog) that must be running and signed by their vendor.
         #[serde(default)]
         required_edr_agents: Vec<String>,
+        /// How `required_edr_agents` is matched (`all`, `any`, or `any_catalog`).
+        #[serde(default)]
+        edr_match_mode: EdrMatchMode,
+        /// Admin-defined custom posture check groups (`all`/`any` conditions per group).
+        #[serde(default)]
+        #[cfg_attr(feature = "openapi", schema(value_type = Vec<CustomCheckGroup>))]
+        custom_check_groups: Vec<CustomCheckGroup>,
         /// The policy's corporate root CAs are in the machine trust store.
         #[serde(default)]
         trust_anchor_required: Option<bool>,
@@ -222,6 +253,10 @@ pub enum ApiOsRule {
         /// Data Protection is on, which iOS ties to the passcode.
         #[serde(default)]
         disk_encryption_required: Option<bool>,
+        /// Admin-defined custom posture check groups (`all`/`any` conditions per group).
+        #[serde(default)]
+        #[cfg_attr(feature = "openapi", schema(value_type = Vec<CustomCheckGroup>))]
+        custom_check_groups: Vec<CustomCheckGroup>,
         /// Managed by an MDM: a managed app configuration is present.
         #[serde(default)]
         mdm_enrolled_required: Option<bool>,
@@ -241,6 +276,10 @@ pub enum ApiOsRule {
         device_integrity_required: Option<bool>,
         #[serde(default)]
         android_security_patch_level_max_age: Option<i32>,
+        /// Admin-defined custom posture check groups (`all`/`any` conditions per group).
+        #[serde(default)]
+        #[cfg_attr(feature = "openapi", schema(value_type = Vec<CustomCheckGroup>))]
+        custom_check_groups: Vec<CustomCheckGroup>,
         /// A secure lock screen (PIN, pattern or password) is set.
         #[serde(default)]
         screen_lock_required: Option<bool>,
@@ -437,6 +476,8 @@ fn validate_age(value: Option<i32>, what: &str) -> Result<Option<i32>, PolicyErr
 /// The enterprise probe settings of a desktop rule, as entered.
 struct DesktopProbes {
     required_edr_agents: Vec<String>,
+    edr_match_mode: EdrMatchMode,
+    custom_check_groups: Vec<CustomCheckGroup>,
     trust_anchor_required: Option<bool>,
     mdm_enrolled_required: Option<bool>,
     mdm_server_host: Option<String>,
@@ -453,6 +494,16 @@ fn apply_desktop_probes(
 ) -> Result<(), PolicyError> {
     rule.required_edr_agents =
         probes::validate_agents(&probes.required_edr_agents, rule.os_type).map_err(invalid)?;
+    if probes.edr_match_mode == EdrMatchMode::Any && rule.required_edr_agents.is_empty() {
+        return Err(invalid(format!(
+            "{}: select at least one AV/EDR product when using 'any of' matching.",
+            rule.os_type.display_name()
+        )));
+    }
+    rule.edr_match_mode = probes.edr_match_mode;
+    rule.custom_check_groups = sqlx::types::Json(
+        custom_checks::validate_groups(probes.custom_check_groups, rule.os_type).map_err(invalid)?,
+    );
     rule.trust_anchor_required = probes.trust_anchor_required;
     rule.mdm_enrolled_required = probes.mdm_enrolled_required;
     rule.mdm_server_host =
@@ -507,6 +558,11 @@ impl ApiOsRule {
                 ad_domain_joined_required,
                 windows_security_update_max_age,
                 required_edr_agents,
+                edr_match_mode,
+                windows_security_center_required,
+                defender_realtime_required,
+                defender_signature_max_age_days,
+                custom_check_groups,
                 trust_anchor_required,
                 mdm_enrolled_required,
                 mdm_server_host,
@@ -526,6 +582,12 @@ impl ApiOsRule {
                 rule.ad_domain_joined_required = ad_domain_joined_required;
                 rule.security_update_max_age =
                     validate_age(windows_security_update_max_age, "The security update age")?;
+                rule.windows_security_center_required = windows_security_center_required;
+                rule.defender_realtime_required = defender_realtime_required;
+                rule.defender_signature_max_age_days = validate_age(
+                    defender_signature_max_age_days,
+                    "The Defender signature age",
+                )?;
                 rule.hardware_key_min_backing =
                     validate_hwkey_backing(os, hardware_key_min_backing)?;
                 rule.hardware_key_attestation_required = validate_hwkey_attestation(
@@ -537,6 +599,8 @@ impl ApiOsRule {
                     &mut rule,
                     DesktopProbes {
                         required_edr_agents,
+                        edr_match_mode,
+                        custom_check_groups,
                         trust_anchor_required,
                         mdm_enrolled_required,
                         mdm_server_host,
@@ -557,6 +621,8 @@ impl ApiOsRule {
                 ad_domain_joined_required,
                 security_update_max_age,
                 required_edr_agents,
+                edr_match_mode,
+                custom_check_groups,
                 trust_anchor_required,
                 mdm_enrolled_required,
                 mdm_server_host,
@@ -588,6 +654,8 @@ impl ApiOsRule {
                     &mut rule,
                     DesktopProbes {
                         required_edr_agents,
+                        edr_match_mode,
+                        custom_check_groups,
                         trust_anchor_required,
                         mdm_enrolled_required,
                         mdm_server_host,
@@ -607,6 +675,8 @@ impl ApiOsRule {
                 ad_domain_joined_required,
                 security_update_max_age,
                 required_edr_agents,
+                edr_match_mode,
+                custom_check_groups,
                 trust_anchor_required,
                 mdm_enrolled_required,
                 mdm_server_host,
@@ -637,6 +707,8 @@ impl ApiOsRule {
                     &mut rule,
                     DesktopProbes {
                         required_edr_agents,
+                        edr_match_mode,
+                        custom_check_groups,
                         trust_anchor_required,
                         mdm_enrolled_required,
                         mdm_server_host,
@@ -651,6 +723,7 @@ impl ApiOsRule {
                 min_os_version,
                 screen_lock_required,
                 disk_encryption_required,
+                custom_check_groups,
                 mdm_enrolled_required,
                 hardware_key_min_backing,
                 hardware_key_attestation_required,
@@ -659,6 +732,9 @@ impl ApiOsRule {
                     validate_version(min_os_version.as_ref(), os, "The iOS version")?;
                 rule.screen_lock_required = screen_lock_required;
                 rule.disk_encryption_required = disk_encryption_required;
+                rule.custom_check_groups = sqlx::types::Json(
+                    custom_checks::validate_groups(custom_check_groups, os).map_err(invalid)?,
+                );
                 rule.mdm_enrolled_required = mdm_enrolled_required;
                 rule.hardware_key_min_backing =
                     validate_hwkey_backing(os, hardware_key_min_backing)?;
@@ -672,6 +748,7 @@ impl ApiOsRule {
                 min_os_version,
                 device_integrity_required,
                 android_security_patch_level_max_age,
+                custom_check_groups,
                 screen_lock_required,
                 disk_encryption_required,
                 mdm_enrolled_required,
@@ -681,6 +758,9 @@ impl ApiOsRule {
             } => {
                 rule.min_os_version =
                     validate_version(min_os_version.as_ref(), os, "The Android version")?;
+                rule.custom_check_groups = sqlx::types::Json(
+                    custom_checks::validate_groups(custom_check_groups, os).map_err(invalid)?,
+                );
                 rule.mdm_enrolled_required = mdm_enrolled_required;
                 rule.developer_mode_disabled_required = developer_mode_disabled_required;
                 rule.device_integrity_required = device_integrity_required;
@@ -715,6 +795,11 @@ impl ApiOsRule {
                 ad_domain_joined_required: rule.ad_domain_joined_required,
                 windows_security_update_max_age: rule.security_update_max_age,
                 required_edr_agents: rule.required_edr_agents.clone(),
+                edr_match_mode: rule.edr_match_mode,
+                windows_security_center_required: rule.windows_security_center_required,
+                defender_realtime_required: rule.defender_realtime_required,
+                defender_signature_max_age_days: rule.defender_signature_max_age_days,
+                custom_check_groups: rule.custom_check_groups.0.clone(),
                 trust_anchor_required: rule.trust_anchor_required,
                 mdm_enrolled_required: rule.mdm_enrolled_required,
                 mdm_server_host: rule.mdm_server_host.clone(),
@@ -735,6 +820,8 @@ impl ApiOsRule {
                 ad_domain_joined_required: rule.ad_domain_joined_required,
                 security_update_max_age: rule.security_update_max_age,
                 required_edr_agents: rule.required_edr_agents.clone(),
+                edr_match_mode: rule.edr_match_mode,
+                custom_check_groups: rule.custom_check_groups.0.clone(),
                 trust_anchor_required: rule.trust_anchor_required,
                 mdm_enrolled_required: rule.mdm_enrolled_required,
                 mdm_server_host: rule.mdm_server_host.clone(),
@@ -754,6 +841,8 @@ impl ApiOsRule {
                 ad_domain_joined_required: rule.ad_domain_joined_required,
                 security_update_max_age: rule.security_update_max_age,
                 required_edr_agents: rule.required_edr_agents.clone(),
+                edr_match_mode: rule.edr_match_mode,
+                custom_check_groups: rule.custom_check_groups.0.clone(),
                 trust_anchor_required: rule.trust_anchor_required,
                 mdm_enrolled_required: rule.mdm_enrolled_required,
                 mdm_server_host: rule.mdm_server_host.clone(),
@@ -768,6 +857,7 @@ impl ApiOsRule {
                 min_os_version: version(&rule.min_os_version),
                 screen_lock_required: rule.screen_lock_required,
                 disk_encryption_required: rule.disk_encryption_required,
+                custom_check_groups: rule.custom_check_groups.0.clone(),
                 mdm_enrolled_required: rule.mdm_enrolled_required,
                 hardware_key_min_backing: rule.hardware_key_min_backing,
                 hardware_key_attestation_required: rule.hardware_key_attestation_required,
@@ -776,6 +866,7 @@ impl ApiOsRule {
                 min_os_version: version(&rule.min_os_version),
                 device_integrity_required: rule.device_integrity_required,
                 android_security_patch_level_max_age: rule.android_security_patch_level_max_age,
+                custom_check_groups: rule.custom_check_groups.0.clone(),
                 screen_lock_required: rule.screen_lock_required,
                 disk_encryption_required: rule.disk_encryption_required,
                 mdm_enrolled_required: rule.mdm_enrolled_required,
@@ -1313,8 +1404,10 @@ mod tests {
             catalog["probes"]["edr_agents"][0]["id"],
             "crowdstrike_falcon"
         );
+        let agents = catalog["probes"]["edr_agents"].as_array().unwrap();
+        assert_eq!(agents.len(), 34);
         assert_eq!(
-            catalog["probes"]["edr_agents"][5]["platforms"],
+            agents.iter().find(|a| a["id"] == "clamav").unwrap()["platforms"],
             json!(["linux"])
         );
         assert_eq!(

@@ -1,0 +1,762 @@
+{
+  "version": "2026.11.1",
+  "updated_notes": "Initial 34-product enterprise AV, EDR, telemetry, and device-management agent catalog for Windows, macOS, and Linux.",
+  "products": [
+    {
+      "id": "crowdstrike_falcon",
+      "name": "CrowdStrike Falcon",
+      "vendor": "CrowdStrike",
+      "category": "edr",
+      "platforms": ["windows", "macos", "linux"],
+      "windows": {
+        "process_names": ["CSFalconService.exe", "CSFalconContainer.exe"],
+        "service_names": ["CSFalconService"],
+        "install_paths": ["%ProgramFiles%\\CrowdStrike\\CSFalconService.exe"],
+        "windows_signer": "CrowdStrike"
+      },
+      "macos": {
+        "process_names": ["com.crowdstrike.falcon.Agent", "falcond"],
+        "service_names": ["com.crowdstrike.falcon.Agent"],
+        "bundle_ids": ["com.crowdstrike.falcon.App"],
+        "macos_team_id": "X9E956P446"
+      },
+      "linux": {
+        "process_names": ["falcon-sensor"],
+        "service_names": ["falcon-sensor"],
+        "linux_packages": ["falcon-sensor"]
+      }
+    },
+    {
+      "id": "defender_endpoint",
+      "name": "Microsoft Defender for Endpoint",
+      "vendor": "Microsoft",
+      "category": "edr",
+      "platforms": ["windows", "macos", "linux"],
+      "windows": {
+        "process_names": ["MsMpEng.exe", "MsSense.exe"],
+        "service_names": ["WinDefend", "Sense"],
+        "install_paths": ["%ProgramFiles%\\Windows Defender\\MsMpEng.exe", "%ProgramFiles%\\Windows Defender Advanced Threat Protection\\MsSense.exe"],
+        "windows_signer": "Microsoft"
+      },
+      "macos": {
+        "process_names": ["wdavdaemon"],
+        "service_names": ["com.microsoft.wdav.daemon", "com.microsoft.fresno"],
+        "bundle_ids": ["com.microsoft.wdav"],
+        "macos_team_id": "UBF8T346G9"
+      },
+      "linux": {
+        "process_names": ["wdavdaemon"],
+        "service_names": ["mdatp"],
+        "linux_packages": ["mdatp"]
+      }
+    },
+    {
+      "id": "sentinelone",
+      "name": "SentinelOne",
+      "vendor": "SentinelOne",
+      "category": "edr",
+      "platforms": ["windows", "macos", "linux"],
+      "windows": {
+        "process_names": ["SentinelAgent.exe", "SentinelServiceHost.exe"],
+        "service_names": ["SentinelAgent", "SentinelHelperService"],
+        "install_paths": ["%ProgramFiles%\\SentinelOne\\Sentinel Agent\\SentinelAgent.exe"],
+        "windows_signer": "SentinelOne"
+      },
+      "macos": {
+        "process_names": ["sentineld", "com.sentinelone.sentineld"],
+        "service_names": ["com.sentinelone.sentineld"],
+        "bundle_ids": ["com.sentinelone.SentinelAgent"],
+        "macos_team_id": "4AYE5J54KN"
+      },
+      "linux": {
+        "process_names": ["sentinelone-agent", "s1-agent"],
+        "service_names": ["sentinelone", "s1-agent"],
+        "linux_packages": ["sentinelagent"]
+      }
+    },
+    {
+      "id": "bitdefender",
+      "name": "Bitdefender GravityZone",
+      "vendor": "Bitdefender",
+      "category": "edr",
+      "platforms": ["windows", "macos", "linux"],
+      "windows": {
+        "process_names": ["epsecurityservice.exe", "bdservicehost.exe", "epag.exe"],
+        "service_names": ["EPSecurityService", "EPIntegrationService", "BDDevMon"],
+        "install_paths": ["%ProgramFiles%\\Bitdefender\\Endpoint Security\\EPSecurityService.exe"],
+        "windows_signer": "Bitdefender"
+      },
+      "macos": {
+        "process_names": ["BDLDaemon", "EndpointSecurityforMac"],
+        "service_names": ["com.bitdefender.CoreIssues"],
+        "bundle_ids": ["com.bitdefender.EndpointSecurityforMac"],
+        "macos_team_id": "GUNFMW623Y"
+      },
+      "linux": {
+        "process_names": ["bdsecd", "bdagentd"],
+        "service_names": ["bdsec"],
+        "linux_packages": ["bitdefender-security-tools", "bdsec"]
+      }
+    },
+    {
+      "id": "trend_micro",
+      "name": "Trend Micro Apex One / Vision One",
+      "vendor": "Trend Micro",
+      "category": "edr",
+      "platforms": ["windows", "macos", "linux"],
+      "windows": {
+        "process_names": ["ntrtscan.exe", "tmlisten.exe", "ds_agent.exe", "EndpointBasecamp.exe"],
+        "service_names": ["ntrtscan", "tmlisten", "ds_agent", "EndpointBasecamp"],
+        "install_paths": ["%ProgramFiles%\\Trend Micro\\Security Agent\\ntrtscan.exe"],
+        "windows_signer": "Trend Micro"
+      },
+      "macos": {
+        "process_names": ["iCoreService", "TmLoginMgr"],
+        "service_names": ["com.trendmicro.icore.av"],
+        "bundle_ids": ["com.trendmicro.TmAgent"],
+        "macos_team_id": "E8P4787933"
+      },
+      "linux": {
+        "process_names": ["ds_agent", "xbc-agent"],
+        "service_names": ["ds_agent"],
+        "linux_packages": ["ds_agent", "trendmicro-xbc"]
+      }
+    },
+    {
+      "id": "sophos",
+      "name": "Sophos Intercept X",
+      "vendor": "Sophos",
+      "category": "edr",
+      "platforms": ["windows", "macos", "linux"],
+      "windows": {
+        "process_names": ["SophosHealth.exe", "SSPService.exe", "SEDService.exe"],
+        "service_names": ["Sophos Health Service", "Sophos Endpoint Defense Service"],
+        "install_paths": ["%ProgramFiles%\\Sophos\\Health\\SophosHealth.exe"],
+        "windows_signer": "Sophos"
+      },
+      "macos": {
+        "process_names": ["SophosScanD", "SophosHealthD", "SophosMcsAgentD"],
+        "service_names": ["com.sophos.scand"],
+        "bundle_ids": ["com.sophos.endpoint.uiserver"],
+        "macos_team_id": "2H5GFH3774"
+      },
+      "linux": {
+        "process_names": ["sophos-spl", "savd"],
+        "service_names": ["sophos-spl", "sav-protect"],
+        "linux_packages": ["sophos-spl", "sav-linux"]
+      }
+    },
+    {
+      "id": "eset",
+      "name": "ESET Endpoint Security",
+      "vendor": "ESET",
+      "category": "edr",
+      "platforms": ["windows", "macos", "linux"],
+      "windows": {
+        "process_names": ["ekrn.exe", "egui.exe"],
+        "service_names": ["ekrn"],
+        "install_paths": ["%ProgramFiles%\\ESET\\ESET Security\\ekrn.exe"],
+        "windows_signer": "ESET"
+      },
+      "macos": {
+        "process_names": ["esets_daemon", "eea_daemon"],
+        "service_names": ["com.eset.esets_daemon"],
+        "bundle_ids": ["com.eset.eea"],
+        "macos_team_id": "P8DQRXPVLP"
+      },
+      "linux": {
+        "process_names": ["esets_daemon", "ecmd"],
+        "service_names": ["eea", "esets"],
+        "linux_packages": ["eea", "esets"]
+      }
+    },
+    {
+      "id": "kaspersky",
+      "name": "Kaspersky Endpoint Security",
+      "vendor": "Kaspersky",
+      "category": "av",
+      "platforms": ["windows", "macos", "linux"],
+      "windows": {
+        "process_names": ["avp.exe", "klnagent.exe"],
+        "service_names": ["AVP", "klnagent"],
+        "install_paths": ["%ProgramFiles(x86)%\\Kaspersky Lab\\Kaspersky Endpoint Security for Windows\\avp.exe"],
+        "windows_signer": "Kaspersky"
+      },
+      "macos": {
+        "process_names": ["kav", "kesmac"],
+        "service_names": ["com.kaspersky.kav"],
+        "bundle_ids": ["com.kaspersky.kes"],
+        "macos_team_id": "2Y8K3A8B9A"
+      },
+      "linux": {
+        "process_names": ["kesl"],
+        "service_names": ["kesl"],
+        "linux_packages": ["kesl"]
+      }
+    },
+    {
+      "id": "trellix",
+      "name": "Trellix / McAfee ENS",
+      "vendor": "Trellix",
+      "category": "edr",
+      "platforms": ["windows", "macos", "linux"],
+      "windows": {
+        "process_names": ["mfetp.exe", "mcshield.exe", "masvc.exe", "xagt.exe"],
+        "service_names": ["mfetp", "McShield", "masvc", "xagt"],
+        "install_paths": ["%ProgramFiles%\\McAfee\\Endpoint Security\\Threat Prevention\\mfetp.exe"],
+        "windows_signer": "Trellix"
+      },
+      "macos": {
+        "process_names": ["VShieldScanner", "masvc"],
+        "service_names": ["com.mcafee.ssm.ScanFactory"],
+        "bundle_ids": ["com.mcafee.McAfeeEndpointSecurity"],
+        "macos_team_id": "GT8P3Q7P9Y"
+      },
+      "linux": {
+        "process_names": ["isectpd", "masvc", "xagt"],
+        "service_names": ["isectpd", "ma"],
+        "linux_packages": ["McAfeeTP", "MFEma", "xagt"]
+      }
+    },
+    {
+      "id": "symantec",
+      "name": "Symantec / Broadcom Endpoint Protection",
+      "vendor": "Broadcom",
+      "category": "edr",
+      "platforms": ["windows", "macos", "linux"],
+      "windows": {
+        "process_names": ["ccSvcHst.exe", "Smc.exe", "Rtvscan.exe"],
+        "service_names": ["SepMasterService", "SNAC"],
+        "install_paths": ["%ProgramFiles%\\Symantec\\Symantec Endpoint Protection\\ccSvcHst.exe"],
+        "windows_signer": "Broadcom"
+      },
+      "macos": {
+        "process_names": ["SymDaemon"],
+        "service_names": ["com.symantec.symdaemon.NF"],
+        "bundle_ids": ["com.symantec.sep"],
+        "macos_team_id": "Y2CCP3S9W7"
+      },
+      "linux": {
+        "process_names": ["symcfgd", "rtvscand"],
+        "service_names": ["symcfgd", "rtvscand"],
+        "linux_packages": ["sep", "sepap"]
+      }
+    },
+    {
+      "id": "palo_alto_cortex_xdr",
+      "name": "Palo Alto Cortex XDR",
+      "vendor": "Palo Alto Networks",
+      "category": "edr",
+      "platforms": ["windows", "macos", "linux"],
+      "windows": {
+        "process_names": ["cyserver.exe", "cyvera.exe", "cortex-xdr-agent.exe"],
+        "service_names": ["cyserver", "Traps"],
+        "install_paths": ["%ProgramFiles%\\Palo Alto Networks\\Traps\\cyserver.exe"],
+        "windows_signer": "Palo Alto Networks"
+      },
+      "macos": {
+        "process_names": ["pmd", "traps_agent"],
+        "service_names": ["com.paloaltonetworks.traps.pmd"],
+        "bundle_ids": ["com.paloaltonetworks.CortexXDR"],
+        "macos_team_id": "PXPZ95SK77"
+      },
+      "linux": {
+        "process_names": ["traps_pmd", "cortex-xdr"],
+        "service_names": ["traps_pmd"],
+        "linux_packages": ["cortex-agent"]
+      }
+    },
+    {
+      "id": "carbon_black",
+      "name": "VMware Carbon Black",
+      "vendor": "Broadcom / VMware",
+      "category": "edr",
+      "platforms": ["windows", "macos", "linux"],
+      "windows": {
+        "process_names": ["RepMgr.exe", "cb.exe"],
+        "service_names": ["CbDefense", "CarbonBlack"],
+        "install_paths": ["%ProgramFiles%\\Confer\\RepMgr.exe"],
+        "windows_signer": "Carbon Black"
+      },
+      "macos": {
+        "process_names": ["CbOsxSensorService", "repgrd"],
+        "service_names": ["com.carbonblack.defense.daemon"],
+        "bundle_ids": ["com.vmware.carbonblack.cloud"],
+        "macos_team_id": "7AGZNQ2S2T"
+      },
+      "linux": {
+        "process_names": ["cbagentd", "cbdaemon"],
+        "service_names": ["cbagentd", "cbdaemon"],
+        "linux_packages": ["cb-psc-sensor"]
+      }
+    },
+    {
+      "id": "elastic_defend",
+      "name": "Elastic Defend",
+      "vendor": "Elastic",
+      "category": "edr",
+      "platforms": ["windows", "macos", "linux"],
+      "windows": {
+        "process_names": ["elastic-endpoint.exe", "elastic-agent.exe"],
+        "service_names": ["ElasticEndpoint", "ElasticAgent"],
+        "install_paths": ["%ProgramFiles%\\Elastic\\Endpoint\\elastic-endpoint.exe"],
+        "windows_signer": "Elasticsearch"
+      },
+      "macos": {
+        "process_names": ["elastic-endpoint", "elastic-agent"],
+        "service_names": ["co.elastic.endpoint"],
+        "bundle_ids": ["co.elastic.endpoint"],
+        "macos_team_id": "2C87A45Y43"
+      },
+      "linux": {
+        "process_names": ["elastic-endpoint", "elastic-agent"],
+        "service_names": ["ElasticEndpoint", "elastic-agent"],
+        "linux_packages": ["elastic-agent"]
+      }
+    },
+    {
+      "id": "cisco_secure_endpoint",
+      "name": "Cisco Secure Endpoint (AMP)",
+      "vendor": "Cisco",
+      "category": "edr",
+      "platforms": ["windows", "macos", "linux"],
+      "windows": {
+        "process_names": ["sfc.exe"],
+        "service_names": ["CiscoAMP"],
+        "install_paths": ["%ProgramFiles%\\Cisco\\AMP\\sfc.exe"],
+        "windows_signer": "Cisco"
+      },
+      "macos": {
+        "process_names": ["ampdaemon"],
+        "service_names": ["com.cisco.endpoint.svc"],
+        "bundle_ids": ["com.cisco.amp"],
+        "macos_team_id": "DE8Y96K9QP"
+      },
+      "linux": {
+        "process_names": ["ampdaemon"],
+        "service_names": ["cisco-amp"],
+        "linux_packages": ["ciscoampconnector"]
+      }
+    },
+    {
+      "id": "fortinet_fortiedr",
+      "name": "Fortinet FortiEDR / FortiClient",
+      "vendor": "Fortinet",
+      "category": "edr",
+      "platforms": ["windows", "macos", "linux"],
+      "windows": {
+        "process_names": ["FortiEDRCollectorService.exe", "FCDBLOG.exe", "FortiTray.exe"],
+        "service_names": ["FortiEDRCollectorService", "FA_Scheduler"],
+        "install_paths": ["%ProgramFiles%\\Fortinet\\FortiEDR\\FortiEDRCollectorService.exe"],
+        "windows_signer": "Fortinet"
+      },
+      "macos": {
+        "process_names": ["FortiEDR", "fctservctl2"],
+        "service_names": ["com.fortinet.fortiedr.collector"],
+        "bundle_ids": ["com.fortinet.FortiEDR"],
+        "macos_team_id": "AH4XFXJ7DK"
+      },
+      "linux": {
+        "process_names": ["fortiedr", "forticlient"],
+        "service_names": ["fortiedr", "forticlient"],
+        "linux_packages": ["fortiedr", "forticlient"]
+      }
+    },
+    {
+      "id": "checkpoint_harmony",
+      "name": "Check Point Harmony Endpoint",
+      "vendor": "Check Point",
+      "category": "edr",
+      "platforms": ["windows", "macos"],
+      "windows": {
+        "process_names": ["cpda.exe", "ep_service.exe"],
+        "service_names": ["cpda", "CheckPointEndpoint"],
+        "install_paths": ["%ProgramFiles%\\CheckPoint\\Endpoint Security\\cpda.exe"],
+        "windows_signer": "Check Point"
+      },
+      "macos": {
+        "process_names": ["cpeps", "cpda"],
+        "service_names": ["com.checkpoint.eps.service"],
+        "bundle_ids": ["com.checkpoint.HarmonyEndpoint"],
+        "macos_team_id": "S752T63S4N"
+      }
+    },
+    {
+      "id": "withsecure",
+      "name": "WithSecure / F-Secure",
+      "vendor": "WithSecure",
+      "category": "edr",
+      "platforms": ["windows", "macos", "linux"],
+      "windows": {
+        "process_names": ["fshoster32.exe", "fshoster64.exe", "wsultralight.exe"],
+        "service_names": ["F-Secure Hoster", "WithSecure Ultralight"],
+        "install_paths": ["%ProgramFiles%\\WithSecure\\WithSecure Client\\fshoster64.exe"],
+        "windows_signer": "WithSecure"
+      },
+      "macos": {
+        "process_names": ["ws_elements_daemon", "fsavd"],
+        "service_names": ["com.withsecure.elements.daemon"],
+        "bundle_ids": ["com.withsecure.elements"],
+        "macos_team_id": "66PF7658S7"
+      },
+      "linux": {
+        "process_names": ["fsaua", "fsavd"],
+        "service_names": ["fsaua", "f-secure-linuxsecurity"],
+        "linux_packages": ["f-secure-linuxsecurity", "withsecure-linuxsecurity"]
+      }
+    },
+    {
+      "id": "malwarebytes",
+      "name": "Malwarebytes ThreatDown",
+      "vendor": "Malwarebytes",
+      "category": "av",
+      "platforms": ["windows", "macos"],
+      "windows": {
+        "process_names": ["MBAMService.exe", "EAHost.exe"],
+        "service_names": ["MBAMService", "MBEndpointAgent"],
+        "install_paths": ["%ProgramFiles%\\Malwarebytes\\Anti-Malware\\MBAMService.exe"],
+        "windows_signer": "Malwarebytes"
+      },
+      "macos": {
+        "process_names": ["RTProtectionDaemon", "EndpointAgentDaemon"],
+        "service_names": ["com.malwarebytes.mbam.rtprotection.daemon"],
+        "bundle_ids": ["com.malwarebytes.mbam"],
+        "macos_team_id": "GVZRP6KVN3"
+      }
+    },
+    {
+      "id": "huntress",
+      "name": "Huntress Agent",
+      "vendor": "Huntress",
+      "category": "edr",
+      "platforms": ["windows", "macos"],
+      "windows": {
+        "process_names": ["HuntressAgent.exe", "HuntressRio.exe"],
+        "service_names": ["HuntressAgent", "HuntressRio"],
+        "install_paths": ["%ProgramFiles%\\Huntress\\HuntressAgent.exe"],
+        "windows_signer": "Huntress"
+      },
+      "macos": {
+        "process_names": ["HuntressAgent"],
+        "service_names": ["com.huntress.HuntressAgent"],
+        "bundle_ids": ["com.huntress.HuntressAgent"],
+        "macos_team_id": "8H3J55P5H2"
+      }
+    },
+    {
+      "id": "cybereason",
+      "name": "Cybereason ActiveProbe",
+      "vendor": "Cybereason",
+      "category": "edr",
+      "platforms": ["windows", "macos", "linux"],
+      "windows": {
+        "process_names": ["ActiveConsole.exe", "minionhost.exe"],
+        "service_names": ["CybereasonActiveProbe"],
+        "install_paths": ["%ProgramFiles%\\Cybereason ActiveProbe\\minionhost.exe"],
+        "windows_signer": "Cybereason"
+      },
+      "macos": {
+        "process_names": ["cr_sensor", "CybereasonSensor"],
+        "service_names": ["com.cybereason.sensor"],
+        "bundle_ids": ["com.cybereason.sensor"],
+        "macos_team_id": "H856T63P4M"
+      },
+      "linux": {
+        "process_names": ["cybereason-sensor"],
+        "service_names": ["cybereason-sensor"],
+        "linux_packages": ["cybereason-sensor"]
+      }
+    },
+    {
+      "id": "rapid7_insight",
+      "name": "Rapid7 Insight Agent",
+      "vendor": "Rapid7",
+      "category": "edr",
+      "platforms": ["windows", "macos", "linux"],
+      "windows": {
+        "process_names": ["ir_agent.exe"],
+        "service_names": ["ir_agent"],
+        "install_paths": ["%ProgramFiles%\\Rapid7\\Insight Agent\\ir_agent.exe"],
+        "windows_signer": "Rapid7"
+      },
+      "macos": {
+        "process_names": ["ir_agent"],
+        "service_names": ["com.rapid7.ir_agent"],
+        "bundle_ids": ["com.rapid7.ir_agent"],
+        "macos_team_id": "3K3G4X6W5R"
+      },
+      "linux": {
+        "process_names": ["ir_agent"],
+        "service_names": ["ir_agent"],
+        "linux_packages": ["ir-agent", "rapid7-insight-agent"]
+      }
+    },
+    {
+      "id": "tanium",
+      "name": "Tanium Client",
+      "vendor": "Tanium",
+      "category": "edr",
+      "platforms": ["windows", "macos", "linux"],
+      "windows": {
+        "process_names": ["TaniumClient.exe", "TaniumDetectEngine.exe"],
+        "service_names": ["Tanium Client"],
+        "install_paths": ["%ProgramFiles(x86)%\\Tanium\\Tanium Client\\TaniumClient.exe"],
+        "windows_signer": "Tanium"
+      },
+      "macos": {
+        "process_names": ["TaniumClient"],
+        "service_names": ["com.tanium.taniumclient"],
+        "bundle_ids": ["com.tanium.taniumclient"],
+        "macos_team_id": "52L69E9893"
+      },
+      "linux": {
+        "process_names": ["TaniumClient"],
+        "service_names": ["taniumclient"],
+        "linux_packages": ["taniumclient"]
+      }
+    },
+    {
+      "id": "qualys_cloud_agent",
+      "name": "Qualys Cloud Agent",
+      "vendor": "Qualys",
+      "category": "edr",
+      "platforms": ["windows", "macos", "linux"],
+      "windows": {
+        "process_names": ["QualysAgent.exe"],
+        "service_names": ["QualysAgent"],
+        "install_paths": ["%ProgramFiles%\\Qualys\\QualysAgent\\QualysAgent.exe"],
+        "windows_signer": "Qualys"
+      },
+      "macos": {
+        "process_names": ["qualys-cloud-agent"],
+        "service_names": ["com.qualys.cloud-agent"],
+        "bundle_ids": ["com.qualys.cloud-agent"],
+        "macos_team_id": "9Q8J8S4C3F"
+      },
+      "linux": {
+        "process_names": ["qualys-cloud-agent"],
+        "service_names": ["qualys-cloud-agent"],
+        "linux_packages": ["qualys-cloud-agent"]
+      }
+    },
+    {
+      "id": "cylance",
+      "name": "BlackBerry CylancePROTECT",
+      "vendor": "BlackBerry",
+      "category": "edr",
+      "platforms": ["windows", "macos", "linux"],
+      "windows": {
+        "process_names": ["CylanceSvc.exe"],
+        "service_names": ["CylanceSvc"],
+        "install_paths": ["%ProgramFiles%\\Cylance\\Desktop\\CylanceSvc.exe"],
+        "windows_signer": "Cylance"
+      },
+      "macos": {
+        "process_names": ["CylanceSvc"],
+        "service_names": ["com.cylance.Agent"],
+        "bundle_ids": ["com.cylance.CylanceUI"],
+        "macos_team_id": "6G5M7D35B4"
+      },
+      "linux": {
+        "process_names": ["cylancesvc"],
+        "service_names": ["cylancesvc"],
+        "linux_packages": ["cylance-protect"]
+      }
+    },
+    {
+      "id": "arctic_wolf",
+      "name": "Arctic Wolf Agent",
+      "vendor": "Arctic Wolf",
+      "category": "edr",
+      "platforms": ["windows", "macos", "linux"],
+      "windows": {
+        "process_names": ["arcticwolf-agent.exe", "aurora-agent.exe"],
+        "service_names": ["ArcticWolfAgent", "AuroraAgent"],
+        "install_paths": ["%ProgramFiles%\\Arctic Wolf Networks\\Agent\\arcticwolf-agent.exe"],
+        "windows_signer": "Arctic Wolf"
+      },
+      "macos": {
+        "process_names": ["arcticwolf-agent", "aurora-agent"],
+        "service_names": ["com.arcticwolf.agent"],
+        "bundle_ids": ["com.arcticwolf.agent"],
+        "macos_team_id": "5S8R2M7S5L"
+      },
+      "linux": {
+        "process_names": ["arcticwolf-agent"],
+        "service_names": ["arcticwolf-agent"],
+        "linux_packages": ["arcticwolf-agent"]
+      }
+    },
+    {
+      "id": "avast_business",
+      "name": "Avast / AVG Business Security",
+      "vendor": "Gen Digital",
+      "category": "av",
+      "platforms": ["windows", "macos"],
+      "windows": {
+        "process_names": ["AvastSvc.exe", "AVGSvc.exe"],
+        "service_names": ["avast! Antivirus", "AVG Antivirus"],
+        "install_paths": ["%ProgramFiles%\\Avast Software\\Avast\\AvastSvc.exe"],
+        "windows_signer": "Avast"
+      },
+      "macos": {
+        "process_names": ["com.avast.daemon", "com.avg.daemon"],
+        "service_names": ["com.avast.daemon"],
+        "bundle_ids": ["com.avast.MacAvast"],
+        "macos_team_id": "6H4JY2283W"
+      }
+    },
+    {
+      "id": "webroot",
+      "name": "Webroot SecureAnywhere",
+      "vendor": "OpenText",
+      "category": "av",
+      "platforms": ["windows", "macos"],
+      "windows": {
+        "process_names": ["WRSA.exe"],
+        "service_names": ["WRSVC"],
+        "install_paths": ["%ProgramFiles%\\Webroot\\WRSA.exe"],
+        "windows_signer": "Webroot"
+      },
+      "macos": {
+        "process_names": ["WSDaemon"],
+        "service_names": ["com.webroot.security.mac"],
+        "bundle_ids": ["com.webroot.Webroot-SecureAnywhere"],
+        "macos_team_id": "49Q4M4P79M"
+      }
+    },
+    {
+      "id": "watchguard_epdr",
+      "name": "WatchGuard EPDR / Panda",
+      "vendor": "WatchGuard",
+      "category": "edr",
+      "platforms": ["windows", "macos", "linux"],
+      "windows": {
+        "process_names": ["PSUAMain.exe", "PSANHost.exe", "PandaAgent.exe"],
+        "service_names": ["PSUAMain", "PSANHost"],
+        "install_paths": ["%ProgramFiles%\\Panda Security\\Panda Security Protection\\PSUAMain.exe"],
+        "windows_signer": "WatchGuard"
+      },
+      "macos": {
+        "process_names": ["EndpointProtectionDaemon"],
+        "service_names": ["com.pandasecurity.endpoint"],
+        "bundle_ids": ["com.watchguard.epdr"],
+        "macos_team_id": "67Y9V93F96"
+      },
+      "linux": {
+        "process_names": ["protection-agent"],
+        "service_names": ["protection-agent"],
+        "linux_packages": ["protection-agent"]
+      }
+    },
+    {
+      "id": "deep_instinct",
+      "name": "Deep Instinct",
+      "vendor": "Deep Instinct",
+      "category": "edr",
+      "platforms": ["windows", "macos"],
+      "windows": {
+        "process_names": ["DeepSvc.exe"],
+        "service_names": ["DeepSvc"],
+        "install_paths": ["%ProgramFiles%\\Deep Instinct\\DeepSvc.exe"],
+        "windows_signer": "Deep Instinct"
+      },
+      "macos": {
+        "process_names": ["DeepAgent"],
+        "service_names": ["com.deepinstinct.agent"],
+        "bundle_ids": ["com.deepinstinct.DeepAgent"],
+        "macos_team_id": "2T83Z846V5"
+      }
+    },
+    {
+      "id": "wazuh",
+      "name": "Wazuh agent",
+      "vendor": "Wazuh",
+      "category": "telemetry",
+      "platforms": ["windows", "macos", "linux"],
+      "windows": {
+        "process_names": ["wazuh-agent.exe"],
+        "service_names": ["WazuhSvc"],
+        "install_paths": ["%ProgramFiles(x86)%\\ossec-agent\\wazuh-agent.exe"],
+        "windows_signer": "Wazuh"
+      },
+      "macos": {
+        "process_names": ["wazuh-agentd"],
+        "service_names": ["com.wazuh.agent"],
+        "bundle_ids": ["com.wazuh.agent"],
+        "macos_team_id": "4C25Z84S4R"
+      },
+      "linux": {
+        "process_names": ["wazuh-agentd"],
+        "service_names": ["wazuh-agent"],
+        "linux_packages": ["wazuh-agent"]
+      }
+    },
+    {
+      "id": "osquery",
+      "name": "osquery",
+      "vendor": "osquery",
+      "category": "telemetry",
+      "platforms": ["windows", "macos", "linux"],
+      "windows": {
+        "process_names": ["osqueryd.exe"],
+        "service_names": ["osqueryd"],
+        "install_paths": ["%ProgramFiles%\\osquery\\osqueryd\\osqueryd.exe"],
+        "windows_signer": "osquery"
+      },
+      "macos": {
+        "process_names": ["osqueryd"],
+        "service_names": ["io.osquery.agent"],
+        "macos_team_id": "3522FA9PXF"
+      },
+      "linux": {
+        "process_names": ["osqueryd"],
+        "service_names": ["osqueryd"],
+        "linux_packages": ["osquery"]
+      }
+    },
+    {
+      "id": "clamav",
+      "name": "ClamAV daemon",
+      "vendor": "Cisco Talos",
+      "category": "av",
+      "platforms": ["linux"],
+      "linux": {
+        "process_names": ["clamd"],
+        "service_names": ["clamav-daemon", "clamd"],
+        "linux_packages": ["clamav-daemon", "clamd"]
+      }
+    },
+    {
+      "id": "microsoft_intune_agent",
+      "name": "Microsoft Intune Agent",
+      "vendor": "Microsoft",
+      "category": "management",
+      "platforms": ["macos", "linux"],
+      "macos": {
+        "process_names": ["IntuneMdmDaemon"],
+        "service_names": ["com.microsoft.intune.daemon"],
+        "bundle_ids": ["com.microsoft.CompanyPortalMac"],
+        "macos_team_id": "UBF8T346G9"
+      },
+      "linux": {
+        "process_names": ["intune-daemon", "microsoft-identity-broker"],
+        "service_names": ["intune-daemon"],
+        "linux_packages": ["intune-portal"]
+      }
+    },
+    {
+      "id": "jamf_protect",
+      "name": "Jamf Protect",
+      "vendor": "Jamf",
+      "category": "edr",
+      "platforms": ["macos"],
+      "macos": {
+        "process_names": ["JamfProtect", "protect"],
+        "service_names": ["com.jamf.protect.daemon"],
+        "bundle_ids": ["com.jamf.protect"],
+        "macos_team_id": "483DWKW443"
+      }
+    }
+  ]
+}

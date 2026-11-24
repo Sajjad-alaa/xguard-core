@@ -10,6 +10,7 @@ import type {
   DevicePostureOsType,
   DevicePostureVersionCatalog,
   DevicePostureVersionOption,
+  EdrMatchMode,
 } from '../../../../shared/api/types';
 import { DescriptionBlock } from '../../../../shared/components/DescriptionBlock/DescriptionBlock';
 import { useAppForm } from '../../../../shared/form';
@@ -22,12 +23,14 @@ import {
 import { ModalName } from '../../../../shared/hooks/modalControls/modalTypes';
 import type { OpenCEPostureCheckModal } from '../../../../shared/hooks/modalControls/types';
 import { Divider } from '../../../../shared/xguard-ui/components/Divider/Divider';
+import { Input } from '../../../../shared/xguard-ui/components/Input/Input';
 import { Modal } from '../../../../shared/xguard-ui/components/Modal/Modal';
 import { ModalControls } from '../../../../shared/xguard-ui/components/ModalControls/ModalControls';
 import { SizedBox } from '../../../../shared/xguard-ui/components/SizedBox/SizedBox';
 import { Snackbar } from '../../../../shared/xguard-ui/providers/snackbar/snackbar';
 import { ThemeSpacing } from '../../../../shared/xguard-ui/types';
 import { isPresent } from '../../../../shared/xguard-ui/utils/isPresent';
+import { CustomChecksSection } from './CustomChecksSection';
 import {
   ageOptions,
   CHOICE_CUSTOM,
@@ -120,6 +123,8 @@ type BoolField =
   | 'windows_firewall'
   | 'windows_screen_lock'
   | 'windows_antivirus'
+  | 'windows_security_center_required'
+  | 'windows_defender_realtime_required'
   | 'windows_domain'
   | 'macos_disk_encryption'
   | 'macos_firewall'
@@ -240,6 +245,20 @@ const ModalContent = ({
     android: s.values.android_hardware_key,
   }));
   const agents = versions.probes?.edr_agents ?? FALLBACK_AGENTS;
+  const [edrSearch, setEdrSearch] = useState<Record<DesktopSystem, string>>({
+    windows: '',
+    macos: '',
+    linux: '',
+  });
+  const edrModeOptions: { key: EdrMatchMode; label: string; value: EdrMatchMode }[] = [
+    { key: 'all', label: m.posture_checks_form_edr_mode_all(), value: 'all' },
+    { key: 'any', label: m.posture_checks_form_edr_mode_any(), value: 'any' },
+    {
+      key: 'any_catalog',
+      label: m.posture_checks_form_edr_mode_any_catalog(),
+      value: 'any_catalog',
+    },
+  ];
 
   const checkbox = (name: BoolField, text: string) => (
     <form.AppField name={name}>
@@ -333,46 +352,116 @@ const ModalContent = ({
     </div>
   );
   /** The enterprise probes of a desktop system, below its other checks. */
-  const desktopProbes = (os: DesktopSystem, mdmLabel: string, helpText: string) => (
-    <div className="probe-group">
-      <p className="probe-group-label">{m.posture_checks_form_label_edr_agents()}</p>
-      <div className="probe-agents">
-        {agents
-          .filter((agent) => agent.platforms.includes(os))
-          .map((agent) => (
-            <form.AppField key={agent.id} name={`${os}_edr`}>
-              {(field) => <field.FormCheckbox value={agent.id} text={agent.label} />}
+  const desktopProbes = (os: DesktopSystem, mdmLabel: string, helpText: string) => {
+    const query = edrSearch[os].trim().toLowerCase();
+    const platformAgents = agents.filter((agent) => agent.platforms.includes(os));
+    const filteredAgents = query
+      ? platformAgents.filter((agent) =>
+          [agent.label, agent.id, agent.vendor ?? '', agent.category ?? '']
+            .join(' ')
+            .toLowerCase()
+            .includes(query),
+        )
+      : platformAgents;
+
+    return (
+      <>
+        <div className="probe-group">
+          <div className="probe-edr-header">
+            <p className="probe-group-label">
+              {m.posture_checks_form_label_edr_agents()}
+            </p>
+            {versions.probes?.catalog_version && (
+              <span
+                className="probe-edr-meta"
+                title={versions.probes.catalog_updated_notes}
+              >
+                {m.posture_checks_form_edr_catalog_meta({
+                  version: versions.probes.catalog_version,
+                })}
+              </span>
+            )}
+          </div>
+          <Input
+            notNull
+            type="search"
+            value={edrSearch[os]}
+            placeholder={m.posture_checks_form_edr_search()}
+            onChange={(val) =>
+              setEdrSearch((prev) => ({ ...prev, [os]: String(val ?? '') }))
+            }
+            testId={`${os}-edr-search`}
+          />
+          {filteredAgents.length === 0 ? (
+            <p className="os-rule-help">{m.posture_checks_form_edr_empty()}</p>
+          ) : (
+            <div className="probe-agents">
+              {filteredAgents.map((agent) => (
+                <div key={agent.id} className="probe-edr-item">
+                  <form.AppField name={`${os}_edr`}>
+                    {(field) => (
+                      <field.FormCheckbox value={agent.id} text={agent.label} />
+                    )}
+                  </form.AppField>
+                  {(agent.vendor || agent.category) && (
+                    <span className="probe-edr-item-meta">
+                      {[agent.vendor, agent.category].filter(Boolean).join(' · ')}
+                    </span>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+          <form.AppField name={`${os}_edr_match_mode`}>
+            {(field) => (
+              <field.FormSelect
+                label={m.posture_checks_form_edr_mode_label()}
+                options={edrModeOptions}
+              />
+            )}
+          </form.AppField>
+          {shown[`${os}_domain`] && (
+            <form.AppField name={`${os}_domain_name`}>
+              {(field) => (
+                <field.FormInput
+                  label={m.posture_checks_form_label_domain_name()}
+                  helper={m.posture_checks_form_helper_domain_name()}
+                />
+              )}
             </form.AppField>
-          ))}
-      </div>
-      {shown[`${os}_domain`] && (
-        <form.AppField name={`${os}_domain_name`}>
+          )}
+          {checkbox(`${os}_root_ca`, m.posture_checks_condition_root_ca())}
+          {checkbox(`${os}_mdm`, mdmLabel)}
+          {shown[`${os}_mdm`] && (
+            <form.AppField name={`${os}_mdm_host`}>
+              {(field) => (
+                <field.FormInput
+                  label={m.posture_checks_form_label_mdm_host()}
+                  helper={m.posture_checks_form_helper_mdm_host()}
+                />
+              )}
+            </form.AppField>
+          )}
+          {checkbox(
+            `${os}_client_integrity`,
+            m.posture_checks_condition_client_integrity(),
+          )}
+          {checkbox(`${os}_no_debugger`, m.posture_checks_condition_no_debugger())}
+          {checkbox(`${os}_no_forwarding`, m.posture_checks_condition_no_forwarding())}
+          {help(helpText)}
+        </div>
+        <form.AppField name={`${os}_custom_checks`}>
           {(field) => (
-            <field.FormInput
-              label={m.posture_checks_form_label_domain_name()}
-              helper={m.posture_checks_form_helper_domain_name()}
+            <CustomChecksSection
+              os={os}
+              groups={field.state.value}
+              onChange={(next) => field.handleChange(next)}
             />
           )}
         </form.AppField>
-      )}
-      {checkbox(`${os}_root_ca`, m.posture_checks_condition_root_ca())}
-      {checkbox(`${os}_mdm`, mdmLabel)}
-      {shown[`${os}_mdm`] && (
-        <form.AppField name={`${os}_mdm_host`}>
-          {(field) => (
-            <field.FormInput
-              label={m.posture_checks_form_label_mdm_host()}
-              helper={m.posture_checks_form_helper_mdm_host()}
-            />
-          )}
-        </form.AppField>
-      )}
-      {checkbox(`${os}_client_integrity`, m.posture_checks_condition_client_integrity())}
-      {checkbox(`${os}_no_debugger`, m.posture_checks_condition_no_debugger())}
-      {checkbox(`${os}_no_forwarding`, m.posture_checks_condition_no_forwarding())}
-      {help(helpText)}
-    </div>
-  );
+      </>
+    );
+  };
   const clientHelper = m.posture_checks_form_helper_custom_client_version();
   const osHelper = m.posture_checks_form_helper_custom_version();
   const antivirus = m.posture_checks_condition_antivirus_edr();
@@ -456,6 +545,41 @@ const ModalContent = ({
               'windows_antivirus',
               m.posture_checks_wizard_operating_systems_condition_antivirus(),
             )}
+            {checkbox(
+              'windows_security_center_required',
+              m.posture_checks_form_label_windows_security_center(),
+            )}
+            {checkbox(
+              'windows_defender_realtime_required',
+              m.posture_checks_form_label_defender_realtime(),
+            )}
+            <form.AppField name="windows_defender_signature_max_age">
+              {(field) => (
+                <Input
+                  type="number"
+                  label={m.posture_checks_form_label_defender_sig_age()}
+                  placeholder={m.posture_checks_form_placeholder_defender_sig_age()}
+                  value={field.state.value}
+                  onChange={(val) => {
+                    if (val === null || val === '') {
+                      field.handleChange(null);
+                      return;
+                    }
+                    const n = Number(val);
+                    field.handleChange(Number.isNaN(n) ? null : n);
+                  }}
+                  testId="field-windows_defender_signature_max_age"
+                  error={
+                    field.state.meta.errors?.[0]
+                      ? String(
+                          (field.state.meta.errors[0] as { message?: string })?.message ??
+                            field.state.meta.errors[0],
+                        )
+                      : undefined
+                  }
+                />
+              )}
+            </form.AppField>
             {checkbox(
               'windows_domain',
               m.posture_checks_wizard_operating_systems_condition_active_directory(),
@@ -549,6 +673,7 @@ const ModalContent = ({
             )}
             {checkbox('ios_mdm', m.posture_checks_condition_mdm_ios())}
             {hwKeySelect('ios')}
+            <CustomChecksSection os="ios" groups={[]} onChange={() => {}} />
             {help(m.posture_checks_form_help_ios())}
           </div>
         )}
@@ -578,6 +703,15 @@ const ModalContent = ({
             )}
             {ageSelect('android_patch_age', m.posture_checks_form_label_patch_age())}
             {hwKeySelect('android')}
+            <form.AppField name="android_custom_checks">
+              {(field) => (
+                <CustomChecksSection
+                  os="android"
+                  groups={field.state.value}
+                  onChange={(next) => field.handleChange(next)}
+                />
+              )}
+            </form.AppField>
             {help(m.posture_checks_form_help_android())}
           </div>
         )}

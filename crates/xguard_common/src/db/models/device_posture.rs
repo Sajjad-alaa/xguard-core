@@ -10,10 +10,11 @@
 //!
 //! All queries are static strings and load whole sets in one query per table (no N+1).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::NaiveDateTime;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use sqlx::{FromRow, PgConnection, PgExecutor, Type, query, query_as, query_scalar};
 
 use crate::db::{Id, NoId, models::device_hardware_key::HardwareKeyBacking};
@@ -125,6 +126,214 @@ pub struct DevicePosture<I = NoId> {
     pub action: PostureAction,
 }
 
+/// How `required_edr_agents` is evaluated on desktop systems.
+#[derive(
+    Clone, Copy, Debug, Default, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize,
+)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum EdrMatchMode {
+    /// Every listed product must be running and vendor-signed.
+    #[default]
+    All,
+    /// At least one product from the listed entries must be running and vendor-signed.
+    Any,
+    /// Any product from Core's AV/EDR catalog must be running and vendor-signed.
+    AnyCatalog,
+}
+
+impl EdrMatchMode {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Any => "any",
+            Self::AnyCatalog => "any_catalog",
+        }
+    }
+}
+
+impl sqlx::Type<sqlx::Postgres> for EdrMatchMode {
+    fn type_info() -> sqlx::postgres::PgTypeInfo {
+        <String as sqlx::Type<sqlx::Postgres>>::type_info()
+    }
+
+    fn compatible(ty: &sqlx::postgres::PgTypeInfo) -> bool {
+        <&str as sqlx::Type<sqlx::Postgres>>::compatible(ty)
+    }
+}
+
+impl sqlx::Encode<'_, sqlx::Postgres> for EdrMatchMode {
+    fn encode_by_ref(
+        &self,
+        buf: &mut sqlx::postgres::PgArgumentBuffer,
+    ) -> Result<sqlx::encode::IsNull, sqlx::error::BoxDynError> {
+        <String as sqlx::Encode<sqlx::Postgres>>::encode(self.as_str().to_owned(), buf)
+    }
+}
+
+impl<'r> sqlx::Decode<'r, sqlx::Postgres> for EdrMatchMode {
+    fn decode(value: sqlx::postgres::PgValueRef<'r>) -> Result<Self, sqlx::error::BoxDynError> {
+        let raw = <&str as sqlx::Decode<sqlx::Postgres>>::decode(value)?;
+        match raw {
+            "all" => Ok(Self::All),
+            "any" => Ok(Self::Any),
+            "any_catalog" => Ok(Self::AnyCatalog),
+            other => Err(format!("unknown edr_match_mode '{other}'").into()),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum CustomCheckKind {
+    Process,
+    FileExists,
+    FileHash,
+    FileVersion,
+    Registry,
+    Service,
+    Application,
+    ConfigProfile,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum CustomCheckExpect {
+    #[default]
+    Present,
+    Absent,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum GroupLogic {
+    #[default]
+    All,
+    Any,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum RegistryOperator {
+    #[default]
+    Exists,
+    Equals,
+    Contains,
+    AtLeast,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceState {
+    Installed,
+    #[default]
+    Running,
+}
+
+/// One custom posture condition stored on a per-OS rule (`device_posture_os_rule.custom_check_groups`).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct CustomCheckCondition {
+    #[serde(default)]
+    pub id: String,
+    pub kind: CustomCheckKind,
+    #[serde(default)]
+    pub expect: CustomCheckExpect,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry_value_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry_op: Option<RegistryOperator>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry_expected: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_state: Option<ServiceState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
+}
+
+impl CustomCheckCondition {
+    /// Canonical probe digest excluding `expect` and `label` so identical client probes
+    /// deduplicate across policies and OS rules.
+    #[must_use]
+    pub fn canonical_probe_id(&self) -> String {
+        let mut hasher = Sha256::new();
+        let kind_str = match self.kind {
+            CustomCheckKind::Process => "process",
+            CustomCheckKind::FileExists => "file_exists",
+            CustomCheckKind::FileHash => "file_hash",
+            CustomCheckKind::FileVersion => "file_version",
+            CustomCheckKind::Registry => "registry",
+            CustomCheckKind::Service => "service",
+            CustomCheckKind::Application => "application",
+            CustomCheckKind::ConfigProfile => "config_profile",
+        };
+        hasher.update(kind_str.as_bytes());
+        for field in [
+            self.name.as_deref(),
+            self.path.as_deref(),
+            self.signer.as_deref(),
+            self.sha256.as_deref(),
+            self.min_version.as_deref(),
+            self.registry_value_name.as_deref(),
+            self.registry_op.map(|op| match op {
+                RegistryOperator::Exists => "exists",
+                RegistryOperator::Equals => "equals",
+                RegistryOperator::Contains => "contains",
+                RegistryOperator::AtLeast => "at_least",
+            }),
+            self.registry_expected.as_deref(),
+            self.service_state.map(|st| match st {
+                ServiceState::Installed => "installed",
+                ServiceState::Running => "running",
+            }),
+            self.profile_id.as_deref(),
+        ] {
+            hasher.update(b"\x1f");
+            if let Some(value) = field {
+                hasher.update(value.as_bytes());
+            }
+        }
+        let digest = hasher.finalize();
+        let mut hex = String::with_capacity(19);
+        hex.push_str("cc_");
+        for byte in &digest[..8] {
+            use std::fmt::Write;
+            let _ = write!(hex, "{byte:02x}");
+        }
+        hex
+    }
+}
+
+/// An AND/OR group of custom check conditions. Every group on an OS rule must pass.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct CustomCheckGroup {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub logic: GroupLogic,
+    #[serde(default)]
+    pub conditions: Vec<CustomCheckCondition>,
+}
+
 /// The requirements of a policy for one operating system. `None` and `Some(false)` both mean
 /// "not required".
 #[derive(Clone, Debug, Default, Deserialize, FromRow, PartialEq, Eq, Serialize)]
@@ -148,6 +357,22 @@ pub struct DevicePostureOsRule {
     pub android_security_patch_level_max_age: Option<i32>,
     /// EDR agents that must be running and signed by their vendor (agent IDs).
     pub required_edr_agents: Vec<String>,
+    /// How `required_edr_agents` is matched (`all`, `any`, or `any_catalog`).
+    #[serde(default)]
+    pub edr_match_mode: EdrMatchMode,
+    /// Windows: require any registered antivirus in `root/SecurityCenter2` enabled and up to date.
+    #[serde(default)]
+    pub windows_security_center_required: bool,
+    /// Windows: require Microsoft Defender real-time protection on.
+    #[serde(default)]
+    pub defender_realtime_required: bool,
+    /// Windows: maximum Microsoft Defender signature age in days.
+    #[serde(default)]
+    pub defender_signature_max_age_days: Option<i32>,
+    /// Admin-defined custom check groups (`AND` across groups, `all`/`any` inside a group).
+    #[serde(default)]
+    #[cfg_attr(feature = "openapi", schema(value_type = Vec<CustomCheckGroup>))]
+    pub custom_check_groups: sqlx::types::Json<Vec<CustomCheckGroup>>,
     /// The policy's root CA thumbprints must be in the machine trust store.
     pub trust_anchor_required: Option<bool>,
     /// Enrolled in device management (MDM, Fleet, work profile, managed app configuration).
@@ -171,8 +396,8 @@ pub struct DevicePostureOsRule {
     pub hardware_key_attestation_required: Option<bool>,
 }
 
-/// Process watchlist and root CA thumbprints of a location's policies, merged: what the client
-/// looks for when it collects posture facts for the location.
+/// Process watchlist, root CA thumbprints, custom checks, and catalog probes of a location's
+/// policies, merged: what the client looks for when it collects posture facts for the location.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PostureProbeLists {
     /// Whether the location has any posture policy.
@@ -181,6 +406,14 @@ pub struct PostureProbeLists {
     pub forbidden_processes: Vec<String>,
     /// Sorted, without duplicates.
     pub trusted_root_sha256: Vec<String>,
+    /// Deduplicated custom posture checks referenced across the location's policies.
+    pub custom_checks: Vec<CustomCheckCondition>,
+    /// Catalog AV/EDR product IDs referenced by rules using `All` or `Any`.
+    pub catalog_product_ids: Vec<String>,
+    /// Whether any rule uses `EdrMatchMode::AnyCatalog` (send the full catalog).
+    pub all_catalog_products: bool,
+    /// Whether any Windows rule needs Security Center / Defender AV status.
+    pub collect_windows_av_status: bool,
 }
 
 /// A policy together with its rules and the locations it is attached to.
@@ -228,7 +461,9 @@ macro_rules! os_rule_columns {
          firewall_required, screen_lock_required, antivirus_required, \
          ad_domain_joined_required, device_integrity_required, \
          security_update_max_age, android_security_patch_level_max_age, \
-         required_edr_agents, trust_anchor_required, mdm_enrolled_required, mdm_server_host, \
+         required_edr_agents, edr_match_mode, windows_security_center_required, \
+         defender_realtime_required, defender_signature_max_age_days, custom_check_groups, \
+         trust_anchor_required, mdm_enrolled_required, mdm_server_host, \
          client_integrity_required, no_debugger_required, ip_forwarding_disabled_required, \
          ad_domain_name, developer_mode_disabled_required, hardware_key_min_backing, \
          hardware_key_attestation_required"
@@ -300,9 +535,24 @@ impl DevicePosture<Id> {
         executor: E,
         location_id: Id,
     ) -> sqlx::Result<PostureProbeLists> {
-        let rows: Vec<(Vec<String>, Vec<String>)> = query_as(
-            "SELECT p.forbidden_processes, p.trusted_root_sha256 \
-             FROM device_posture p JOIN device_posture_location l ON l.posture_id = p.id \
+        #[allow(clippy::type_complexity)]
+        let rows: Vec<(
+            Vec<String>,
+            Vec<String>,
+            Option<Vec<String>>,
+            Option<EdrMatchMode>,
+            Option<bool>,
+            Option<bool>,
+            Option<i32>,
+            Option<sqlx::types::Json<Vec<CustomCheckGroup>>>,
+        )> = query_as(
+            "SELECT p.forbidden_processes, p.trusted_root_sha256, \
+             r.required_edr_agents, r.edr_match_mode, \
+             r.windows_security_center_required, r.defender_realtime_required, \
+             r.defender_signature_max_age_days, r.custom_check_groups \
+             FROM device_posture p \
+             JOIN device_posture_location l ON l.posture_id = p.id \
+             LEFT JOIN device_posture_os_rule r ON r.posture_id = p.id \
              WHERE l.location_id = $1",
         )
         .bind(location_id)
@@ -312,14 +562,41 @@ impl DevicePosture<Id> {
             has_policies: !rows.is_empty(),
             ..PostureProbeLists::default()
         };
-        for (processes, roots) in rows {
+        if rows.is_empty() {
+            return Ok(lists);
+        }
+        let mut seen_check_ids = HashSet::new();
+        for (processes, roots, edr_ids, mode, wsc_req, def_rt, def_age, groups) in rows {
             lists.forbidden_processes.extend(processes);
             lists.trusted_root_sha256.extend(roots);
+            if mode == Some(EdrMatchMode::AnyCatalog) {
+                lists.all_catalog_products = true;
+            }
+            if let Some(ids) = edr_ids {
+                lists.catalog_product_ids.extend(ids);
+            }
+            if wsc_req == Some(true) || def_rt == Some(true) || def_age.is_some() {
+                lists.collect_windows_av_status = true;
+            }
+            if let Some(groups) = groups {
+                for group in groups.0 {
+                    for mut cond in group.conditions {
+                        if cond.id.is_empty() {
+                            cond.id = cond.canonical_probe_id();
+                        }
+                        if seen_check_ids.insert(cond.id.clone()) {
+                            lists.custom_checks.push(cond);
+                        }
+                    }
+                }
+            }
         }
         lists.forbidden_processes.sort_unstable();
         lists.forbidden_processes.dedup();
         lists.trusted_root_sha256.sort_unstable();
         lists.trusted_root_sha256.dedup();
+        lists.catalog_product_ids.sort_unstable();
+        lists.catalog_product_ids.dedup();
         Ok(lists)
     }
 
@@ -383,14 +660,16 @@ impl DevicePosture<Id> {
                  min_kernel_version, disk_encryption_required, firewall_required, \
                  screen_lock_required, antivirus_required, ad_domain_joined_required, \
                  device_integrity_required, security_update_max_age, \
-                 android_security_patch_level_max_age, required_edr_agents, \
+                 android_security_patch_level_max_age, required_edr_agents, edr_match_mode, \
+                 windows_security_center_required, defender_realtime_required, \
+                 defender_signature_max_age_days, custom_check_groups, \
                  trust_anchor_required, mdm_enrolled_required, mdm_server_host, \
                  client_integrity_required, no_debugger_required, \
                  ip_forwarding_disabled_required, ad_domain_name, \
                  developer_mode_disabled_required, hardware_key_min_backing, \
                  hardware_key_attestation_required) \
                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, \
-                 $17, $18, $19, $20, $21, $22, $23)",
+                 $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28)",
             )
             .bind(self.id)
             .bind(rule.os_type)
@@ -405,6 +684,11 @@ impl DevicePosture<Id> {
             .bind(rule.security_update_max_age)
             .bind(rule.android_security_patch_level_max_age)
             .bind(&rule.required_edr_agents)
+            .bind(rule.edr_match_mode)
+            .bind(rule.windows_security_center_required)
+            .bind(rule.defender_realtime_required)
+            .bind(rule.defender_signature_max_age_days)
+            .bind(&rule.custom_check_groups)
             .bind(rule.trust_anchor_required)
             .bind(rule.mdm_enrolled_required)
             .bind(&rule.mdm_server_host)

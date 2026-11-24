@@ -958,3 +958,87 @@ async fn test_device_hardware_key_view_and_admin_revoke(
         StatusCode::NOT_FOUND
     );
 }
+
+#[sqlx::test]
+async fn custom_checks_and_av_catalog_api_roundtrip(_: PgPoolOptions, options: PgConnectOptions) {
+    let pool = setup_pool(options).await;
+    let (mut client, _state) = make_test_client(pool.clone()).await;
+    authenticate_admin(&mut client).await;
+
+    // Catalog endpoint returns version + all 34 AV/EDR products.
+    let versions: Value = client
+        .get("/api/v1/device-posture/versions")
+        .send()
+        .await
+        .json()
+        .await;
+    assert_eq!(versions["probes"]["catalog_version"], "2026.11.1");
+    assert_eq!(
+        versions["probes"]["edr_agents"].as_array().unwrap().len(),
+        34
+    );
+
+    let body = json!({
+        "name": "Custom AV and File",
+        "os_rules": [
+            {
+                "os_type": "windows",
+                "edr_match_mode": "any",
+                "required_edr_agents": ["bitdefender", "trend_micro"],
+                "windows_security_center_required": true,
+                "defender_realtime_required": true,
+                "defender_signature_max_age_days": 3,
+                "custom_check_groups": [
+                    {
+                        "logic": "any",
+                        "conditions": [
+                            {
+                                "kind": "file_exists",
+                                "expect": "present",
+                                "label": "Corp Marker",
+                                "path": "%ProgramData%\\Corp\\marker.txt"
+                            },
+                            {
+                                "kind": "registry",
+                                "expect": "present",
+                                "path": "HKEY_LOCAL_MACHINE\\SOFTWARE\\Corp",
+                                "registry_value_name": "Compliant",
+                                "registry_op": "equals",
+                                "registry_expected": "1"
+                            }
+                        ]
+                    }
+                ]
+            }
+        ]
+    });
+    let resp = client.post("/api/v1/device-posture").json(&body).send().await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let created: Value = resp.json().await;
+    let win = &created["os_rules"][0];
+    assert_eq!(win["edr_match_mode"], "any");
+    assert_eq!(win["windows_security_center_required"], true);
+    assert_eq!(win["defender_realtime_required"], true);
+    assert_eq!(win["defender_signature_max_age_days"], 3);
+    let groups = win["custom_check_groups"].as_array().unwrap();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(
+        groups[0]["conditions"][1]["path"],
+        "HKLM\\SOFTWARE\\Corp"
+    );
+    assert!(groups[0]["conditions"][0]["id"].as_str().unwrap().starts_with("cc_"));
+
+    // Invalid custom checks are refused with 400.
+    for invalid in [
+        json!({"name": "bad-ios", "os_rules": [{"os_type": "ios", "custom_check_groups": [{"logic": "all", "conditions": [{"kind": "file_exists", "path": "/tmp/a"}]}]}]}),
+        json!({"name": "bad-dots", "os_rules": [{"os_type": "linux", "custom_check_groups": [{"logic": "all", "conditions": [{"kind": "file_exists", "path": "/etc/../passwd"}]}]}]}),
+        json!({"name": "bad-hkcr", "os_rules": [{"os_type": "windows", "custom_check_groups": [{"logic": "all", "conditions": [{"kind": "registry", "path": "HKCR\\CLSID", "registry_op": "exists"}]}]}]}),
+    ] {
+        let bad_resp = client
+            .post("/api/v1/device-posture")
+            .json(&invalid)
+            .send()
+            .await;
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST, "{invalid}");
+    }
+}

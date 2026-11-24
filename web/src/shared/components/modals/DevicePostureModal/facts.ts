@@ -48,10 +48,56 @@ const probeRows = (facts: Partial<DevicePostureFacts>): FactRow[] => {
     );
   const matches = (facts.forbidden_processes ?? []).map((found) => found.name);
   return [
+    ...(facts.catalog_version
+      ? [
+          {
+            label: m.posture_device_fact_catalog_version(),
+            value: facts.catalog_version,
+          },
+        ]
+      : []),
     {
       label: m.posture_device_fact_edr_agents(),
       value: agents.length > 0 ? agents.join(', ') : m.posture_device_fact_none(),
     },
+    ...(facts.av_signature_age_days != null
+      ? [
+          {
+            label: m.posture_device_fact_av_signature_age(),
+            value: String(facts.av_signature_age_days),
+          },
+        ]
+      : []),
+    ...(facts.windows_av_products && facts.windows_av_products.length > 0
+      ? [
+          {
+            label: m.posture_device_fact_windows_av(),
+            value: facts.windows_av_products
+              .map((product) => {
+                const details: string[] = [
+                  product.enabled ? 'enabled' : 'disabled',
+                  product.definitions_up_to_date ? 'up to date' : 'outdated defs',
+                ];
+                if (
+                  product.realtime_protection_enabled !== undefined &&
+                  product.realtime_protection_enabled !== null
+                ) {
+                  details.push(
+                    product.realtime_protection_enabled ? 'realtime on' : 'realtime off',
+                  );
+                }
+                if (
+                  product.signature_age_days !== undefined &&
+                  product.signature_age_days !== null
+                ) {
+                  details.push(`${product.signature_age_days}d sig`);
+                }
+                return `${product.product_name} (${details.join(', ')})`;
+              })
+              .join('; '),
+          },
+        ]
+      : []),
     ...(facts.process_watchlist_checked === true
       ? [
           {
@@ -80,6 +126,20 @@ const probeRows = (facts: Partial<DevicePostureFacts>): FactRow[] => {
     },
     ...(facts.domain_name
       ? [{ label: m.posture_device_fact_domain_name(), value: facts.domain_name }]
+      : []),
+    ...(facts.custom_check_results && facts.custom_check_results.length > 0
+      ? [
+          {
+            label: m.posture_device_fact_custom_checks(),
+            value: facts.custom_check_results
+              .map((res) =>
+                res.matched_detail
+                  ? `${res.id}: ${res.outcome} (${res.matched_detail})`
+                  : `${res.id}: ${res.outcome}`,
+              )
+              .join('; '),
+          },
+        ]
       : []),
   ];
 };
