@@ -1,0 +1,490 @@
+//! Unit tests of the continuous posture state: pure, no database, explicit time.
+
+use std::{
+    collections::{HashMap, HashSet},
+    time::{Duration, Instant},
+};
+
+use xguard_common::db::models::device_posture::PostureAction;
+
+use super::state::{
+    ActiveSession, Compliance, Expired, FULL_REPORT_PERIOD, Key, REPORTS_STOPPED, Rejection,
+    ReportPlan, Settings, Store, Transition,
+};
+
+const KEY: Key = (7, 3);
+const PUBKEY: &str = "device-public-key";
+const TOKEN: &str = "token-digest";
+const DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const OTHER_DIGEST: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+
+fn settings(action: PostureAction) -> Settings {
+    Settings::new(5, 2, action)
+}
+
+/// A store tracking session 11 of [`KEY`], started at `t0`.
+fn store(t0: Instant, action: PostureAction) -> Store {
+    let mut store = Store::default();
+    assert!(store.upsert(KEY, Some(11), settings(action), false, 0, t0, t0));
+    store.set_credentials(KEY, PUBKEY, vec![TOKEN.into()]);
+    store
+}
+
+fn nonce(store: &mut Store, now: Instant) -> String {
+    store.challenge(&KEY, 0, now).unwrap().nonce
+}
+
+/// Accepts one full report with [`DIGEST`] at `now`.
+fn full_report(store: &mut Store, sequence: u64, now: Instant) {
+    let nonce = nonce(store, now);
+    assert_eq!(
+        store.begin_report(&KEY, &nonce, sequence, None, 0, now),
+        Ok(ReportPlan::Evaluate)
+    );
+    assert_eq!(
+        store.apply_evaluation(&KEY, &[], DIGEST.into(), 0, now),
+        None
+    );
+}
+
+#[test]
+fn settings_and_deadlines() {
+    let settings = Settings::new(5, 2, PostureAction::Disconnect);
+    assert_eq!(settings.interval, Duration::from_mins(5));
+    assert_eq!(settings.nonce_ttl(), Duration::from_mins(10));
+    let t0 = Instant::now();
+    // Two intervals, plus 10% for jitter, plus 30 s for scanning and the network.
+    assert_eq!(
+        settings.deadline(t0) - t0,
+        Duration::from_secs(600 + 30 + 30)
+    );
+    // Out-of-range values are clamped.
+    let clamped = Settings::new(0, 99, PostureAction::Alert);
+    assert_eq!(clamped.interval, Duration::from_mins(1));
+    assert_eq!(clamped.grace, 10);
+}
+
+#[test]
+fn nonce_is_single_use_and_expires() {
+    let t0 = Instant::now();
+    let mut store = store(t0, PostureAction::Disconnect);
+    // Without a challenge there is nothing to answer.
+    assert_eq!(
+        store.begin_report(&KEY, &"0".repeat(64), 1, None, 0, t0),
+        Err(Rejection::NonceInvalid("no outstanding nonce"))
+    );
+    let challenge = store.challenge(&KEY, 0, t0).unwrap();
+    assert_eq!(challenge.nonce.len(), 64);
+    assert_eq!(challenge.expires_in, Duration::from_mins(10));
+    assert!(challenge.full_report_required);
+    assert_eq!(challenge.last_sequence, 0);
+    assert_eq!(
+        store.begin_report(&KEY, &challenge.nonce, 1, None, 0, t0),
+        Ok(ReportPlan::Evaluate)
+    );
+    // Replaying the same report: the nonce is gone.
+    assert_eq!(
+        store.begin_report(&KEY, &challenge.nonce, 2, None, 0, t0),
+        Err(Rejection::NonceInvalid("no outstanding nonce"))
+    );
+    // A wrong nonce consumes the outstanding one too.
+    let fresh = nonce(&mut store, t0);
+    assert_eq!(
+        store.begin_report(&KEY, &"f".repeat(64), 2, None, 0, t0),
+        Err(Rejection::NonceInvalid("unknown nonce"))
+    );
+    assert!(store.begin_report(&KEY, &fresh, 2, None, 0, t0).is_err());
+    // A new challenge replaces the outstanding nonce.
+    let old = nonce(&mut store, t0);
+    let new = nonce(&mut store, t0);
+    assert_ne!(old, new);
+    assert_eq!(
+        store.begin_report(&KEY, &old, 2, None, 0, t0),
+        Err(Rejection::NonceInvalid("unknown nonce"))
+    );
+    // Expired after two intervals.
+    let late = nonce(&mut store, t0);
+    assert_eq!(
+        store.begin_report(&KEY, &late, 2, None, 0, t0 + Duration::from_secs(601)),
+        Err(Rejection::NonceInvalid("expired nonce"))
+    );
+    let in_time = nonce(&mut store, t0);
+    assert_eq!(
+        store.begin_report(&KEY, &in_time, 2, None, 0, t0 + Duration::from_secs(599)),
+        Ok(ReportPlan::Evaluate)
+    );
+}
+
+#[test]
+fn sequence_must_increase() {
+    let t0 = Instant::now();
+    let mut store = store(t0, PostureAction::Disconnect);
+    full_report(&mut store, 5, t0);
+    for stale in [5, 4, 1] {
+        let nonce = nonce(&mut store, t0);
+        assert_eq!(
+            store.begin_report(&KEY, &nonce, stale, None, 0, t0),
+            Err(Rejection::NonceInvalid("sequence number did not increase")),
+            "{stale}"
+        );
+    }
+    // The challenge tells a restarted client where to continue.
+    assert_eq!(store.challenge(&KEY, 0, t0).unwrap().last_sequence, 5);
+    let nonce = nonce(&mut store, t0);
+    assert!(store.begin_report(&KEY, &nonce, 9, None, 0, t0).is_ok());
+    // A new session of the same device keeps the sequence: it never goes back.
+    assert!(store.upsert(
+        KEY,
+        Some(12),
+        settings(PostureAction::Disconnect),
+        false,
+        0,
+        t0,
+        t0
+    ));
+    assert_eq!(store.get(&KEY).unwrap().last_sequence, 9);
+}
+
+#[test]
+fn digest_reports_versus_full_reports() {
+    let t0 = Instant::now();
+    let mut store = store(t0, PostureAction::Disconnect);
+    // No digest held yet: a digest-only report is not accepted.
+    let n = nonce(&mut store, t0);
+    assert_eq!(
+        store.begin_report(&KEY, &n, 1, Some(DIGEST), 0, t0),
+        Ok(ReportPlan::FullRequired)
+    );
+    full_report(&mut store, 2, t0);
+    assert_eq!(store.get(&KEY).unwrap().digest(), Some(DIGEST));
+    let at = t0 + Duration::from_mins(5);
+    let challenge = store.challenge(&KEY, 0, at).unwrap();
+    assert!(!challenge.full_report_required);
+    assert_eq!(
+        store.begin_report(&KEY, &challenge.nonce, 3, Some(DIGEST), 0, at),
+        Ok(ReportPlan::Heartbeat)
+    );
+    // Changed facts: full facts needed.
+    let n = nonce(&mut store, at);
+    assert_eq!(
+        store.begin_report(&KEY, &n, 4, Some(OTHER_DIGEST), 0, at),
+        Ok(ReportPlan::FullRequired)
+    );
+    // Malformed digest.
+    let n = nonce(&mut store, at);
+    assert_eq!(
+        store.begin_report(&KEY, &n, 5, Some("abc"), 0, at),
+        Ok(ReportPlan::FullRequired)
+    );
+    // After the full-report period, a digest is not enough.
+    let later = t0 + FULL_REPORT_PERIOD;
+    let challenge = store.challenge(&KEY, 0, later).unwrap();
+    assert!(challenge.full_report_required);
+    assert_eq!(
+        store.begin_report(&KEY, &challenge.nonce, 6, Some(DIGEST), 0, later),
+        Ok(ReportPlan::FullRequired)
+    );
+    // After a policy change (new generation) neither.
+    full_report(&mut store, 7, later);
+    let challenge = store.challenge(&KEY, 1, later).unwrap();
+    assert!(challenge.full_report_required);
+    assert_eq!(
+        store.begin_report(&KEY, &challenge.nonce, 8, Some(DIGEST), 1, later),
+        Ok(ReportPlan::FullRequired)
+    );
+}
+
+#[test]
+fn deadline_expires_once_and_reports_rearm_it() {
+    let t0 = Instant::now();
+    let mut store = store(t0, PostureAction::Quarantine);
+    let deadline = settings(PostureAction::Quarantine).deadline(t0);
+    assert_eq!(store.next_deadline(), Some(deadline));
+    assert!(store.expire(deadline - Duration::from_secs(1)).is_empty());
+
+    // A heartbeat at 5 minutes moves the deadline.
+    let t5 = t0 + Duration::from_mins(5);
+    full_report(&mut store, 1, t5);
+    assert_eq!(
+        store.next_deadline(),
+        Some(settings(PostureAction::Quarantine).deadline(t5))
+    );
+    assert!(store.expire(deadline).is_empty());
+    let t10 = t0 + Duration::from_mins(10);
+    let n = nonce(&mut store, t10);
+    assert_eq!(
+        store.begin_report(&KEY, &n, 2, Some(DIGEST), 0, t10),
+        Ok(ReportPlan::Heartbeat)
+    );
+    let deadline = settings(PostureAction::Quarantine).deadline(t10);
+    assert_eq!(store.next_deadline(), Some(deadline));
+
+    // A digest that is not accepted does not count as a report.
+    let t15 = t0 + Duration::from_mins(15);
+    let n = nonce(&mut store, t15);
+    assert_eq!(
+        store.begin_report(&KEY, &n, 3, Some(OTHER_DIGEST), 0, t15),
+        Ok(ReportPlan::FullRequired)
+    );
+    assert_eq!(store.next_deadline(), Some(deadline));
+
+    // Missed reports: expires once, as a change from compliant.
+    let expired = store.expire(deadline);
+    assert_eq!(
+        expired,
+        vec![Expired {
+            key: KEY,
+            session_id: Some(11),
+            action: PostureAction::Quarantine,
+            transition: true,
+        }]
+    );
+    assert_eq!(
+        store.get(&KEY).unwrap().compliance,
+        Compliance::Failing {
+            checks: vec![REPORTS_STOPPED.into()],
+            reports_stopped: true,
+        }
+    );
+    assert_eq!(store.next_deadline(), None);
+    assert!(store.expire(deadline + Duration::from_hours(1)).is_empty());
+    // Reports resumed: the digest is not trusted any more, full facts are required.
+    let n = nonce(&mut store, deadline);
+    assert_eq!(
+        store.begin_report(&KEY, &n, 4, Some(DIGEST), 0, deadline),
+        Ok(ReportPlan::FullRequired)
+    );
+}
+
+#[test]
+fn transitions_are_reported_only_on_change() {
+    let t0 = Instant::now();
+    let mut store = store(t0, PostureAction::Alert);
+    let failing = vec!["disk encryption is required".to_owned()];
+    assert_eq!(
+        store.apply_evaluation(&KEY, &[], DIGEST.into(), 0, t0),
+        None
+    );
+    assert_eq!(
+        store.apply_evaluation(&KEY, &failing, OTHER_DIGEST.into(), 0, t0),
+        Some(Transition::Failed {
+            checks: failing.clone(),
+            reports_stopped: false,
+        })
+    );
+    // Still failing (even for another reason): no new event.
+    assert_eq!(
+        store.apply_evaluation(&KEY, &failing, OTHER_DIGEST.into(), 0, t0),
+        None
+    );
+    assert_eq!(
+        store.apply_evaluation(&KEY, &["firewall is required".into()], DIGEST.into(), 0, t0),
+        None
+    );
+    assert_eq!(
+        store.apply_evaluation(&KEY, &[], DIGEST.into(), 0, t0),
+        Some(Transition::Restored {
+            was_quarantined: false
+        })
+    );
+    assert_eq!(
+        store.apply_evaluation(&KEY, &[], DIGEST.into(), 0, t0),
+        None
+    );
+
+    // An alert-only session that stopped reporting is reported once; when it was already
+    // failing it is not reported again.
+    assert!(
+        store
+            .apply_evaluation(&KEY, &failing, OTHER_DIGEST.into(), 0, t0)
+            .is_some()
+    );
+    let expired = store.expire(t0 + Duration::from_hours(1));
+    assert_eq!(expired.len(), 1);
+    assert!(!expired[0].transition);
+}
+
+#[test]
+fn quarantine_keeps_reporting_without_deadline() {
+    let t0 = Instant::now();
+    let mut store = store(t0, PostureAction::Quarantine);
+    let failing = vec!["firewall is required".to_owned()];
+    assert!(
+        store
+            .apply_evaluation(&KEY, &failing, DIGEST.into(), 0, t0)
+            .is_some()
+    );
+    store.set_quarantined(&KEY, true);
+    let state = store.get(&KEY).unwrap();
+    assert!(state.quarantined);
+    assert_eq!(state.session_id, None);
+    assert_eq!(store.next_deadline(), None);
+    // The device keeps reporting; heartbeats do not arm a deadline.
+    let t5 = t0 + Duration::from_mins(5);
+    let n = nonce(&mut store, t5);
+    assert_eq!(
+        store.begin_report(&KEY, &n, 1, Some(DIGEST), 0, t5),
+        Ok(ReportPlan::Heartbeat)
+    );
+    assert_eq!(store.next_deadline(), None);
+    // A compliant full report lifts it.
+    let n = nonce(&mut store, t5);
+    assert_eq!(
+        store.begin_report(&KEY, &n, 2, None, 0, t5),
+        Ok(ReportPlan::Evaluate)
+    );
+    assert_eq!(
+        store.apply_evaluation(&KEY, &[], OTHER_DIGEST.into(), 0, t5),
+        Some(Transition::Restored {
+            was_quarantined: true
+        })
+    );
+    assert_eq!(store.next_deadline(), None);
+}
+
+#[test]
+fn rate_limit_per_session() {
+    let t0 = Instant::now();
+    let mut store = store(t0, PostureAction::Disconnect);
+    // A burst of three, then refused.
+    for _ in 0..3 {
+        assert_eq!(store.take_rate(&KEY, t0), Ok(()));
+    }
+    assert_eq!(store.take_rate(&KEY, t0), Err(Rejection::RateLimited));
+    // Two per interval: one more after half an interval, not before.
+    assert_eq!(
+        store.take_rate(&KEY, t0 + Duration::from_secs(140)),
+        Err(Rejection::RateLimited)
+    );
+    assert_eq!(store.take_rate(&KEY, t0 + Duration::from_secs(160)), Ok(()));
+    // A steady report every interval (with jitter) is never limited.
+    let mut at = t0 + Duration::from_secs(160);
+    for step in 0..50u64 {
+        at += Duration::from_secs(if step % 2 == 0 { 270 } else { 330 });
+        assert_eq!(store.take_rate(&KEY, at), Ok(()), "{step}");
+    }
+    // Another session has its own budget.
+    let other = (8, 3);
+    assert!(store.upsert(
+        other,
+        Some(12),
+        settings(PostureAction::Disconnect),
+        false,
+        0,
+        t0,
+        t0
+    ));
+    assert_eq!(store.take_rate(&other, t0), Ok(()));
+    assert_eq!(
+        store.take_rate(&(99, 99), t0),
+        Err(Rejection::Unauthenticated)
+    );
+}
+
+#[test]
+fn authentication_uses_cached_token_digests() {
+    let t0 = Instant::now();
+    let store = store(t0, PostureAction::Disconnect);
+    assert_eq!(store.authenticate(PUBKEY, 3, TOKEN), Some(KEY));
+    assert_eq!(store.authenticate(PUBKEY, 3, "other-digest"), None);
+    assert_eq!(store.authenticate(PUBKEY, 4, TOKEN), None);
+    assert_eq!(store.authenticate("someone-else", 3, TOKEN), None);
+    let mut store = store;
+    store.set_tokens(&KEY, Vec::new());
+    assert_eq!(store.authenticate(PUBKEY, 3, TOKEN), None);
+}
+
+#[test]
+fn reconcile_follows_the_database() {
+    let t0 = Instant::now();
+    let mut store = store(t0, PostureAction::Disconnect);
+    let mut location_settings = HashMap::from([(3, settings(PostureAction::Disconnect))]);
+    let quarantines = HashSet::new();
+    // A new session elsewhere is tracked with a deadline from its start.
+    let new = ActiveSession {
+        key: (9, 3),
+        session_id: 20,
+        started: t0,
+    };
+    let current = ActiveSession {
+        key: KEY,
+        session_id: 11,
+        started: t0,
+    };
+    store.reconcile(&[current, new], &location_settings, &quarantines, 0, t0);
+    assert_eq!(store.len(), 2);
+    assert_eq!(store.get(&(9, 3)).unwrap().session_id, Some(20));
+    // Settings follow the policies: a stricter action applies at once.
+    location_settings.insert(3, Settings::new(1, 1, PostureAction::Quarantine));
+    store.reconcile(&[current, new], &location_settings, &quarantines, 0, t0);
+    assert_eq!(
+        store.get(&KEY).unwrap().settings.action,
+        PostureAction::Quarantine
+    );
+    assert_eq!(
+        store.get(&KEY).unwrap().settings.interval,
+        Duration::from_mins(1)
+    );
+    // A replaced session resets the state; an older snapshot does not undo it.
+    full_report(&mut store, 3, t0);
+    let replaced = ActiveSession {
+        session_id: 15,
+        ..current
+    };
+    store.reconcile(&[replaced, new], &location_settings, &quarantines, 0, t0);
+    let state = store.get(&KEY).unwrap();
+    assert_eq!(state.session_id, Some(15));
+    assert_eq!(state.digest(), None);
+    assert_eq!(state.last_sequence, 3);
+    store.reconcile(&[current, new], &location_settings, &quarantines, 0, t0);
+    assert_eq!(store.get(&KEY).unwrap().session_id, Some(15));
+    // Ended sessions are forgotten, and with them the device's key.
+    store.reconcile(&[new], &location_settings, &quarantines, 0, t0);
+    assert!(store.get(&KEY).is_none());
+    assert_eq!(store.authenticate(PUBKEY, 3, TOKEN), None);
+    // A location without policies is not monitored.
+    store.reconcile(&[new], &HashMap::new(), &quarantines, 0, t0);
+    assert!(store.is_empty());
+    assert_eq!(store.next_deadline(), None);
+}
+
+#[test]
+fn reconcile_keeps_quarantines_until_released() {
+    let t0 = Instant::now();
+    let mut store = Store::default();
+    let location_settings = HashMap::from([(3, settings(PostureAction::Quarantine))]);
+    assert!(store.upsert(
+        KEY,
+        None,
+        settings(PostureAction::Quarantine),
+        true,
+        0,
+        t0,
+        t0
+    ));
+    let mut quarantines = HashSet::from([KEY]);
+    store.reconcile(&[], &location_settings, &quarantines, 0, t0);
+    assert!(store.get(&KEY).unwrap().quarantined);
+    // Idle for a day: forgotten in memory (the database keeps the quarantine).
+    store.reconcile(
+        &[],
+        &location_settings,
+        &quarantines,
+        0,
+        t0 + Duration::from_hours(25),
+    );
+    assert!(store.is_empty());
+    // Released by an admin: forgotten at once.
+    assert!(store.upsert(
+        KEY,
+        None,
+        settings(PostureAction::Quarantine),
+        true,
+        0,
+        t0,
+        t0
+    ));
+    quarantines.clear();
+    store.reconcile(&[], &location_settings, &quarantines, 0, t0);
+    assert!(store.is_empty());
+}

@@ -35,6 +35,9 @@ async fn require_disk_encryption(pool: &sqlx::PgPool, location_id: i64) {
         allow_prerelease_client: false,
         forbidden_processes: Vec::new(),
         trusted_root_sha256: Vec::new(),
+        scan_interval: 5,
+        grace_reports: 2,
+        action: xguard_common::db::models::device_posture::PostureAction::Disconnect,
     }
     .save(&mut conn)
     .await

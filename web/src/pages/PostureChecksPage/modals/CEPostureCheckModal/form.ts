@@ -16,6 +16,11 @@ import {
   choiceToVersion,
   versionToChoice,
 } from './choices';
+import {
+  continuousDefaults,
+  continuousFromPosture,
+  continuousSchema,
+} from './continuous';
 
 /** A dotted version: 1 to 4 numbers, e.g. `14.5` or `10.0.22631`. */
 export const DOTTED_VERSION = /^\d{1,5}(\.\d{1,5}){0,3}$/;
@@ -182,6 +187,8 @@ export const formSchema = z
     forbidden_processes: z.string().max(4096).nullable(),
     block_remote_tools: z.boolean(),
     trusted_roots: z.string().max(4096).nullable(),
+    // Continuous checking (see ./continuous.ts).
+    ...continuousSchema,
   })
   .superRefine((values, ctx) => {
     if (values.watchlist_enabled) {
@@ -367,6 +374,7 @@ export const emptyForm = (): FormFields => ({
   forbidden_processes: DEFAULT_FORBIDDEN_PROCESSES.join(', '),
   block_remote_tools: false,
   trusted_roots: null,
+  ...continuousDefaults(),
 });
 
 /** The enterprise probe settings of a stored desktop rule. */
@@ -450,6 +458,7 @@ export const postureToForm = (
   }
   const roots = posture.trusted_root_sha256 ?? [];
   form.trusted_roots = roots.length > 0 ? roots.join('\n') : null;
+  Object.assign(form, continuousFromPosture(posture));
   for (const rule of posture.os_rules) {
     switch (rule.os_type) {
       case 'windows':
@@ -628,5 +637,8 @@ export const formToRequest = (values: FormFields): EditDevicePostureRequest => {
       ),
     ].sort(),
     os_rules,
+    scan_interval: values.scan_interval,
+    grace_reports: values.grace_reports,
+    action: values.action,
   };
 };

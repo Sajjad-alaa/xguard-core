@@ -442,6 +442,11 @@ pub enum ApiEventType {
         location_name: String,
         posture_ids: Vec<Id>,
     },
+    /// An admin lifted a continuous-posture quarantine of a device in a location.
+    DevicePostureQuarantineReleased {
+        device: Device<Id>,
+        location: WireguardNetwork<Id>,
+    },
 }
 
 /// Events from Web API
@@ -579,6 +584,22 @@ pub enum DesktopClientMfaEvent {
         location: WireguardNetwork<Id>,
         facts: Option<crate::posture::PostureFacts>,
         failed_checks: Vec<String>,
+    },
+    /// Continuous posture: a connected device stopped complying, because it failed checks or
+    /// stopped reporting. `action` is what Core did about it.
+    PostureComplianceLost {
+        device: Device<Id>,
+        location: WireguardNetwork<Id>,
+        failed_checks: Vec<String>,
+        action: xguard_common::db::models::device_posture::PostureAction,
+        reports_stopped: bool,
+        facts: Option<crate::posture::PostureFacts>,
+    },
+    /// Continuous posture: a non-compliant device complies again.
+    PostureComplianceRestored {
+        device: Device<Id>,
+        location: WireguardNetwork<Id>,
+        quarantine_lifted: bool,
     },
 }
 

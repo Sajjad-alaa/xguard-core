@@ -30,6 +30,7 @@ use xguard_core::{
         ApiEvent, BidiStreamEvent, DirectorySyncEvent, LdapSyncEventType, ProxyConnectionEvent,
     },
     grpc::proxy::client_mfa::RemoteAuthWaiters,
+    posture::continuous::ContinuousPosture,
     version::IncompatibleComponents,
 };
 use xguard_proto::proxy::{CoreResponse, HttpsCerts, PublicSettings, core_response};
@@ -454,6 +455,8 @@ pub struct ProxyTxSet {
     pub(crate) dirsync: UnboundedSender<DirectorySyncEvent>,
     pub(crate) event_tx: UnboundedSender<ApiEvent>,
     pub(crate) connection_events: UnboundedSender<ProxyConnectionEvent>,
+    /// Continuous posture state, shared by every Edge connection.
+    pub(crate) continuous_posture: Arc<ContinuousPosture>,
 }
 
 impl ProxyTxSet {
@@ -473,7 +476,15 @@ impl ProxyTxSet {
             dirsync,
             event_tx,
             connection_events,
+            continuous_posture: Arc::new(ContinuousPosture::new()),
         }
+    }
+
+    /// Shares the process's continuous posture state (also given to its background task).
+    #[must_use]
+    pub fn with_continuous_posture(mut self, continuous_posture: Arc<ContinuousPosture>) -> Self {
+        self.continuous_posture = continuous_posture;
+        self
     }
 
     #[must_use]

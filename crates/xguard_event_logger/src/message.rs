@@ -79,7 +79,9 @@ impl EventLoggerMessage {
                 | DesktopClientMfaEvent::SessionSuperseded { location, .. }
                 | DesktopClientMfaEvent::MfaLoginSuperseded { location, .. }
                 | DesktopClientMfaEvent::PostureCheckPassed { location, .. }
-                | DesktopClientMfaEvent::PostureCheckFailed { location, .. } => {
+                | DesktopClientMfaEvent::PostureCheckFailed { location, .. }
+                | DesktopClientMfaEvent::PostureComplianceLost { location, .. }
+                | DesktopClientMfaEvent::PostureComplianceRestored { location, .. } => {
                     Some(location.clone())
                 }
             },
@@ -154,7 +156,8 @@ fn extract_api_location(event: &ApiEventType) -> Option<WireguardNetwork<Id>> {
         | ApiEventType::NetworkDeviceModified { location, .. }
         | ApiEventType::NetworkDeviceRemoved { location, .. }
         | ApiEventType::VpnLocationAdded { location }
-        | ApiEventType::VpnLocationRemoved { location } => Some(location.clone()),
+        | ApiEventType::VpnLocationRemoved { location }
+        | ApiEventType::DevicePostureQuarantineReleased { location, .. } => Some(location.clone()),
         ApiEventType::VpnLocationModified { after, .. } => Some(after.clone()),
         _ => None,
     }

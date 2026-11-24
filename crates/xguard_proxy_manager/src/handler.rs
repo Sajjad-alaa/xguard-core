@@ -880,6 +880,32 @@ impl ProxyHandler {
                     }
                 }
             }
+            // Continuous posture: scan schedule and nonce for a connected device.
+            Some(core_request::Payload::PostureChallenge(request)) => {
+                match boxed(services.client_mfa.posture_challenge(request)).await {
+                    Ok(response) => Some(core_response::Payload::PostureChallenge(response)),
+                    Err(err) => {
+                        debug!("posture challenge refused: {err}");
+                        Some(core_response::Payload::CoreError(err.into()))
+                    }
+                }
+            }
+            // Continuous posture: a connected device's report.
+            Some(core_request::Payload::PostureReport(request)) => {
+                match boxed(
+                    services
+                        .client_mfa
+                        .posture_report(request, received.device_info),
+                )
+                .await
+                {
+                    Ok(response) => Some(core_response::Payload::PostureReport(response)),
+                    Err(err) => {
+                        debug!("posture report refused: {err}");
+                        Some(core_response::Payload::CoreError(err.into()))
+                    }
+                }
+            }
             // rpc ClientMfaFinish (ClientMfaFinishRequest) returns (ClientMfaFinishResponse)
             Some(core_request::Payload::ClientMfaFinish(request)) => {
                 match boxed(
@@ -1325,7 +1351,8 @@ impl ProxyServices {
             tx.wireguard.clone(),
             tx.bidi_events.clone(),
             remote_mfa_responses,
-        );
+        )
+        .with_continuous_posture(Arc::clone(&tx.continuous_posture));
         let mfa_config = MfaConfigServer::new(pool.clone(), tx.event_tx.clone());
         let openid = OpenIdServer::new(pool.clone());
         let polling = PollingServer::new(pool.clone());

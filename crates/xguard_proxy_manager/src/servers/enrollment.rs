@@ -972,7 +972,10 @@ impl EnrollmentServer {
                     "device_limit_reached: Maximum number of registered devices ({limit}) reached."
                 )),
                 other => {
-                    error!("Failed to check device limit for user {}: {other}", user.username);
+                    error!(
+                        "Failed to check device limit for user {}: {other}",
+                        user.username
+                    );
                     Status::internal("unexpected error")
                 }
             })?;

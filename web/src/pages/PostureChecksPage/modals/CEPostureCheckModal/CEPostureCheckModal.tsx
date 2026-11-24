@@ -28,6 +28,7 @@ import { Snackbar } from '../../../../shared/xguard-ui/providers/snackbar/snackb
 import { ThemeSpacing } from '../../../../shared/xguard-ui/types';
 import { isPresent } from '../../../../shared/xguard-ui/utils/isPresent';
 import { ageOptions, CHOICE_CUSTOM, versionOptions } from './choices';
+import { actionOptions, graceOptions, intervalOptions } from './continuous';
 import {
   type AgeField,
   emptyForm,
@@ -530,6 +531,42 @@ const ModalContent = ({
             {help(m.posture_checks_form_help_android())}
           </div>
         )}
+
+        {/* Continuous checking (./continuous.ts). */}
+        <Divider spacing={ThemeSpacing.Xl} />
+        <DescriptionBlock title={m.posture_continuous_section_title()}>
+          <p>{m.posture_continuous_section_text()}</p>
+        </DescriptionBlock>
+        <SizedBox height={ThemeSpacing.Lg} />
+        <div className="row">
+          <form.AppField name="scan_interval">
+            {(field) => (
+              <field.FormSelect
+                label={m.posture_continuous_label_interval()}
+                options={intervalOptions()}
+              />
+            )}
+          </form.AppField>
+          <form.AppField name="grace_reports">
+            {(field) => (
+              <field.FormSelect
+                label={m.posture_continuous_label_grace()}
+                helper={m.posture_continuous_helper_grace()}
+                options={graceOptions(defaultValues.grace_reports)}
+              />
+            )}
+          </form.AppField>
+        </div>
+        <SizedBox height={ThemeSpacing.Lg} />
+        <form.AppField name="action">
+          {(field) => (
+            <field.FormSelect
+              label={m.posture_continuous_label_action()}
+              options={actionOptions()}
+            />
+          )}
+        </form.AppField>
+        {help(m.posture_continuous_help())}
 
         <Divider spacing={ThemeSpacing.Xl} />
         <DescriptionBlock title={m.posture_checks_form_section_enterprise()}>

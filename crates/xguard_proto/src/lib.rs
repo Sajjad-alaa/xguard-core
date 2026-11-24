@@ -155,6 +155,35 @@ pub fn posture_rejected_status(failed_checks: &[String]) -> Status {
     Status::permission_denied(message)
 }
 
+/// The failed check of a device quarantined by continuous posture.
+pub const POSTURE_QUARANTINED_REASON: &str =
+    "the device is quarantined until it sends a compliant posture report";
+/// Message prefix of a refused continuous posture report (bad nonce or sequence number).
+pub const POSTURE_REPORT_REFUSED_PREFIX: &str = "Posture report refused: ";
+/// Message of a continuous posture request over the device's rate limit.
+pub const POSTURE_RATE_LIMITED_MESSAGE: &str = "Too many posture reports; retry later";
+
+/// The refusal of a device quarantined in a location. Also a posture refusal, so older clients
+/// show it as one.
+#[must_use]
+pub fn posture_quarantined_status() -> Status {
+    posture_rejected_status(&[POSTURE_QUARANTINED_REASON.to_owned()])
+}
+
+/// A continuous posture report whose nonce or sequence number Core does not accept; the client
+/// asks for a new challenge. Reaches Edge with [`CoreErrorCode::PostureNonceInvalid`].
+#[must_use]
+pub fn posture_nonce_invalid_status(reason: &str) -> Status {
+    Status::failed_precondition(format!("{POSTURE_REPORT_REFUSED_PREFIX}{reason}"))
+}
+
+/// A continuous posture request over the device's rate limit. Reaches Edge with
+/// [`CoreErrorCode::PostureRateLimited`].
+#[must_use]
+pub fn posture_rate_limited_status() -> Status {
+    Status::resource_exhausted(POSTURE_RATE_LIMITED_MESSAGE)
+}
+
 /// Whether `status` is a posture refusal made by [`posture_rejected_status`].
 #[must_use]
 pub fn is_posture_rejected(status: &Status) -> bool {
@@ -169,7 +198,19 @@ impl From<Status> for CoreError {
             ..Default::default()
         };
         if is_posture_rejected(&status) {
-            error.set_code(CoreErrorCode::PostureRejected);
+            if status.message().contains(POSTURE_QUARANTINED_REASON) {
+                error.set_code(CoreErrorCode::PostureQuarantined);
+            } else {
+                error.set_code(CoreErrorCode::PostureRejected);
+            }
+        } else if status.code() == Code::FailedPrecondition
+            && status.message().starts_with(POSTURE_REPORT_REFUSED_PREFIX)
+        {
+            error.set_code(CoreErrorCode::PostureNonceInvalid);
+        } else if status.code() == Code::ResourceExhausted
+            && status.message() == POSTURE_RATE_LIMITED_MESSAGE
+        {
+            error.set_code(CoreErrorCode::PostureRateLimited);
         }
         error
     }
@@ -303,6 +344,27 @@ mod posture_tests {
         );
 
         let other = CoreError::from(Status::permission_denied("device is not assigned"));
+        assert_eq!(other.code(), CoreErrorCode::Unspecified);
+    }
+
+    #[test]
+    fn continuous_posture_errors_carry_their_codes() {
+        let quarantined = CoreError::from(posture_quarantined_status());
+        assert_eq!(quarantined.code(), CoreErrorCode::PostureQuarantined);
+        assert_eq!(quarantined.status_code, i32::from(Code::PermissionDenied));
+        // Older clients recognise it as a posture refusal by its prefix.
+        assert!(quarantined.message.starts_with(POSTURE_REJECTED_PREFIX));
+
+        let nonce = CoreError::from(posture_nonce_invalid_status("expired nonce"));
+        assert_eq!(nonce.code(), CoreErrorCode::PostureNonceInvalid);
+        assert_eq!(nonce.message, "Posture report refused: expired nonce");
+
+        let limited = CoreError::from(posture_rate_limited_status());
+        assert_eq!(limited.code(), CoreErrorCode::PostureRateLimited);
+
+        let other = CoreError::from(Status::failed_precondition("no active session"));
+        assert_eq!(other.code(), CoreErrorCode::Unspecified);
+        let other = CoreError::from(Status::resource_exhausted("polling too often"));
         assert_eq!(other.code(), CoreErrorCode::Unspecified);
     }
 

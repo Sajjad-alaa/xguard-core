@@ -1923,7 +1923,8 @@ mod posture {
         NoId,
         models::{
             device_posture::{
-                DevicePosture, DevicePostureOsRule, LocationPostures, OsType, PostureSnapshot,
+                DevicePosture, DevicePostureOsRule, LocationPostures, OsType, PostureAction,
+                PostureSnapshot,
             },
             polling_token::PollingToken,
         },
@@ -1948,6 +1949,9 @@ mod posture {
             allow_prerelease_client: false,
             forbidden_processes: Vec::new(),
             trusted_root_sha256: Vec::new(),
+            scan_interval: 5,
+            grace_reports: 2,
+            action: PostureAction::Disconnect,
         }
         .save(&mut conn)
         .await

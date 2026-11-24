@@ -33,6 +33,7 @@
       "./messages/{locale}/support.json",
       "./messages/{locale}/acl.json",
       "./messages/{locale}/postures.json",
+      "./messages/{locale}/posture_continuous.json",
       "./messages/{locale}/mfa_flow.json",
       "./messages/{locale}/firewall.json"
     ]

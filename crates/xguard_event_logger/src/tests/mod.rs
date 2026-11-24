@@ -263,6 +263,9 @@ fn sample_posture() -> xguard_core::posture::policy::ApiDevicePosture {
         trusted_root_sha256: Vec::new(),
         os_rules: Vec::new(),
         locations: vec![1],
+        scan_interval: 5,
+        grace_reports: 2,
+        action: xguard_common::db::models::device_posture::PostureAction::Disconnect,
     }
 }
 
@@ -1412,6 +1415,16 @@ fn api_event_cases() -> Vec<EventTestCase> {
             description_contains: Some("to 2 location(s)"),
         },
         EventTestCase {
+            name: "DevicePostureQuarantineReleased",
+            message: api_message(ApiEventType::DevicePostureQuarantineReleased {
+                device: sample_device(),
+                location: location.clone(),
+            }),
+            event_type: EventType::DevicePostureQuarantineReleased,
+            module: ActivityLogModule::Posture,
+            description_contains: Some("Released the posture quarantine"),
+        },
+        EventTestCase {
             name: "LocationPosturesAssigned",
             message: api_message(ApiEventType::LocationPosturesAssigned {
                 location_id: location.id,
@@ -1709,6 +1722,42 @@ fn bidi_event_cases() -> Vec<EventTestCase> {
             event_type: EventType::DevicePostureCheckFailed,
             module: ActivityLogModule::Posture,
             description_contains: Some("disk encryption is required"),
+        },
+        EventTestCase {
+            name: "PostureComplianceLost",
+            message: bidi_msg(
+                BidiStreamEventType::DesktopClientMfa(Box::new(
+                    DesktopClientMfaEvent::PostureComplianceLost {
+                        location: location.clone(),
+                        device: device.clone(),
+                        failed_checks: vec!["posture reports stopped".into()],
+                        action:
+                            xguard_common::db::models::device_posture::PostureAction::Quarantine,
+                        reports_stopped: true,
+                        facts: None,
+                    },
+                )),
+                Some(location.clone()),
+            ),
+            event_type: EventType::DevicePostureComplianceLost,
+            module: ActivityLogModule::Posture,
+            description_contains: Some("disconnected and quarantined): posture reports stopped"),
+        },
+        EventTestCase {
+            name: "PostureComplianceRestored",
+            message: bidi_msg(
+                BidiStreamEventType::DesktopClientMfa(Box::new(
+                    DesktopClientMfaEvent::PostureComplianceRestored {
+                        location: location.clone(),
+                        device: device.clone(),
+                        quarantine_lifted: true,
+                    },
+                )),
+                Some(location.clone()),
+            ),
+            event_type: EventType::DevicePostureComplianceRestored,
+            module: ActivityLogModule::Posture,
+            description_contains: Some("quarantine lifted"),
         },
     ];
 

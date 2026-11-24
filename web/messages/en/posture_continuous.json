@@ -1,0 +1,15 @@
+{
+  "posture_continuous_section_title": "Continuous checking",
+  "posture_continuous_section_text": "While a device is connected, the XGuard service on it scans the device again at this interval and reports to Core. When the device stops complying, or stops reporting, Core takes the action below. Every change is in the activity log (and so in SIEM log streaming).",
+  "posture_continuous_label_interval": "Scan interval",
+  "posture_continuous_interval_minutes": "Every {minutes} minute(s)",
+  "posture_continuous_label_grace": "Missed reports allowed",
+  "posture_continuous_grace_reports": "{count} report(s)",
+  "posture_continuous_helper_grace": "A device that misses this many reports in a row counts as non-compliant (posture reports stopped).",
+  "posture_continuous_label_action": "When a connected device stops complying",
+  "posture_continuous_action_alert": "Alert only (activity log and SIEM event)",
+  "posture_continuous_action_disconnect": "Disconnect the device",
+  "posture_continuous_action_quarantine": "Disconnect and quarantine until compliant",
+  "posture_continuous_help": "With several policies on a location, the shortest interval, the fewest missed reports and the strictest action apply. Quarantine refuses new connections to the location until the device sends a compliant report or an admin releases it. The iOS app can only report while it runs, so iPhones and iPads that send the app to the background are treated as having stopped reporting; prefer a 15-minute interval or alert only for them. XGuard clients from before continuous checking do not report while connected, so they are treated the same way.",
+  "posture_continuous_error_grace": "Between 1 and {max} reports."
+}

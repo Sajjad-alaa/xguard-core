@@ -20,6 +20,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             "MfaStepResult",
             "NewDevice",
             "PasswordResetRequest",
+            "PostureChallengeRequest",
+            "PostureReportRequest",
         ])
         .protoc_arg("--experimental_allow_proto3_optional")
         .compile_protos(

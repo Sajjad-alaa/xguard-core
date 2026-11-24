@@ -15,8 +15,9 @@ use xguard_core::{
             ActivityLogStreamMetadata, ActivityLogStreamModifiedMetadata, ApiTokenMetadata,
             ApiTokenRenamedMetadata, AuthenticationKeyMetadata, AuthenticationKeyRenamedMetadata,
             ClientConfigurationTokenMetadata, DeviceMetadata, DeviceModifiedMetadata,
-            DevicePostureCheckMetadata, DevicePostureDuplicatedMetadata,
-            DevicePostureLocationsMetadata, DevicePostureMetadata, DevicePostureModifiedMetadata,
+            DevicePostureCheckMetadata, DevicePostureComplianceMetadata,
+            DevicePostureDuplicatedMetadata, DevicePostureLocationsMetadata, DevicePostureMetadata,
+            DevicePostureModifiedMetadata, DevicePostureQuarantineMetadata,
             DirectorySyncStartedMetadata, DirectorySyncTestedMetadata,
             EnrollmentDeviceAddedMetadata, EnrollmentTokenMetadata, FirewallRuleMetadata,
             FirewallRuleModifiedMetadata, GatewayDeletedMetadata, GatewayModifiedMetadata,
@@ -168,7 +169,8 @@ fn api_event_module(event_type: &EventType) -> ActivityLogModule {
         | EventType::DevicePostureDeleted
         | EventType::DevicePostureDuplicated
         | EventType::DevicePostureLocationsAssigned
-        | EventType::LocationPosturesAssigned => ActivityLogModule::Posture,
+        | EventType::LocationPosturesAssigned
+        | EventType::DevicePostureQuarantineReleased => ActivityLogModule::Posture,
         _ => ActivityLogModule::XGuard,
     }
 }
@@ -181,9 +183,10 @@ fn api_event_module(event_type: &EventType) -> ActivityLogModule {
 /// activity.
 fn bidi_event_module(event_type: &EventType) -> ActivityLogModule {
     match event_type {
-        EventType::DevicePostureCheckPassed | EventType::DevicePostureCheckFailed => {
-            ActivityLogModule::Posture
-        }
+        EventType::DevicePostureCheckPassed
+        | EventType::DevicePostureCheckFailed
+        | EventType::DevicePostureComplianceLost
+        | EventType::DevicePostureComplianceRestored => ActivityLogModule::Posture,
         _ => ActivityLogModule::Vpn,
     }
 }
@@ -685,6 +688,11 @@ fn map_to_activity_log_event(message: EventLoggerMessage) -> ActivityLogEvent<No
                     })
                     .ok(),
                 ),
+                ApiEventType::DevicePostureQuarantineReleased { device, location } => (
+                    EventType::DevicePostureQuarantineReleased,
+                    serde_json::to_value(DevicePostureQuarantineMetadata { location, device })
+                        .ok(),
+                ),
                 ApiEventType::EnrollmentTokenAdded { user } => (
                     EventType::EnrollmentTokenAdded,
                     serde_json::to_value(EnrollmentTokenMetadata { user: user.into() }).ok(),
@@ -881,6 +889,40 @@ fn map_to_activity_log_event(message: EventLoggerMessage) -> ActivityLogEvent<No
                     "Device {device} failed the posture check for location {location}: {}",
                     failed_checks.join("; ")
                 )),
+                DesktopClientMfaEvent::PostureComplianceLost {
+                    device,
+                    location,
+                    failed_checks,
+                    action,
+                    ..
+                } => Some(format!(
+                    "Connected device {device} no longer meets the posture policies of location \
+                     {location} ({}): {}",
+                    match action {
+                        xguard_common::db::models::device_posture::PostureAction::Alert =>
+                            "alert only",
+                        xguard_common::db::models::device_posture::PostureAction::Disconnect =>
+                            "disconnected",
+                        xguard_common::db::models::device_posture::PostureAction::Quarantine =>
+                            "disconnected and quarantined",
+                    },
+                    failed_checks.join("; ")
+                )),
+                DesktopClientMfaEvent::PostureComplianceRestored {
+                    device,
+                    location,
+                    quarantine_lifted,
+                } => Some(if *quarantine_lifted {
+                    format!(
+                        "Device {device} meets the posture policies of location {location} again; \
+                         quarantine lifted"
+                    )
+                } else {
+                    format!(
+                        "Connected device {device} meets the posture policies of location \
+                         {location} again"
+                    )
+                }),
             };
             let (event_type, metadata) = match *event {
                 DesktopClientMfaEvent::Success {
@@ -990,6 +1032,45 @@ fn map_to_activity_log_event(message: EventLoggerMessage) -> ActivityLogEvent<No
                         device,
                         facts,
                         failed_checks,
+                    })
+                    .ok(),
+                ),
+                DesktopClientMfaEvent::PostureComplianceLost {
+                    device,
+                    location,
+                    failed_checks,
+                    action,
+                    reports_stopped,
+                    facts,
+                } => (
+                    EventType::DevicePostureComplianceLost,
+                    serde_json::to_value(DevicePostureComplianceMetadata {
+                        location,
+                        device,
+                        compliant: false,
+                        failed_checks,
+                        action: Some(action),
+                        reports_stopped,
+                        quarantine_lifted: false,
+                        facts,
+                    })
+                    .ok(),
+                ),
+                DesktopClientMfaEvent::PostureComplianceRestored {
+                    device,
+                    location,
+                    quarantine_lifted,
+                } => (
+                    EventType::DevicePostureComplianceRestored,
+                    serde_json::to_value(DevicePostureComplianceMetadata {
+                        location,
+                        device,
+                        compliant: true,
+                        failed_checks: Vec::new(),
+                        action: None,
+                        reports_stopped: false,
+                        quarantine_lifted,
+                        facts: None,
                     })
                     .ok(),
                 ),

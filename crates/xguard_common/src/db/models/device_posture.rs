@@ -60,6 +60,41 @@ impl OsType {
     }
 }
 
+/// What Core does when a connected device stops complying with a policy (continuous posture).
+/// Ordered by severity, so the strictest action of several policies is the maximum.
+#[derive(
+    Clone, Copy, Debug, Default, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Type,
+)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[sqlx(type_name = "posture_action", rename_all = "lowercase")]
+#[serde(rename_all = "lowercase")]
+pub enum PostureAction {
+    /// Activity log and SIEM event only.
+    Alert,
+    /// End the device's sessions in the location.
+    #[default]
+    Disconnect,
+    /// End the sessions and refuse new connections until a compliant report arrives.
+    Quarantine,
+}
+
+/// Scan intervals (minutes) a policy can choose for continuous posture.
+pub const POSTURE_SCAN_INTERVALS: [i32; 3] = [1, 5, 15];
+/// Default scan interval in minutes.
+pub const DEFAULT_POSTURE_SCAN_INTERVAL: i32 = 5;
+/// Default number of consecutive reports a device may miss.
+pub const DEFAULT_POSTURE_GRACE_REPORTS: i32 = 2;
+/// Largest `grace_reports` value.
+pub const MAX_POSTURE_GRACE_REPORTS: i32 = 10;
+
+const fn default_scan_interval() -> i32 {
+    DEFAULT_POSTURE_SCAN_INTERVAL
+}
+
+const fn default_grace_reports() -> i32 {
+    DEFAULT_POSTURE_GRACE_REPORTS
+}
+
 /// A posture policy.
 #[derive(Clone, Debug, Deserialize, FromRow, PartialEq, Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -79,6 +114,15 @@ pub struct DevicePosture<I = NoId> {
     /// SHA-256 thumbprints (lowercase hex) of the corporate root CAs that systems with
     /// `trust_anchor_required` must have in their machine trust store.
     pub trusted_root_sha256: Vec<String>,
+    /// Continuous posture: minutes between scans of a connected device (1, 5 or 15).
+    #[serde(default = "default_scan_interval")]
+    pub scan_interval: i32,
+    /// Continuous posture: consecutive reports a connected device may miss.
+    #[serde(default = "default_grace_reports")]
+    pub grace_reports: i32,
+    /// Continuous posture: what happens when a connected device stops complying.
+    #[serde(default)]
+    pub action: PostureAction,
 }
 
 /// The requirements of a policy for one operating system. `None` and `Some(false)` both mean
@@ -142,6 +186,36 @@ pub struct DevicePostureWithRules {
     pub locations: Vec<Id>,
 }
 
+/// Columns of `device_posture`, shared by the select queries below.
+macro_rules! posture_columns {
+    ($prefix:literal) => {
+        concat!(
+            $prefix,
+            "id, ",
+            $prefix,
+            "name, ",
+            $prefix,
+            "description, ",
+            $prefix,
+            "min_desktop_client_version, ",
+            $prefix,
+            "min_mobile_client_version, ",
+            $prefix,
+            "allow_prerelease_client, ",
+            $prefix,
+            "forbidden_processes, ",
+            $prefix,
+            "trusted_root_sha256, ",
+            $prefix,
+            "scan_interval, ",
+            $prefix,
+            "grace_reports, ",
+            $prefix,
+            "action"
+        )
+    };
+}
+
 /// Columns of `device_posture_os_rule`, shared by the select queries below.
 macro_rules! os_rule_columns {
     () => {
@@ -152,18 +226,6 @@ macro_rules! os_rule_columns {
          required_edr_agents, trust_anchor_required, mdm_enrolled_required, mdm_server_host, \
          client_integrity_required, no_debugger_required, ip_forwarding_disabled_required, \
          ad_domain_name, developer_mode_disabled_required"
-    };
-}
-
-/// Columns of `device_posture`, shared by the select queries below.
-macro_rules! posture_columns {
-    ($prefix:literal) => {
-        concat!(
-            $prefix, "id, ", $prefix, "name, ", $prefix, "description, ",
-            $prefix, "min_desktop_client_version, ", $prefix, "min_mobile_client_version, ",
-            $prefix, "allow_prerelease_client, ", $prefix, "forbidden_processes, ",
-            $prefix, "trusted_root_sha256"
-        )
     };
 }
 
@@ -355,7 +417,8 @@ impl DevicePosture<Id> {
             "UPDATE device_posture SET name = $2, description = $3, \
              min_desktop_client_version = $4, min_mobile_client_version = $5, \
              allow_prerelease_client = $6, forbidden_processes = $7, \
-             trusted_root_sha256 = $8 WHERE id = $1",
+             trusted_root_sha256 = $8, scan_interval = $9, grace_reports = $10, \
+             action = $11 WHERE id = $1",
         )
         .bind(self.id)
         .bind(&self.name)
@@ -365,6 +428,9 @@ impl DevicePosture<Id> {
         .bind(self.allow_prerelease_client)
         .bind(&self.forbidden_processes)
         .bind(&self.trusted_root_sha256)
+        .bind(self.scan_interval)
+        .bind(self.grace_reports)
+        .bind(self.action)
         .execute(conn)
         .await?;
         Ok(())
@@ -417,7 +483,8 @@ impl DevicePosture<NoId> {
         let id: Id = query_scalar(
             "INSERT INTO device_posture (name, description, min_desktop_client_version, \
              min_mobile_client_version, allow_prerelease_client, forbidden_processes, \
-             trusted_root_sha256) VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id",
+             trusted_root_sha256, scan_interval, grace_reports, action) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id",
         )
         .bind(&self.name)
         .bind(&self.description)
@@ -426,6 +493,9 @@ impl DevicePosture<NoId> {
         .bind(self.allow_prerelease_client)
         .bind(&self.forbidden_processes)
         .bind(&self.trusted_root_sha256)
+        .bind(self.scan_interval)
+        .bind(self.grace_reports)
+        .bind(self.action)
         .fetch_one(conn)
         .await?;
         Ok(DevicePosture {
@@ -437,6 +507,9 @@ impl DevicePosture<NoId> {
             allow_prerelease_client: self.allow_prerelease_client,
             forbidden_processes: self.forbidden_processes,
             trusted_root_sha256: self.trusted_root_sha256,
+            scan_interval: self.scan_interval,
+            grace_reports: self.grace_reports,
+            action: self.action,
         })
     }
 }
@@ -629,6 +702,162 @@ impl ActiveSessionPosture {
              ORDER BY vs.id",
         )
         .bind(location_id)
+        .fetch_all(executor)
+        .await
+    }
+}
+
+/// The continuous posture settings of a location: the shortest interval, the smallest grace and
+/// the strictest action of its policies.
+#[derive(Clone, Copy, Debug, FromRow, PartialEq, Eq)]
+pub struct LocationScanSettings {
+    pub location_id: Id,
+    /// Minutes.
+    pub scan_interval: i32,
+    pub grace_reports: i32,
+    pub action: PostureAction,
+}
+
+impl LocationScanSettings {
+    /// The settings of one location, `None` when it has no posture policies.
+    pub async fn find<'e, E: PgExecutor<'e>>(
+        executor: E,
+        location_id: Id,
+    ) -> sqlx::Result<Option<Self>> {
+        query_as(
+            "SELECT l.location_id, min(p.scan_interval) scan_interval, \
+             min(p.grace_reports) grace_reports, max(p.action) action \
+             FROM device_posture p JOIN device_posture_location l ON l.posture_id = p.id \
+             WHERE l.location_id = $1 GROUP BY l.location_id",
+        )
+        .bind(location_id)
+        .fetch_optional(executor)
+        .await
+    }
+
+    /// The settings of every location with posture policies (one query).
+    pub async fn all<'e, E: PgExecutor<'e>>(executor: E) -> sqlx::Result<Vec<Self>> {
+        query_as(
+            "SELECT l.location_id, min(p.scan_interval) scan_interval, \
+             min(p.grace_reports) grace_reports, max(p.action) action \
+             FROM device_posture p JOIN device_posture_location l ON l.posture_id = p.id \
+             GROUP BY l.location_id ORDER BY l.location_id",
+        )
+        .fetch_all(executor)
+        .await
+    }
+}
+
+/// An active VPN session in a location with posture policies (continuous posture).
+#[derive(Clone, Debug, FromRow, PartialEq, Eq)]
+pub struct MonitoredSession {
+    pub session_id: Id,
+    pub device_id: Id,
+    pub location_id: Id,
+    pub created_at: NaiveDateTime,
+}
+
+impl MonitoredSession {
+    /// The latest active session of every device in every location with posture policies
+    /// (one query).
+    pub async fn all_active<'e, E: PgExecutor<'e>>(executor: E) -> sqlx::Result<Vec<Self>> {
+        query_as(
+            "SELECT DISTINCT ON (vs.device_id, vs.location_id) vs.id session_id, vs.device_id, \
+             vs.location_id, vs.created_at FROM vpn_client_session vs \
+             WHERE vs.state IN ('new', 'connected') AND vs.location_id IN \
+             (SELECT location_id FROM device_posture_location) \
+             ORDER BY vs.device_id, vs.location_id, vs.created_at DESC, vs.id DESC",
+        )
+        .fetch_all(executor)
+        .await
+    }
+
+    /// The latest active session of a device in a location.
+    pub async fn find<'e, E: PgExecutor<'e>>(
+        executor: E,
+        device_id: Id,
+        location_id: Id,
+    ) -> sqlx::Result<Option<Self>> {
+        query_as(
+            "SELECT id session_id, device_id, location_id, created_at FROM vpn_client_session \
+             WHERE device_id = $1 AND location_id = $2 AND state IN ('new', 'connected') \
+             ORDER BY created_at DESC, id DESC LIMIT 1",
+        )
+        .bind(device_id)
+        .bind(location_id)
+        .fetch_optional(executor)
+        .await
+    }
+}
+
+/// A device refused new connections to a location until it sends a compliant posture report.
+#[derive(Clone, Debug, Deserialize, FromRow, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct PostureQuarantine {
+    pub device_id: Id,
+    pub location_id: Id,
+    pub since: NaiveDateTime,
+    pub failed_checks: Vec<String>,
+}
+
+impl PostureQuarantine {
+    /// Quarantines the device in the location (keeps the original start time).
+    pub async fn upsert<'e, E: PgExecutor<'e>>(&self, executor: E) -> sqlx::Result<()> {
+        query(
+            "INSERT INTO device_posture_quarantine (device_id, location_id, since, failed_checks) \
+             VALUES ($1, $2, $3, $4) ON CONFLICT (device_id, location_id) \
+             DO UPDATE SET failed_checks = EXCLUDED.failed_checks",
+        )
+        .bind(self.device_id)
+        .bind(self.location_id)
+        .bind(self.since)
+        .bind(&self.failed_checks)
+        .execute(executor)
+        .await?;
+        Ok(())
+    }
+
+    /// Lifts the quarantine; returns whether there was one.
+    pub async fn delete<'e, E: PgExecutor<'e>>(
+        executor: E,
+        device_id: Id,
+        location_id: Id,
+    ) -> sqlx::Result<bool> {
+        let result = query(
+            "DELETE FROM device_posture_quarantine WHERE device_id = $1 AND location_id = $2",
+        )
+        .bind(device_id)
+        .bind(location_id)
+        .execute(executor)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    pub async fn find<'e, E: PgExecutor<'e>>(
+        executor: E,
+        device_id: Id,
+        location_id: Id,
+    ) -> sqlx::Result<Option<Self>> {
+        query_as(
+            "SELECT device_id, location_id, since, failed_checks FROM device_posture_quarantine \
+             WHERE device_id = $1 AND location_id = $2",
+        )
+        .bind(device_id)
+        .bind(location_id)
+        .fetch_optional(executor)
+        .await
+    }
+
+    /// The quarantines of a device, by location.
+    pub async fn for_device<'e, E: PgExecutor<'e>>(
+        executor: E,
+        device_id: Id,
+    ) -> sqlx::Result<Vec<Self>> {
+        query_as(
+            "SELECT device_id, location_id, since, failed_checks FROM device_posture_quarantine \
+             WHERE device_id = $1 ORDER BY location_id",
+        )
+        .bind(device_id)
         .fetch_all(executor)
         .await
     }

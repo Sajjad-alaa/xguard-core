@@ -1282,7 +1282,15 @@ export interface ApiDevicePosture {
   trusted_root_sha256?: string[];
   os_rules: ApiDevicePostureOsRule[];
   locations: number[];
+  /** Continuous checking: minutes between scans (1, 5 or 15). */
+  scan_interval: number;
+  /** Continuous checking: consecutive reports a device may miss. */
+  grace_reports: number;
+  /** Continuous checking: what happens when a connected device stops complying. */
+  action: DevicePostureAction;
 }
+
+export type DevicePostureAction = 'alert' | 'disconnect' | 'quarantine';
 
 export interface EditDevicePostureRequest {
   name: string;
@@ -1293,6 +1301,9 @@ export interface EditDevicePostureRequest {
   forbidden_processes: string[];
   trusted_root_sha256: string[];
   os_rules: EditDevicePostureOsRule[];
+  scan_interval: number;
+  grace_reports: number;
+  action: DevicePostureAction;
 }
 
 export interface DevicePostureVersionOption {
