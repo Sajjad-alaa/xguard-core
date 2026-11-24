@@ -35,6 +35,8 @@ pub struct AppState {
     pub proxy_control_tx: mpsc::Sender<ProxyControlMessage>,
     /// Reflects whether the HTTP server is currently running with TLS
     pub tls_active: Arc<AtomicBool>,
+    /// Shared continuous-posture & hardware-key store (shared with ProxyManager).
+    pub continuous_posture: Arc<crate::posture::continuous::ContinuousPosture>,
 }
 
 impl AppState {
@@ -140,7 +142,18 @@ impl AppState {
             incompatible_components,
             proxy_control_tx,
             tls_active,
+            continuous_posture: Arc::new(crate::posture::continuous::ContinuousPosture::new()),
         }
+    }
+
+    /// Replaces the continuous posture instance with the process-wide shared one.
+    #[must_use]
+    pub fn with_continuous_posture(
+        mut self,
+        continuous_posture: Arc<crate::posture::continuous::ContinuousPosture>,
+    ) -> Self {
+        self.continuous_posture = continuous_posture;
+        self
     }
 }
 

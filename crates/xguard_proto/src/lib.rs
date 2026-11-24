@@ -160,6 +160,14 @@ pub const POSTURE_QUARANTINED_REASON: &str =
     "the device is quarantined until it sends a compliant posture report";
 /// Message prefix of a refused continuous posture report (bad nonce or sequence number).
 pub const POSTURE_REPORT_REFUSED_PREFIX: &str = "Posture report refused: ";
+/// Message prefix of a refused hardware-key signature check.
+pub const POSTURE_SIGNATURE_INVALID_PREFIX: &str = "Hardware key signature rejected: ";
+/// Message when a device attempts to register a hardware key when one is already active.
+pub const DEVICE_KEY_ALREADY_REGISTERED_MESSAGE: &str =
+    "A hardware key is already registered for this device";
+/// Message when a revoked device tries to connect or fetch a challenge without re-enrolling.
+pub const DEVICE_REVOKED_MESSAGE: &str =
+    "This device was revoked and must be re-enrolled";
 /// Message of a continuous posture request over the device's rate limit.
 pub const POSTURE_RATE_LIMITED_MESSAGE: &str = "Too many posture reports; retry later";
 
@@ -175,6 +183,25 @@ pub fn posture_quarantined_status() -> Status {
 #[must_use]
 pub fn posture_nonce_invalid_status(reason: &str) -> Status {
     Status::failed_precondition(format!("{POSTURE_REPORT_REFUSED_PREFIX}{reason}"))
+}
+
+/// A missing, malformed, or invalid hardware key signature. Reaches Edge with
+/// [`CoreErrorCode::PostureSignatureInvalid`].
+#[must_use]
+pub fn posture_signature_invalid_status(reason: &str) -> Status {
+    Status::permission_denied(format!("{POSTURE_SIGNATURE_INVALID_PREFIX}{reason}"))
+}
+
+/// A duplicate hardware key registration for a device that already has an active key.
+#[must_use]
+pub fn device_key_already_registered_status() -> Status {
+    Status::already_exists(DEVICE_KEY_ALREADY_REGISTERED_MESSAGE)
+}
+
+/// A revoked device trying to connect or report posture without re-enrollment.
+#[must_use]
+pub fn device_revoked_status() -> Status {
+    Status::permission_denied(DEVICE_REVOKED_MESSAGE)
 }
 
 /// A continuous posture request over the device's rate limit. Reaches Edge with
@@ -203,6 +230,18 @@ impl From<Status> for CoreError {
             } else {
                 error.set_code(CoreErrorCode::PostureRejected);
             }
+        } else if status.code() == Code::PermissionDenied
+            && status.message().starts_with(POSTURE_SIGNATURE_INVALID_PREFIX)
+        {
+            error.set_code(CoreErrorCode::PostureSignatureInvalid);
+        } else if status.code() == Code::PermissionDenied
+            && status.message() == DEVICE_REVOKED_MESSAGE
+        {
+            error.set_code(CoreErrorCode::DeviceRevoked);
+        } else if status.code() == Code::AlreadyExists
+            && status.message() == DEVICE_KEY_ALREADY_REGISTERED_MESSAGE
+        {
+            error.set_code(CoreErrorCode::DeviceKeyAlreadyRegistered);
         } else if status.code() == Code::FailedPrecondition
             && status.message().starts_with(POSTURE_REPORT_REFUSED_PREFIX)
         {
@@ -366,6 +405,16 @@ mod posture_tests {
         assert_eq!(other.code(), CoreErrorCode::Unspecified);
         let other = CoreError::from(Status::resource_exhausted("polling too often"));
         assert_eq!(other.code(), CoreErrorCode::Unspecified);
+
+        let sig = CoreError::from(posture_signature_invalid_status("bad signature"));
+        assert_eq!(sig.code(), CoreErrorCode::PostureSignatureInvalid);
+        assert!(sig.message.starts_with(POSTURE_SIGNATURE_INVALID_PREFIX));
+
+        let dup = CoreError::from(device_key_already_registered_status());
+        assert_eq!(dup.code(), CoreErrorCode::DeviceKeyAlreadyRegistered);
+
+        let revoked = CoreError::from(device_revoked_status());
+        assert_eq!(revoked.code(), CoreErrorCode::DeviceRevoked);
     }
 
     #[test]

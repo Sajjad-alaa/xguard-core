@@ -49,7 +49,8 @@ use tonic::Status;
 use xguard_common::db::{
     Id,
     models::{
-        Device, User,
+        Device, User, WireguardNetwork,
+        device_hardware_key::DeviceHardwareKey,
         device_posture::{
             DevicePosture, LocationScanSettings, MonitoredSession, PostureAction,
             PostureQuarantine, PostureSnapshot,
@@ -62,7 +63,8 @@ use xguard_proto::{
         PostureChallenge, PostureChallengeRequest, PostureEnforcementAction, PostureReportRequest,
         PostureReportResponse, PostureReportStatus,
     },
-    posture_nonce_invalid_status, posture_rate_limited_status,
+    device_revoked_status, posture_nonce_invalid_status, posture_rate_limited_status,
+    posture_signature_invalid_status,
 };
 
 use self::{
@@ -73,8 +75,12 @@ use self::{
         ReportPlan, Settings, Store, Transition,
     },
 };
-use super::{PostureFacts, PostureResult, evaluate};
-use crate::{mfa_engine::authorize::EventChannels, sso::constant_time_eq};
+use super::{PostureFacts, PostureResult, evaluate_with_hwkey, hwkey};
+use crate::{
+    events::{BidiRequestContext, BidiStreamEvent, BidiStreamEventType, DesktopClientMfaEvent},
+    mfa_engine::authorize::EventChannels,
+    sso::constant_time_eq,
+};
 
 /// How often the background task reconciles the state with the database.
 pub const RECONCILE_PERIOD: Duration = Duration::from_mins(1);
@@ -149,6 +155,7 @@ pub struct ContinuousPosture {
     store: Mutex<Store>,
     started: Instant,
     rate_limit: AtomicBool,
+    hwkey_store: hwkey::HwKeyChallengeStore,
 }
 
 impl Default for ContinuousPosture {
@@ -164,13 +171,27 @@ impl ContinuousPosture {
             store: Mutex::new(Store::default()),
             started: Instant::now(),
             rate_limit: AtomicBool::new(true),
+            hwkey_store: hwkey::HwKeyChallengeStore::new(),
         }
+    }
+
+    /// Challenge and connect replay store for hardware-bound device keys.
+    #[must_use]
+    pub fn hwkey_store(&self) -> &hwkey::HwKeyChallengeStore {
+        &self.hwkey_store
+    }
+
+    /// Purges all continuous posture and hardware-key challenge state for `device_id`.
+    pub fn remove_device(&self, device_id: Id) {
+        self.store().remove_device(device_id);
+        self.hwkey_store.clear_device(device_id);
     }
 
     /// Turns the per-device rate limit on or off (on by default; off only for tests that send
     /// many requests at once).
     pub fn set_rate_limit(&self, enabled: bool) {
         self.rate_limit.store(enabled, Ordering::Relaxed);
+        self.hwkey_store.set_rate_limit(enabled);
     }
 
     /// Takes one request from the device's budget, when the rate limit is on.
@@ -260,6 +281,16 @@ impl ContinuousPosture {
             }
         };
         let (device, tokens) = Self::authenticate_db(pool, &request.pubkey, &token_digest).await?;
+        let hwkey = DeviceHardwareKey::find_by_device(pool, device.id)
+            .await
+            .map_err(|err| internal(&err))?;
+        if hwkey.as_ref().is_some_and(|k| !k.is_active()) {
+            self.remove_device(device.id);
+            return Err(device_revoked_status());
+        }
+        let active_hwkey = hwkey
+            .filter(|k| k.is_active())
+            .map(|k| (k.public_key_spki, k.fingerprint));
         let key = (device.id, request.location_id);
         let user = User::find_by_id(pool, device.user_id)
             .await
@@ -312,6 +343,7 @@ impl ContinuousPosture {
             return Err(Status::resource_exhausted("too many monitored sessions"));
         }
         store.set_credentials(key, &request.pubkey, tokens);
+        store.set_hardware_key(&key, active_hwkey);
         if !cached {
             self.take_rate(&mut store, &key, now)?;
         }
@@ -352,29 +384,82 @@ impl ContinuousPosture {
                 "a posture report needs facts or a digest",
             ));
         };
+        let effective_digest = request
+            .facts
+            .as_ref()
+            .map(facts_digest)
+            .unwrap_or_else(|| request.digest.clone());
         let token_digest = polling_token_digest(&request.token);
         let now = Instant::now();
         let generation = generation();
-        let (key, plan) = {
+        enum ReportGate {
+            Accepted(Key, Option<String>, ReportPlan),
+            SigFailed {
+                key: Key,
+                fp: Option<String>,
+                reason: String,
+            },
+            Status(Status),
+        }
+
+        let gate = {
             let mut store = self.store();
-            let key = store
-                .authenticate(&request.pubkey, request.location_id, &token_digest)
-                .ok_or_else(|| rejection_status(Rejection::Unauthenticated))?;
+            let Some(key) = store.authenticate(&request.pubkey, request.location_id, &token_digest)
+            else {
+                return Err(rejection_status(Rejection::Unauthenticated));
+            };
             self.take_rate(&mut store, &key, now)?;
-            let plan = store
-                .begin_report(
+            let cached_hwkey = store.get(&key).and_then(|state| state.hardware_key.clone());
+            let mut verified_fp = None;
+            let mut gate_err = None;
+            if let Some((spki, fp)) = cached_hwkey {
+                if let Err(reason) = verify_report_signature(
+                    &spki,
+                    &fp,
+                    request.location_id,
+                    &request.pubkey,
+                    &request.nonce,
+                    request.sequence,
+                    &effective_digest,
+                    request.hardware_key_signature.as_deref(),
+                    request.hardware_key_fingerprint.as_deref(),
+                ) {
+                    gate_err = Some(ReportGate::SigFailed {
+                        key,
+                        fp: Some(fp),
+                        reason,
+                    });
+                } else {
+                    verified_fp = Some(fp);
+                }
+            }
+            if let Some(gate) = gate_err {
+                gate
+            } else {
+                match store.begin_report(
                     &key,
                     &request.nonce,
                     request.sequence,
                     digest,
                     generation,
                     now,
-                )
-                .map_err(|rejection| {
-                    debug!("Refused a posture report for {key:?}: {rejection:?}");
-                    rejection_status(rejection)
-                })?;
-            (key, plan)
+                ) {
+                    Ok(plan) => ReportGate::Accepted(key, verified_fp, plan),
+                    Err(rejection) => {
+                        debug!("Refused a posture report for {key:?}: {rejection:?}");
+                        ReportGate::Status(rejection_status(rejection))
+                    }
+                }
+            }
+        };
+
+        let (key, cached_verified_fp, plan) = match gate {
+            ReportGate::Accepted(key, verified_fp, plan) => (key, verified_fp, plan),
+            ReportGate::SigFailed { key, fp, reason } => {
+                emit_report_sig_failure(pool, channels, key, fp, ip, reason.clone()).await;
+                return Err(posture_signature_invalid_status(&reason));
+            }
+            ReportGate::Status(status) => return Err(status),
         };
         match plan {
             ReportPlan::Heartbeat => Ok(self.respond(&key, None, Outcome::default(), None, now)),
@@ -396,8 +481,16 @@ impl ContinuousPosture {
                 })
             }
             ReportPlan::Evaluate => {
+                let sig_ctx = ReportSigContext {
+                    pubkey: &request.pubkey,
+                    nonce: &request.nonce,
+                    sequence: request.sequence,
+                    signature: request.hardware_key_signature.as_deref(),
+                    fingerprint: request.hardware_key_fingerprint.as_deref(),
+                    cached_verified_fp: cached_verified_fp.as_deref(),
+                };
                 let raw = request.facts.unwrap_or_default();
-                self.evaluate_full(pool, channels, key, &raw, &token_digest, ip, now)
+                self.evaluate_full(pool, channels, key, &raw, &token_digest, &sig_ctx, ip, now)
                     .await
             }
         }
@@ -411,6 +504,7 @@ impl ContinuousPosture {
         key: Key,
         raw: &xguard_proto::client_types::DevicePostureFacts,
         token_digest: &str,
+        sig_ctx: &ReportSigContext<'_>,
         ip: Option<IpAddr>,
         now: Instant,
     ) -> Result<PostureReportResponse, Status> {
@@ -432,6 +526,36 @@ impl ContinuousPosture {
             self.store().remove(&key);
             return Err(Status::unauthenticated("unauthorized"));
         }
+        let hwkey = DeviceHardwareKey::find_by_device(&mut *conn, device_id)
+            .await
+            .map_err(|err| internal(&err))?;
+        if hwkey.as_ref().is_some_and(|k| !k.is_active()) {
+            self.remove_device(device_id);
+            return Err(device_revoked_status());
+        }
+        if let Some(ref key_row) = hwkey {
+            if sig_ctx.cached_verified_fp != Some(key_row.fingerprint.as_str())
+                && let Err(reason) = verify_report_signature(
+                    &key_row.public_key_spki,
+                    &key_row.fingerprint,
+                    location_id,
+                    sig_ctx.pubkey,
+                    sig_ctx.nonce,
+                    sig_ctx.sequence,
+                    &digest,
+                    sig_ctx.signature,
+                    sig_ctx.fingerprint,
+                )
+            {
+                let fp = key_row.fingerprint.clone();
+                drop(conn);
+                emit_report_sig_failure(pool, channels, key, Some(fp), ip, reason.clone()).await;
+                return Err(posture_signature_invalid_status(&reason));
+            }
+            if let Err(err) = DeviceHardwareKey::touch_verified(&mut *conn, device_id).await {
+                warn!("Continuous posture: failed to update last_verified_at for device {device_id}: {err}");
+            }
+        }
         let policies = DevicePosture::find_for_location(&mut conn, location_id)
             .await
             .map_err(|err| internal(&err))?;
@@ -445,7 +569,12 @@ impl ContinuousPosture {
                 ..Default::default()
             });
         }
-        let result = evaluate(&policies, Some(&facts), Utc::now().date_naive());
+        let result = evaluate_with_hwkey(
+            &policies,
+            Some(&facts),
+            hwkey.as_ref(),
+            Utc::now().date_naive(),
+        );
         PostureSnapshot {
             device_id,
             facts: facts.to_json(),
@@ -461,6 +590,12 @@ impl ContinuousPosture {
             .await
             .map_err(|err| internal(&err))?;
         drop(conn);
+
+        let active_hwkey_pair = hwkey
+            .as_ref()
+            .filter(|k| k.is_active())
+            .map(|k| (k.public_key_spki.clone(), k.fingerprint.clone()));
+        let active_hwkey_fp = active_hwkey_pair.as_ref().map(|(_, fp)| fp.clone());
 
         let (transition, action) = {
             let mut store = self.store();
@@ -479,6 +614,7 @@ impl ContinuousPosture {
                 );
             }
             store.set_tokens(&key, tokens);
+            store.set_hardware_key(&key, active_hwkey_pair);
             let transition =
                 store.apply_evaluation(&key, result.failures(), digest.clone(), generation(), now);
             let Some(state) = store.get(&key) else {
@@ -504,6 +640,7 @@ impl ContinuousPosture {
                         log: true,
                         facts: Some(facts),
                         ip,
+                        hardware_key_fingerprint: active_hwkey_fp,
                     },
                 )
                 .await
@@ -512,10 +649,17 @@ impl ContinuousPosture {
                 outcome
             }
             Some(Transition::Restored { was_quarantined }) => {
-                let outcome =
-                    enforce::restored(pool, channels, device_id, location_id, was_quarantined, ip)
-                        .await
-                        .map_err(|err| internal(&err))?;
+                let outcome = enforce::restored(
+                    pool,
+                    channels,
+                    device_id,
+                    location_id,
+                    was_quarantined,
+                    ip,
+                    active_hwkey_fp,
+                )
+                .await
+                .map_err(|err| internal(&err))?;
                 self.after_enforcement(&key, outcome);
                 outcome
             }
@@ -649,6 +793,10 @@ impl ContinuousPosture {
                 }
             }
             let checks = [state::REPORTS_STOPPED.to_owned()];
+            let hardware_key_fingerprint = self
+                .store()
+                .get(&entry.key)
+                .and_then(|s| s.hardware_key.as_ref().map(|(_, fp)| fp.clone()));
             match enforce::failed(
                 pool,
                 channels,
@@ -661,6 +809,7 @@ impl ContinuousPosture {
                     log: entry.transition,
                     facts: None,
                     ip: None,
+                    hardware_key_fingerprint,
                 },
             )
             .await
@@ -713,4 +862,72 @@ pub async fn quarantine_failure<'e, E: sqlx::PgExecutor<'e>>(
     Ok(PostureQuarantine::find(executor, device_id, location_id)
         .await?
         .map(|_| PostureResult::Fail(vec![xguard_proto::POSTURE_QUARANTINED_REASON.to_owned()])))
+}
+
+struct ReportSigContext<'a> {
+    pubkey: &'a str,
+    nonce: &'a str,
+    sequence: u64,
+    signature: Option<&'a str>,
+    fingerprint: Option<&'a str>,
+    cached_verified_fp: Option<&'a str>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_report_signature(
+    spki_der: &[u8],
+    expected_fp: &str,
+    location_id: Id,
+    pubkey: &str,
+    nonce: &str,
+    sequence: u64,
+    effective_digest: &str,
+    sig_b64: Option<&str>,
+    presented_fp: Option<&str>,
+) -> Result<(), String> {
+    if let Some(presented) = presented_fp
+        && !presented.is_empty()
+        && !constant_time_eq(presented.as_bytes(), expected_fp.as_bytes())
+    {
+        return Err("hardware key fingerprint mismatch".to_owned());
+    }
+    let Some(sig_b64) = sig_b64.filter(|s| !s.is_empty()) else {
+        return Err("missing hardware key signature".to_owned());
+    };
+    let msg = hwkey::report_message(location_id, pubkey, nonce, sequence, effective_digest);
+    hwkey::verify_signature(spki_der, &msg, sig_b64).map_err(|err| err.to_string())
+}
+
+async fn emit_report_sig_failure(
+    pool: &PgPool,
+    channels: &EventChannels,
+    (device_id, location_id): Key,
+    key_fingerprint: Option<String>,
+    ip: Option<IpAddr>,
+    reason: String,
+) {
+    let Ok(Some(device)) = Device::find_by_id(pool, device_id).await else {
+        return;
+    };
+    let Ok(Some(user)) = User::find_by_id(pool, device.user_id).await else {
+        return;
+    };
+    let location = WireguardNetwork::find_by_id(pool, location_id)
+        .await
+        .ok()
+        .flatten();
+    let context = BidiRequestContext::new(user.id, user.username, ip, device.name.clone());
+    if let Err(err) = channels.emit_event(BidiStreamEvent {
+        context,
+        event: BidiStreamEventType::DesktopClientMfa(Box::new(
+            DesktopClientMfaEvent::HardwareKeySignatureFailed {
+                device,
+                location,
+                key_fingerprint,
+                reason,
+            },
+        )),
+    }) {
+        error!("Failed to emit hardware key signature failure event: {err}");
+    }
 }

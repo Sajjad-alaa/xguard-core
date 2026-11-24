@@ -113,7 +113,7 @@ use crate::{
             create_device_posture, delete_device_posture, device_posture_versions,
             duplicate_device_posture, get_device_posture, get_device_posture_snapshot,
             list_device_postures, list_user_device_postures, release_device_posture_quarantine,
-            set_device_posture_locations, update_device_posture,
+            revoke_device_hardware_key, set_device_posture_locations, update_device_posture,
         },
         directory::{preview_directory_sync, sync_directory, test_directory},
         dirsync::{
@@ -283,6 +283,7 @@ fn openapi_route() -> Router<AppState> {
     Router::new()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn build_webapp(
     webhook_tx: mpsc::UnboundedSender<AppEvent>,
     webhook_rx: mpsc::UnboundedReceiver<AppEvent>,
@@ -298,6 +299,43 @@ pub fn build_webapp(
     proxy_control_tx: mpsc::Sender<ProxyControlMessage>,
     tls_active: Arc<AtomicBool>,
     server_config: &XGuardConfig,
+) -> Router {
+    build_webapp_with_continuous_posture(
+        webhook_tx,
+        webhook_rx,
+        gateway_tx,
+        web_reload_tx,
+        worker_state,
+        pool,
+        key,
+        event_tx,
+        ldap_tx,
+        dirsync_tx,
+        incompatible_components,
+        proxy_control_tx,
+        tls_active,
+        server_config,
+        Arc::new(crate::posture::continuous::ContinuousPosture::new()),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_webapp_with_continuous_posture(
+    webhook_tx: mpsc::UnboundedSender<AppEvent>,
+    webhook_rx: mpsc::UnboundedReceiver<AppEvent>,
+    gateway_tx: mpsc::UnboundedSender<GatewayCommand>,
+    web_reload_tx: broadcast::Sender<()>,
+    worker_state: Arc<Mutex<WorkerState>>,
+    pool: PgPool,
+    key: Key,
+    event_tx: mpsc::UnboundedSender<ApiEvent>,
+    ldap_tx: mpsc::UnboundedSender<LdapSyncEventType>,
+    dirsync_tx: mpsc::UnboundedSender<DirectorySyncEvent>,
+    incompatible_components: Arc<RwLock<IncompatibleComponents>>,
+    proxy_control_tx: mpsc::Sender<ProxyControlMessage>,
+    tls_active: Arc<AtomicBool>,
+    server_config: &XGuardConfig,
+    continuous_posture: Arc<crate::posture::continuous::ContinuousPosture>,
 ) -> Router {
     crate::mail::xoauth2::register_pool(&pool);
     let webapp: Router<AppState> = Router::new()
@@ -626,6 +664,10 @@ pub fn build_webapp(
                 delete(release_device_posture_quarantine),
             )
             .route(
+                "/device/{device_id}/hardware-key/revoke",
+                post(revoke_device_hardware_key),
+            )
+            .route(
                 "/user/{username}/device-posture",
                 get(list_user_device_postures),
             ),
@@ -807,7 +849,8 @@ pub fn build_webapp(
         incompatible_components,
         proxy_control_tx.clone(),
         tls_active,
-    );
+    )
+    .with_continuous_posture(continuous_posture);
 
     let webapp = webapp
         // Apply timeout to the main router BEFORE merging SSE routes so
@@ -880,6 +923,7 @@ pub async fn run_web_server(
     dirsync_tx: mpsc::UnboundedSender<DirectorySyncEvent>,
     incompatible_components: Arc<RwLock<IncompatibleComponents>>,
     proxy_control_tx: mpsc::Sender<ProxyControlMessage>,
+    continuous_posture: Arc<crate::posture::continuous::ContinuousPosture>,
 ) -> Result<(), anyhow::Error> {
     let settings = Settings::get_current_settings();
     let key = Key::from(settings.secret_key_required()?.as_bytes());
@@ -888,7 +932,7 @@ pub async fn run_web_server(
 
     let server_config = server_config();
 
-    let webapp = build_webapp(
+    let webapp = build_webapp_with_continuous_posture(
         webhook_tx,
         webhook_rx,
         gateway_tx,
@@ -903,6 +947,7 @@ pub async fn run_web_server(
         proxy_control_tx,
         Arc::clone(&tls_active),
         server_config,
+        continuous_posture,
     );
     info!("Started web services");
 

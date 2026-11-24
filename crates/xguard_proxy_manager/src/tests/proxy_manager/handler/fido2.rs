@@ -472,6 +472,7 @@ async fn flow_start(
             location_id,
             pubkey: pubkey.to_owned(),
             selected_methods: vec![MfaMethod::Fido2 as i32],
+            hardware_signature: None,
         }),
     )
     .await;

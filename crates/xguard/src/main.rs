@@ -390,7 +390,8 @@ async fn main() -> Result<(), anyhow::Error> {
             ldap_tx.clone(),
             dirsync_tx.clone(),
             incompatible_components,
-            proxy_control_tx.clone()
+            proxy_control_tx.clone(),
+            Arc::clone(&continuous_posture),
         ) => bail!("Web server returned early: {res:?}"),
         res = run_periodic_stats_purge(
             pool.clone(),

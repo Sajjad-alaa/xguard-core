@@ -6,10 +6,13 @@ use serde::{Deserialize, Deserializer, Serialize};
 use xguard_common::{
     db::{
         Id, NoId,
-        models::device_posture::{
-            DEFAULT_POSTURE_GRACE_REPORTS, DEFAULT_POSTURE_SCAN_INTERVAL, DevicePosture,
-            DevicePostureOsRule, DevicePostureWithRules, MAX_POSTURE_GRACE_REPORTS, OsType,
-            POSTURE_SCAN_INTERVALS, PostureAction,
+        models::{
+            device_hardware_key::HardwareKeyBacking,
+            device_posture::{
+                DEFAULT_POSTURE_GRACE_REPORTS, DEFAULT_POSTURE_SCAN_INTERVAL, DevicePosture,
+                DevicePostureOsRule, DevicePostureWithRules, MAX_POSTURE_GRACE_REPORTS, OsType,
+                POSTURE_SCAN_INTERVALS, PostureAction,
+            },
         },
     },
     names::is_safe_name,
@@ -97,6 +100,9 @@ pub enum ApiOsRule {
         /// Expected directory domain (needs `ad_domain_joined_required`).
         #[serde(default)]
         ad_domain_name: Option<String>,
+        /// Minimum hardware key backing required on Windows (`tpm`).
+        #[serde(default)]
+        hardware_key_min_backing: Option<HardwareKeyBacking>,
     },
     Macos {
         #[serde(default)]
@@ -143,6 +149,9 @@ pub enum ApiOsRule {
         /// Expected directory domain (needs `ad_domain_joined_required`).
         #[serde(default)]
         ad_domain_name: Option<String>,
+        /// Minimum hardware key backing required on macOS (`secure_enclave`).
+        #[serde(default)]
+        hardware_key_min_backing: Option<HardwareKeyBacking>,
     },
     Linux {
         #[serde(default)]
@@ -187,6 +196,9 @@ pub enum ApiOsRule {
         /// Expected directory domain (needs `ad_domain_joined_required`).
         #[serde(default)]
         ad_domain_name: Option<String>,
+        /// Minimum hardware key backing required on Linux (`tpm`).
+        #[serde(default)]
+        hardware_key_min_backing: Option<HardwareKeyBacking>,
     },
     Ios {
         #[serde(default)]
@@ -201,6 +213,9 @@ pub enum ApiOsRule {
         /// Managed by an MDM: a managed app configuration is present.
         #[serde(default)]
         mdm_enrolled_required: Option<bool>,
+        /// Minimum hardware key backing required on iOS (`secure_enclave`).
+        #[serde(default)]
+        hardware_key_min_backing: Option<HardwareKeyBacking>,
     },
     Android {
         #[serde(default)]
@@ -222,6 +237,9 @@ pub enum ApiOsRule {
         /// Developer options and USB debugging are off.
         #[serde(default)]
         developer_mode_disabled_required: Option<bool>,
+        /// Minimum hardware key backing required on Android (`tee` or `strongbox`).
+        #[serde(default)]
+        hardware_key_min_backing: Option<HardwareKeyBacking>,
     },
 }
 
@@ -476,6 +494,7 @@ impl ApiOsRule {
                 no_debugger_required,
                 ip_forwarding_disabled_required,
                 ad_domain_name,
+                hardware_key_min_backing,
             } => {
                 rule.min_os_version =
                     validate_version(min_os_version.as_ref(), os, "The Windows version")?;
@@ -486,6 +505,7 @@ impl ApiOsRule {
                 rule.ad_domain_joined_required = ad_domain_joined_required;
                 rule.security_update_max_age =
                     validate_age(windows_security_update_max_age, "The security update age")?;
+                rule.hardware_key_min_backing = validate_hwkey_backing(os, hardware_key_min_backing)?;
                 apply_desktop_probes(
                     &mut rule,
                     DesktopProbes {
@@ -517,6 +537,7 @@ impl ApiOsRule {
                 no_debugger_required,
                 ip_forwarding_disabled_required,
                 ad_domain_name,
+                hardware_key_min_backing,
             } => {
                 rule.min_os_version =
                     validate_version(min_os_version.as_ref(), os, "The macOS version")?;
@@ -528,6 +549,7 @@ impl ApiOsRule {
                 rule.ad_domain_joined_required = ad_domain_joined_required;
                 rule.security_update_max_age =
                     validate_age(security_update_max_age, "The security update age")?;
+                rule.hardware_key_min_backing = validate_hwkey_backing(os, hardware_key_min_backing)?;
                 apply_desktop_probes(
                     &mut rule,
                     DesktopProbes {
@@ -558,6 +580,7 @@ impl ApiOsRule {
                 no_debugger_required,
                 ip_forwarding_disabled_required,
                 ad_domain_name,
+                hardware_key_min_backing,
             } => {
                 rule.min_kernel_version =
                     validate_version(min_kernel_version.as_ref(), os, "The kernel version")?;
@@ -568,6 +591,7 @@ impl ApiOsRule {
                 rule.ad_domain_joined_required = ad_domain_joined_required;
                 rule.security_update_max_age =
                     validate_age(security_update_max_age, "The security update age")?;
+                rule.hardware_key_min_backing = validate_hwkey_backing(os, hardware_key_min_backing)?;
                 apply_desktop_probes(
                     &mut rule,
                     DesktopProbes {
@@ -587,12 +611,14 @@ impl ApiOsRule {
                 screen_lock_required,
                 disk_encryption_required,
                 mdm_enrolled_required,
+                hardware_key_min_backing,
             } => {
                 rule.min_os_version =
                     validate_version(min_os_version.as_ref(), os, "The iOS version")?;
                 rule.screen_lock_required = screen_lock_required;
                 rule.disk_encryption_required = disk_encryption_required;
                 rule.mdm_enrolled_required = mdm_enrolled_required;
+                rule.hardware_key_min_backing = validate_hwkey_backing(os, hardware_key_min_backing)?;
             }
             Self::Android {
                 min_os_version,
@@ -602,6 +628,7 @@ impl ApiOsRule {
                 disk_encryption_required,
                 mdm_enrolled_required,
                 developer_mode_disabled_required,
+                hardware_key_min_backing,
             } => {
                 rule.min_os_version =
                     validate_version(min_os_version.as_ref(), os, "The Android version")?;
@@ -614,6 +641,7 @@ impl ApiOsRule {
                 )?;
                 rule.screen_lock_required = screen_lock_required;
                 rule.disk_encryption_required = disk_encryption_required;
+                rule.hardware_key_min_backing = validate_hwkey_backing(os, hardware_key_min_backing)?;
             }
         }
         Ok(rule)
@@ -639,6 +667,7 @@ impl ApiOsRule {
                 no_debugger_required: rule.no_debugger_required,
                 ip_forwarding_disabled_required: rule.ip_forwarding_disabled_required,
                 ad_domain_name: rule.ad_domain_name.clone(),
+                hardware_key_min_backing: rule.hardware_key_min_backing,
             },
             OsType::Macos => Self::Macos {
                 min_os_version: version(&rule.min_os_version),
@@ -657,6 +686,7 @@ impl ApiOsRule {
                 no_debugger_required: rule.no_debugger_required,
                 ip_forwarding_disabled_required: rule.ip_forwarding_disabled_required,
                 ad_domain_name: rule.ad_domain_name.clone(),
+                hardware_key_min_backing: rule.hardware_key_min_backing,
             },
             OsType::Linux => Self::Linux {
                 min_kernel_version: version(&rule.min_kernel_version),
@@ -674,12 +704,14 @@ impl ApiOsRule {
                 no_debugger_required: rule.no_debugger_required,
                 ip_forwarding_disabled_required: rule.ip_forwarding_disabled_required,
                 ad_domain_name: rule.ad_domain_name.clone(),
+                hardware_key_min_backing: rule.hardware_key_min_backing,
             },
             OsType::Ios => Self::Ios {
                 min_os_version: version(&rule.min_os_version),
                 screen_lock_required: rule.screen_lock_required,
                 disk_encryption_required: rule.disk_encryption_required,
                 mdm_enrolled_required: rule.mdm_enrolled_required,
+                hardware_key_min_backing: rule.hardware_key_min_backing,
             },
             OsType::Android => Self::Android {
                 min_os_version: version(&rule.min_os_version),
@@ -689,9 +721,27 @@ impl ApiOsRule {
                 disk_encryption_required: rule.disk_encryption_required,
                 mdm_enrolled_required: rule.mdm_enrolled_required,
                 developer_mode_disabled_required: rule.developer_mode_disabled_required,
+                hardware_key_min_backing: rule.hardware_key_min_backing,
             },
         }
     }
+}
+
+fn validate_hwkey_backing(
+    os: OsType,
+    backing: Option<HardwareKeyBacking>,
+) -> Result<Option<HardwareKeyBacking>, PolicyError> {
+    let Some(backing) = backing else {
+        return Ok(None);
+    };
+    if !backing.valid_for_os(os) {
+        return Err(invalid(format!(
+            "Hardware key backing '{}' is not supported on {}.",
+            backing.as_str(),
+            os.display_name()
+        )));
+    }
+    Ok(Some(backing))
 }
 
 /// A validated policy, ready to store. Rules carry posture ID 0 until the policy is saved.
@@ -1192,5 +1242,45 @@ mod tests {
             catalog["probes"]["remote_access_tools"],
             json!(["anydesk", "rustdesk", "teamviewer"])
         );
+    }
+
+    #[test]
+    fn hardware_key_min_backing_validation_and_round_trip() {
+        for (os, backing) in [
+            ("windows", "tpm"),
+            ("linux", "tpm"),
+            ("macos", "secure_enclave"),
+            ("ios", "secure_enclave"),
+            ("android", "tee"),
+            ("android", "strongbox"),
+        ] {
+            let edit = serde_json::from_value::<EditDevicePosture>(json!({
+                "name": "hw",
+                "os_rules": [{"os_type": os, "hardware_key_min_backing": backing}],
+            }))
+            .unwrap();
+            let validated = edit.validate().unwrap();
+            let round_tripped = ApiOsRule::from_db_rule(&validated.os_rules[0])
+                .into_db_rule(0)
+                .unwrap();
+            assert_eq!(round_tripped, validated.os_rules[0]);
+        }
+
+        // Software is never allowed, and cross-platform backings are rejected.
+        for (os, backing) in [
+            ("windows", "software"),
+            ("android", "software"),
+            ("windows", "secure_enclave"),
+            ("ios", "tpm"),
+            ("linux", "strongbox"),
+            ("android", "tpm"),
+        ] {
+            let edit = serde_json::from_value::<EditDevicePosture>(json!({
+                "name": "hw",
+                "os_rules": [{"os_type": os, "hardware_key_min_backing": backing}],
+            }))
+            .unwrap();
+            assert!(edit.validate().is_err(), "{os} + {backing} must fail");
+        }
     }
 }

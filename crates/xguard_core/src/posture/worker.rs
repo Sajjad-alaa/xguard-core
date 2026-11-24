@@ -15,12 +15,13 @@ use xguard_common::db::{
     Id,
     models::{
         Device, User, WireguardNetwork,
+        device_hardware_key::DeviceHardwareKey,
         device_posture::{ActiveSessionPosture, DevicePosture, PostureSnapshot},
         vpn_client_session::VpnClientSession,
     },
 };
 
-use super::{PostureFacts, PostureResult, evaluate};
+use super::{PostureFacts, PostureResult, evaluate_with_hwkey};
 use crate::{
     events::{BidiRequestContext, BidiStreamEvent, BidiStreamEventType, DesktopClientMfaEvent},
     grpc::GatewayCommand,
@@ -94,25 +95,32 @@ pub async fn reevaluate_location(
         return Ok(0);
     }
     let sessions = ActiveSessionPosture::for_location(&mut *conn, location_id).await?;
+    let device_ids: Vec<Id> = sessions.iter().map(|s| s.device_id).collect();
+    let hwkeys = DeviceHardwareKey::find_by_devices(&mut *conn, &device_ids).await?;
     let today = Utc::now().date_naive();
 
-    let mut failing: Vec<(Id, Option<PostureFacts>, Vec<String>)> = Vec::new();
+    type FailingEntry = (Id, Option<PostureFacts>, Vec<String>, Option<String>);
+    let mut failing: Vec<FailingEntry> = Vec::new();
     for session in sessions {
         if failing
             .iter()
-            .any(|(device, _, _)| *device == session.device_id)
+            .any(|(device, _, _, _)| *device == session.device_id)
         {
             continue;
         }
         let facts = session.facts.as_ref().and_then(PostureFacts::from_json);
-        if let PostureResult::Fail(failures) = evaluate(&policies, facts.as_ref(), today) {
-            failing.push((session.device_id, facts, failures));
+        let hwkey = hwkeys.get(&session.device_id);
+        if let PostureResult::Fail(failures) =
+            evaluate_with_hwkey(&policies, facts.as_ref(), hwkey, today)
+        {
+            let fp = hwkey.filter(|k| k.is_active()).map(|k| k.fingerprint.clone());
+            failing.push((session.device_id, facts, failures, fp));
         }
     }
     drop(conn);
 
     let mut disconnected = 0;
-    for (device_id, facts, failures) in failing {
+    for (device_id, facts, failures, hardware_key_fingerprint) in failing {
         let mut transaction = pool.begin().await?;
         let Some(device) = Device::find_by_id(&mut *transaction, device_id).await? else {
             continue;
@@ -176,6 +184,7 @@ pub async fn reevaluate_location(
                     location: location.clone(),
                     facts,
                     failed_checks: failures,
+                    hardware_key_fingerprint,
                 },
             )),
         }) {

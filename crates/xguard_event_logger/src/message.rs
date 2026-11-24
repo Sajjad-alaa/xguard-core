@@ -84,6 +84,10 @@ impl EventLoggerMessage {
                 | DesktopClientMfaEvent::PostureComplianceRestored { location, .. } => {
                     Some(location.clone())
                 }
+                DesktopClientMfaEvent::HardwareKeySignatureFailed { location, .. } => {
+                    location.clone()
+                }
+                DesktopClientMfaEvent::HardwareKeyRegistered { .. } => None,
             },
             _ => None,
         };

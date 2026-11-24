@@ -16,7 +16,7 @@ use chrono::NaiveDateTime;
 use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, PgConnection, PgExecutor, Type, query, query_as, query_scalar};
 
-use crate::db::{Id, NoId};
+use crate::db::{Id, NoId, models::device_hardware_key::HardwareKeyBacking};
 
 /// Operating system family, stored as the `os_type` database enum.
 #[derive(
@@ -164,6 +164,8 @@ pub struct DevicePostureOsRule {
     pub ad_domain_name: Option<String>,
     /// Android developer options and USB debugging are off.
     pub developer_mode_disabled_required: Option<bool>,
+    /// Wave B: minimum hardware key backing required for this OS (never `software`).
+    pub hardware_key_min_backing: Option<HardwareKeyBacking>,
 }
 
 /// Process watchlist and root CA thumbprints of a location's policies, merged: what the client
@@ -225,7 +227,7 @@ macro_rules! os_rule_columns {
          security_update_max_age, android_security_patch_level_max_age, \
          required_edr_agents, trust_anchor_required, mdm_enrolled_required, mdm_server_host, \
          client_integrity_required, no_debugger_required, ip_forwarding_disabled_required, \
-         ad_domain_name, developer_mode_disabled_required"
+         ad_domain_name, developer_mode_disabled_required, hardware_key_min_backing"
     };
 }
 
@@ -381,9 +383,9 @@ impl DevicePosture<Id> {
                  trust_anchor_required, mdm_enrolled_required, mdm_server_host, \
                  client_integrity_required, no_debugger_required, \
                  ip_forwarding_disabled_required, ad_domain_name, \
-                 developer_mode_disabled_required) \
+                 developer_mode_disabled_required, hardware_key_min_backing) \
                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, \
-                 $17, $18, $19, $20, $21)",
+                 $17, $18, $19, $20, $21, $22)",
             )
             .bind(self.id)
             .bind(rule.os_type)
@@ -406,6 +408,7 @@ impl DevicePosture<Id> {
             .bind(rule.ip_forwarding_disabled_required)
             .bind(&rule.ad_domain_name)
             .bind(rule.developer_mode_disabled_required)
+            .bind(rule.hardware_key_min_backing)
             .execute(&mut *conn)
             .await?;
         }

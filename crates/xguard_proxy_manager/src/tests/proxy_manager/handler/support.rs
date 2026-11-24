@@ -623,6 +623,7 @@ pub(crate) async fn send_mfa_start_raw(
                 location_id,
                 pubkey: pubkey.to_owned(),
                 method: method as i32,
+                hardware_signature: None,
             },
         )),
     });

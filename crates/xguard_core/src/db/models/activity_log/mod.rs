@@ -172,6 +172,9 @@ pub enum EventType {
     DevicePostureComplianceLost,
     DevicePostureComplianceRestored,
     DevicePostureQuarantineReleased,
+    DeviceHardwareKeyRegistered,
+    DeviceHardwareKeySignatureFailed,
+    DeviceHardwareKeyRevoked,
     // LDAP sync events
     LdapSyncUserCreated,
     LdapSyncUserDeleted,

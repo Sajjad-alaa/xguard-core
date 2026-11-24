@@ -38,6 +38,8 @@ base32.workspace = true
 base64.workspace = true
 bytes.workspace = true
 chrono.workspace = true
+der = "0.7"
+p256 = { version = "0.13", default-features = false, features = ["ecdsa", "pkcs8", "sha256", "std"] }
 ctap-hid-fido2.workspace = true
 futures.workspace = true
 humantime.workspace = true

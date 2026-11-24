@@ -1556,6 +1556,7 @@ pub(crate) async fn delete_device(
         }
     }
     transaction.commit().await?;
+    appstate.continuous_posture.remove_device(device_id);
     info!("User {username} deleted device {device_id}");
 
     Ok(ApiResponse::default())

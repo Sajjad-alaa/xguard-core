@@ -95,6 +95,7 @@ pub struct Failure<'a> {
     pub log: bool,
     pub facts: Option<PostureFacts>,
     pub ip: Option<IpAddr>,
+    pub hardware_key_fingerprint: Option<String>,
 }
 
 /// Applies the action for a device that stopped complying and logs it.
@@ -188,6 +189,7 @@ pub async fn failed(
                 action: failure.action,
                 reports_stopped: failure.reports_stopped,
                 facts: failure.facts,
+                hardware_key_fingerprint: failure.hardware_key_fingerprint,
             },
         );
     }
@@ -202,6 +204,7 @@ pub async fn restored(
     location_id: Id,
     was_quarantined: bool,
     ip: Option<IpAddr>,
+    hardware_key_fingerprint: Option<String>,
 ) -> sqlx::Result<Outcome> {
     let lifted = PostureQuarantine::delete(pool, device_id, location_id).await? || was_quarantined;
     let Some(subject) = load(pool, device_id, location_id).await? else {
@@ -224,6 +227,7 @@ pub async fn restored(
             device: subject.device.clone(),
             location: subject.location.clone(),
             quarantine_lifted: lifted,
+            hardware_key_fingerprint,
         },
     );
     Ok(Outcome {

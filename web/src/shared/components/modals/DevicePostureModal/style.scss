@@ -73,5 +73,70 @@
       font-size: var(--font-size-xs);
       line-height: 1.5;
     }
+
+    .hardware-identity {
+      padding: var(--spacing-md, 12px);
+      border: 1px solid var(--border-primary);
+      border-radius: var(--border-radius-md, 8px);
+      background-color: var(--bg-secondary);
+      display: flex;
+      flex-direction: column;
+      gap: var(--spacing-sm, 8px);
+
+      .hardware-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: var(--spacing-sm, 8px);
+
+        .title {
+          margin: 0;
+        }
+
+        .hardware-badges {
+          display: flex;
+          align-items: center;
+          flex-wrap: wrap;
+          gap: var(--spacing-xs, 6px);
+        }
+      }
+
+      .hardware-meta {
+        display: flex;
+        flex-direction: column;
+        gap: var(--spacing-xs, 6px);
+        font-size: var(--font-size-sm);
+      }
+
+      .hardware-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: var(--spacing-sm, 8px);
+        flex-wrap: wrap;
+      }
+
+      .hardware-label {
+        color: var(--fg-secondary);
+      }
+
+      .hardware-fingerprint {
+        display: flex;
+        align-items: center;
+        gap: var(--spacing-xs, 6px);
+
+        code {
+          font-size: var(--font-size-xs);
+          color: var(--fg-primary);
+        }
+      }
+
+      .hardware-actions {
+        display: flex;
+        justify-content: flex-end;
+        padding-top: var(--spacing-xs, 6px);
+      }
+    }
   }
 }

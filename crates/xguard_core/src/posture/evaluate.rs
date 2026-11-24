@@ -13,8 +13,9 @@
 //!   more strictly; they are listed first and are never cut off by the failure limit.
 
 use chrono::NaiveDate;
-use xguard_common::db::models::device_posture::{
-    DevicePostureOsRule, DevicePostureWithRules, OsType,
+use xguard_common::db::models::{
+    device_hardware_key::DeviceHardwareKey,
+    device_posture::{DevicePostureOsRule, DevicePostureWithRules, OsType},
 };
 
 use super::{
@@ -34,6 +35,8 @@ pub mod reason {
     pub const DEBUGGER_ATTACHED: &str = "debugger_attached";
     /// IP forwarding is on (anti-bridge).
     pub const IP_FORWARDING: &str = "ip_forwarding";
+    /// Required hardware-backed device key missing or software-backed.
+    pub const HARDWARE_KEY: &str = "hardware_key";
     /// Any other failed check.
     pub const POSTURE_CHECK: &str = "posture_check";
 }
@@ -57,6 +60,10 @@ pub fn failure_reason_code(failure: &str) -> &'static str {
         reason::DEBUGGER_ATTACHED
     } else if failure == IP_FORWARDING_MESSAGE {
         reason::IP_FORWARDING
+    } else if failure.contains("hardware-backed device key")
+        || failure.contains("software keys are not allowed")
+    {
+        reason::HARDWARE_KEY
     } else {
         reason::POSTURE_CHECK
     }
@@ -115,6 +122,17 @@ pub fn evaluate(
     facts: Option<&PostureFacts>,
     today: NaiveDate,
 ) -> PostureResult {
+    evaluate_with_hwkey(policies, facts, None, today)
+}
+
+/// Evaluates `facts` and registered `hardware_key` against all `policies`.
+#[must_use]
+pub fn evaluate_with_hwkey(
+    policies: &[DevicePostureWithRules],
+    facts: Option<&PostureFacts>,
+    hardware_key: Option<&DeviceHardwareKey>,
+    today: NaiveDate,
+) -> PostureResult {
     if policies.is_empty() {
         return PostureResult::Pass;
     }
@@ -137,6 +155,7 @@ pub fn evaluate(
         evaluate_policy(
             policy,
             facts,
+            hardware_key,
             today,
             expected_digest.as_deref(),
             &mut failures,
@@ -166,6 +185,7 @@ pub fn evaluate(
 fn evaluate_policy(
     policy: &DevicePostureWithRules,
     facts: &PostureFacts,
+    hardware_key: Option<&DeviceHardwareKey>,
     today: NaiveDate,
     expected_digest: Option<&str>,
     failures: &mut Vec<String>,
@@ -228,7 +248,7 @@ fn evaluate_policy(
         ));
         return;
     };
-    evaluate_rule(rule, facts, today, failures);
+    evaluate_rule(rule, facts, hardware_key, today, failures);
     evaluate_probes(rule, &posture.trusted_root_sha256, facts, failures);
 }
 
@@ -507,6 +527,7 @@ fn require_max_age(
 fn evaluate_rule(
     rule: &DevicePostureOsRule,
     facts: &PostureFacts,
+    hardware_key: Option<&DeviceHardwareKey>,
     today: NaiveDate,
     failures: &mut Vec<String>,
 ) {
@@ -594,4 +615,18 @@ fn evaluate_rule(
         Missing::Unknown,
         failures,
     );
+    if let Some(min_backing) = rule.hardware_key_min_backing {
+        match hardware_key.filter(|k| k.is_active()) {
+            None => failures.push(format!(
+                "a hardware-backed device key ({}) is required",
+                min_backing.display_name()
+            )),
+            Some(key) if !key.backing.satisfies(min_backing) => failures.push(format!(
+                "device key backing ({}) does not meet the required {} (software keys are not allowed)",
+                key.backing.display_name(),
+                min_backing.display_name()
+            )),
+            Some(_) => {}
+        }
+    }
 }

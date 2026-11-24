@@ -41,6 +41,7 @@ ed25519-dalek.workspace = true
 getrandom.workspace = true
 hyper-util.workspace = true
 ipnetwork.workspace = true
+p256 = { version = "0.13", default-features = false, features = ["ecdsa", "pkcs8", "sha256", "std"] }
 jsonwebkey.workspace = true
 jsonwebtoken.workspace = true
 rand.workspace = true

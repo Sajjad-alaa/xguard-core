@@ -20,6 +20,7 @@ use crate::{
         Id, NoId,
         models::{
             ModelError, WireguardNetwork,
+            device_hardware_key::{DeviceHardwareKey, DeviceHardwareKeyView},
             mfa_flow::MfaFlowStep,
             user::User,
             vpn_client_session::{VpnClientSession, VpnClientSessionState},
@@ -253,6 +254,8 @@ pub struct UserDevice {
     #[serde(flatten)]
     pub device: Device<Id>,
     pub networks: Vec<UserDeviceNetworkInfo>,
+    #[serde(default)]
+    pub hardware_key: Option<DeviceHardwareKeyView>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -337,9 +340,14 @@ impl UserDevice {
             })
             .collect::<Vec<_>>();
 
+        let hardware_key = DeviceHardwareKey::find_by_device(pool, device.id)
+            .await?
+            .map(DeviceHardwareKeyView::from);
+
         Ok(Some(Self {
             device,
             networks: networks_info,
+            hardware_key,
         }))
     }
 }

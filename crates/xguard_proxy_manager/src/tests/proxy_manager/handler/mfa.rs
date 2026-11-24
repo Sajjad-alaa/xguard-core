@@ -58,6 +58,7 @@ async fn send_flow_start(
                 .iter()
                 .map(|method| *method as i32)
                 .collect(),
+            hardware_signature: None,
         })),
     });
     context.mock_proxy_mut().recv_outbound().await
@@ -292,6 +293,7 @@ async fn test_mfa_start_fails_for_disabled_location(_: PgPoolOptions, options: P
                 location_id: network.id,
                 pubkey: device.wireguard_pubkey.clone(),
                 method: MfaMethod::Email as i32,
+                hardware_signature: None,
             },
         )),
     });
@@ -324,6 +326,7 @@ async fn test_mfa_start_fails_for_unknown_location(_: PgPoolOptions, options: Pg
                 location_id: nonexistent_location_id,
                 pubkey: device.wireguard_pubkey.clone(),
                 method: MfaMethod::Email as i32,
+                hardware_signature: None,
             },
         )),
     });
@@ -1176,6 +1179,7 @@ async fn test_mfa_start_fails_for_unknown_device(_: PgPoolOptions, options: PgCo
                 location_id: network.id,
                 pubkey: "no-such-pubkey".to_owned(),
                 method: MfaMethod::Email as i32,
+                hardware_signature: None,
             },
         )),
     });
@@ -1209,6 +1213,7 @@ async fn test_mfa_start_fails_when_email_mfa_not_enabled(
                 location_id: network.id,
                 pubkey: device.wireguard_pubkey.clone(),
                 method: MfaMethod::Email as i32,
+                hardware_signature: None,
             },
         )),
     });
@@ -1254,6 +1259,7 @@ async fn test_mfa_start_rejects_email_when_smtp_not_configured(
                 location_id: network.id,
                 pubkey: device.wireguard_pubkey.clone(),
                 method: MfaMethod::Email as i32,
+                hardware_signature: None,
             },
         )),
     });

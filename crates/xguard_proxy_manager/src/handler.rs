@@ -906,6 +906,31 @@ impl ProxyHandler {
                     }
                 }
             }
+            // Hardware device identity: single-use challenge and P-256 public key registration.
+            Some(core_request::Payload::DeviceKeyChallenge(request)) => {
+                match boxed(services.client_mfa.device_key_challenge(request)).await {
+                    Ok(response) => Some(core_response::Payload::DeviceKeyChallenge(response)),
+                    Err(err) => {
+                        debug!("device key challenge refused: {err}");
+                        Some(core_response::Payload::CoreError(err.into()))
+                    }
+                }
+            }
+            Some(core_request::Payload::DeviceKeyRegister(request)) => {
+                match boxed(
+                    services
+                        .client_mfa
+                        .device_key_register(request, received.device_info),
+                )
+                .await
+                {
+                    Ok(response) => Some(core_response::Payload::DeviceKeyRegister(response)),
+                    Err(err) => {
+                        debug!("device key register refused: {err}");
+                        Some(core_response::Payload::CoreError(err.into()))
+                    }
+                }
+            }
             // rpc ClientMfaFinish (ClientMfaFinishRequest) returns (ClientMfaFinishResponse)
             Some(core_request::Payload::ClientMfaFinish(request)) => {
                 match boxed(

@@ -46,6 +46,7 @@ import type {
   DeleteApiTokenRequest,
   DeleteAuthKeyRequest,
   Device,
+  DeviceHardwareKeyView,
   DeviceLimitOverride,
   DeviceLimitSettings,
   DeviceLimitsOverview,
@@ -318,6 +319,8 @@ const api = {
       client.put<ApiDevicePosture>(`/device-posture/${id}/locations`, { locations }),
     getDeviceSnapshot: (deviceId: number) =>
       client.get<DevicePostureView>(`/device/${deviceId}/posture`),
+    revokeDeviceHardwareKey: (deviceId: number) =>
+      client.post<DeviceHardwareKeyView>(`/device/${deviceId}/hardware-key/revoke`),
     getUserSnapshots: (username: string) =>
       client.get<DevicePostureSnapshot[]>(`/user/${username}/device-posture`),
   },
