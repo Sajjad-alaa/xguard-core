@@ -61,7 +61,7 @@ use xguard_proto::{
 
 use crate::{
     events::{BidiRequestContext, BidiStreamEvent, BidiStreamEventType, DesktopClientMfaEvent},
-    grpc::{GatewayCommand, utils::parse_client_ip_agent},
+    grpc::{GatewayCommand, proxy::EdgeResponseTx, utils::parse_client_ip_agent},
     mfa_engine::{
         MfaEngine,
         authorize::{
@@ -155,7 +155,7 @@ fn remove_waiter_and_send_error(
     waiters: &RemoteAuthWaiters,
     hash: &str,
     waiter_identity: &Arc<()>,
-    response_tx: &UnboundedSender<CoreResponse>,
+    response_tx: &EdgeResponseTx,
     request_id: u64,
     status: Status,
 ) {
@@ -1840,7 +1840,7 @@ impl ClientMfaServer {
     pub async fn mfa_flow_remote(
         &self,
         request: MfaFlowRemoteRequest,
-        response_tx: UnboundedSender<CoreResponse>,
+        response_tx: EdgeResponseTx,
         request_id: u64,
         info: Option<proxy::DeviceInfo>,
     ) -> Result<(), Status> {
@@ -1857,7 +1857,7 @@ impl ClientMfaServer {
     async fn mfa_flow_remote_with_timeout(
         &self,
         request: MfaFlowRemoteRequest,
-        response_tx: UnboundedSender<CoreResponse>,
+        response_tx: EdgeResponseTx,
         request_id: u64,
         info: Option<proxy::DeviceInfo>,
         timeout: Duration,
@@ -2015,7 +2015,7 @@ impl ClientMfaServer {
     pub async fn legacy_mfa_remote(
         &self,
         request: AwaitRemoteMfaFinishRequest,
-        response_tx: UnboundedSender<CoreResponse>,
+        response_tx: EdgeResponseTx,
         request_id: u64,
         _info: Option<proxy::DeviceInfo>,
     ) -> Result<(), Status> {
@@ -2026,7 +2026,7 @@ impl ClientMfaServer {
     async fn legacy_mfa_remote_with_timeout(
         &self,
         request: AwaitRemoteMfaFinishRequest,
-        response_tx: UnboundedSender<CoreResponse>,
+        response_tx: EdgeResponseTx,
         request_id: u64,
         timeout: Duration,
     ) -> Result<(), Status> {

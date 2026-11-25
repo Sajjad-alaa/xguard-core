@@ -59,7 +59,10 @@ use super::{
 };
 use crate::{
     events::{BidiStreamEvent, BidiStreamEventType, DesktopClientMfaEvent},
-    grpc::{GatewayCommand, proxy::client_mfa::RemoteAuthWaiters},
+    grpc::{
+        GatewayCommand,
+        proxy::{EDGE_RESPONSE_QUEUE_CAPACITY, EdgeResponseTx, client_mfa::RemoteAuthWaiters},
+    },
     mfa_engine::{
         authorize::{EventChannels, create_new_session},
         multi_step::StepCredential,
@@ -706,7 +709,8 @@ async fn test_duplicate_remote_mfa_park_supersedes_old_waiter_and_preserves_newe
         setup_totp_mfa_server(options).await;
     let hash = hash_token(&token);
 
-    let (first_response_tx, mut first_response_rx) = mpsc::unbounded_channel();
+    let (first_response_tx, mut first_response_rx) =
+        EdgeResponseTx::channel(EDGE_RESPONSE_QUEUE_CAPACITY);
     server
         .legacy_mfa_remote(
             AwaitRemoteMfaFinishRequest {
@@ -719,7 +723,8 @@ async fn test_duplicate_remote_mfa_park_supersedes_old_waiter_and_preserves_newe
         .await
         .expect("first waiter should park");
 
-    let (second_response_tx, mut second_response_rx) = mpsc::unbounded_channel();
+    let (second_response_tx, mut second_response_rx) =
+        EdgeResponseTx::channel(EDGE_RESPONSE_QUEUE_CAPACITY);
     server
         .legacy_mfa_remote(
             AwaitRemoteMfaFinishRequest {
@@ -770,7 +775,8 @@ async fn test_legacy_mfa_remote_timeout_sends_terminal_error(
 ) {
     let (server, _location_id, _pubkey, token, _event_rx, _gateway_rx) =
         setup_totp_mfa_server(options).await;
-    let (response_tx, mut response_rx) = mpsc::unbounded_channel();
+    let (response_tx, mut response_rx) =
+        EdgeResponseTx::channel(EDGE_RESPONSE_QUEUE_CAPACITY);
     server
         .legacy_mfa_remote_with_timeout(
             AwaitRemoteMfaFinishRequest {
@@ -809,7 +815,8 @@ async fn test_legacy_mfa_start_supersedes_parked_waiter_with_defined_result(
 ) {
     let (server, location_id, pubkey, token, _event_rx, _gateway_rx) =
         setup_totp_mfa_server(options).await;
-    let (response_tx, mut response_rx) = mpsc::unbounded_channel();
+    let (response_tx, mut response_rx) =
+        EdgeResponseTx::channel(EDGE_RESPONSE_QUEUE_CAPACITY);
     server
         .legacy_mfa_remote(
             AwaitRemoteMfaFinishRequest {
@@ -1120,7 +1127,8 @@ async fn test_mfa_flow_remote_wakes_matching_attempt_and_delivers_psk(
     };
     let token = accepted.token;
     let step_attempt_id = first_step.step_attempt_id;
-    let (response_tx, mut response_rx) = mpsc::unbounded_channel();
+    let (response_tx, mut response_rx) =
+        EdgeResponseTx::channel(EDGE_RESPONSE_QUEUE_CAPACITY);
     server
         .mfa_flow_remote(
             MfaFlowRemoteRequest {
@@ -1301,7 +1309,8 @@ async fn test_mfa_flow_remote_observes_approval_before_registration(
         .is_empty()
     );
 
-    let (response_tx, mut response_rx) = mpsc::unbounded_channel();
+    let (response_tx, mut response_rx) =
+        EdgeResponseTx::channel(EDGE_RESPONSE_QUEUE_CAPACITY);
     server
         .mfa_flow_remote(
             MfaFlowRemoteRequest {
@@ -1365,7 +1374,8 @@ async fn test_mfa_flow_remote_timeout_cleans_its_waiter(
         .expect("flow start must include an attempt")
         .step_attempt_id;
     let token = accepted.token;
-    let (response_tx, mut response_rx) = mpsc::unbounded_channel();
+    let (response_tx, mut response_rx) =
+        EdgeResponseTx::channel(EDGE_RESPONSE_QUEUE_CAPACITY);
     server
         .mfa_flow_remote_with_timeout(
             MfaFlowRemoteRequest {
@@ -1405,7 +1415,8 @@ async fn test_mfa_flow_remote_timeout_cleans_its_waiter(
         "remote MFA wait timed out",
     );
 
-    let (response_tx, mut response_rx) = mpsc::unbounded_channel();
+    let (response_tx, mut response_rx) =
+        EdgeResponseTx::channel(EDGE_RESPONSE_QUEUE_CAPACITY);
     server
         .mfa_flow_remote_with_timeout(
             MfaFlowRemoteRequest {
@@ -1716,7 +1727,8 @@ async fn test_mfa_flow_remote_rejects_non_mobile_step(_: PgPoolOptions, options:
         .first_step
         .expect("flow start must include an attempt")
         .step_attempt_id;
-    let (response_tx, _response_rx) = mpsc::unbounded_channel();
+    let (response_tx, _response_rx) =
+        EdgeResponseTx::channel(EDGE_RESPONSE_QUEUE_CAPACITY);
     let error = server
         .mfa_flow_remote(
             MfaFlowRemoteRequest {

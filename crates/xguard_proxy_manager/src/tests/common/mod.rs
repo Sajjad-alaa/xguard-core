@@ -42,7 +42,16 @@ use xguard_proto::proxy::{
 };
 use xguard_version::server::XGuardVersionLayer;
 
-use crate::{ProxyManager, ProxyManagerTestSupport, ProxyTxSet, handler::ProxyHandler};
+use crate::{
+    HandlerTxMap, ProxyManager, ProxyManagerTestSupport, ProxyTxSet, handler::ProxyHandler,
+};
+
+/// Smaller limits for one test handler.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct HandlerTestLimits {
+    pub(crate) edge_permits: Option<usize>,
+    pub(crate) response_queue_capacity: Option<usize>,
+}
 
 pub(crate) const TEST_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -435,6 +444,8 @@ pub(crate) struct HandlerTestContext {
     pub(crate) continuous: Arc<xguard_core::posture::continuous::ContinuousPosture>,
     pub(crate) channels: xguard_core::mfa_engine::authorize::EventChannels,
     handler_task: Option<JoinHandle<Result<(), crate::error::ProxyError>>>,
+    /// The handler registers its response queue here while connected.
+    pub(crate) handler_tx_map: HandlerTxMap,
     /// Keep-alive handle: holds the sender so the handler's shutdown receiver
     /// does not see a premature cancellation.
     _shutdown_tx: Option<oneshot::Sender<bool>>,
@@ -448,6 +459,14 @@ impl HandlerTestContext {
     pub(crate) async fn new_with_semaphore(
         options: PgConnectOptions,
         semaphore: Arc<Semaphore>,
+    ) -> Self {
+        Self::new_with_limits(options, semaphore, HandlerTestLimits::default()).await
+    }
+
+    pub(crate) async fn new_with_limits(
+        options: PgConnectOptions,
+        semaphore: Arc<Semaphore>,
+        limits: HandlerTestLimits,
     ) -> Self {
         let pool = setup_pool(options).await;
         initialize_current_settings(&pool)
@@ -491,7 +510,8 @@ impl HandlerTestContext {
         let remote_mfa_responses = Arc::default();
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<bool>();
 
-        let handler = ProxyHandler::new_with_test_socket(
+        let handler_tx_map: HandlerTxMap = Arc::default();
+        let mut handler = ProxyHandler::new_with_test_socket(
             pool.clone(),
             url,
             &tx_set,
@@ -503,7 +523,14 @@ impl HandlerTestContext {
             ),
             mock_proxy.socket_path(),
             Arc::clone(&semaphore),
+            Arc::clone(&handler_tx_map),
         );
+        if let Some(permits) = limits.edge_permits {
+            handler.set_test_edge_concurrency(permits);
+        }
+        if let Some(capacity) = limits.response_queue_capacity {
+            handler.set_test_response_queue_capacity(capacity);
+        }
 
         let incompatible_components_clone = incompatible_components.clone();
         let handler_task = tokio::spawn(async move {
@@ -526,6 +553,7 @@ impl HandlerTestContext {
             continuous,
             channels,
             handler_task: Some(handler_task),
+            handler_tx_map,
             _shutdown_tx: Some(shutdown_tx),
         }
     }
