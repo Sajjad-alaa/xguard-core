@@ -1,6 +1,11 @@
 import { chromium, request } from '@playwright/test';
 
-import { defaultUserAdmin, testsConfig } from '../config';
+import {
+  defaultUserAdmin,
+  E2E_EDGE_ADOPTION_TOKEN,
+  E2E_SETUP_CODE,
+  testsConfig,
+} from '../config';
 import { loginOnCurrentPage } from './controllers/login';
 import {
   dockerCheckContainers,
@@ -72,6 +77,7 @@ export const runWizard = async () => {
   await page
     .getByRole('button', { name: 'Configure XGuard' })
     .waitFor({ state: 'visible' });
+  await page.getByTestId('field-setup_code').fill(E2E_SETUP_CODE);
   await page.getByRole('button', { name: 'Configure XGuard' }).click();
 
   await page.getByTestId('field-first_name').waitFor({ state: 'visible' });
@@ -114,6 +120,7 @@ export const runWizard = async () => {
   await page.getByTestId('field-common_name').waitFor({ state: 'visible' });
   await page.getByTestId('field-common_name').fill('edge-test');
   await page.getByTestId('field-ip_or_domain').fill('edge');
+  await page.getByTestId('field-adoption_token').fill(E2E_EDGE_ADOPTION_TOKEN);
 
   // Adopt Edge component
   await page.getByRole('button', { name: 'Adopt Edge component' }).click();

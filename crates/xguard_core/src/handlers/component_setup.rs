@@ -453,7 +453,14 @@ pub async fn setup_proxy_tls_stream(
             Ok(Ok(response)) => response,
             Ok(Err(status)) => {
                 let error_msg = status.message();
-                if error_msg.contains("h2 protocol error") || error_msg.contains("http2 error") {
+                if status.code() == tonic::Code::Unauthenticated {
+                    yield Ok(flow.error(&format!(
+                        "Edge at {ip_or_domain}:{} refused the adoption token. Enter the adoption \
+                        token Edge prints in its log at first start (or its \
+                        XGUARD_PROXY_ADOPTION_TOKEN).",
+                         request.grpc_port
+                    )));
+                } else if error_msg.contains("h2 protocol error") || error_msg.contains("http2 error") {
                     yield Ok(flow.error(&format!(
                         "Failed to connect to Edge at {ip_or_domain}:{}: {error_msg}. This may indicate that \
                         the Edge is already configured with TLS. Please check if the Edge has \

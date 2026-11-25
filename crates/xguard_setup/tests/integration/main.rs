@@ -1,6 +1,7 @@
 mod auto_adoption_wizard;
 mod auto_wizard_url_settings;
 mod common;
+mod create_admin_guard;
 mod initial_setup;
 mod migration_wizard;
 mod session_info;

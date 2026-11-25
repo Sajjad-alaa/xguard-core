@@ -13,7 +13,6 @@ use xguard_common::{
             initial_setup_wizard::InitialSetupStep,
             settings::update_current_settings,
             setup_auto_adoption::{AutoAdoptionWizardState, AutoAdoptionWizardStep},
-            wizard::{ActiveWizard, Wizard},
         },
     },
     utils::{parse_address_list, parse_network_address_list},
@@ -32,11 +31,6 @@ use xguard_core::{
 };
 
 use crate::handlers::initial_wizard::advance_initial_wizard_to_step;
-
-pub(crate) async fn is_auto_wizard_active(pool: &PgPool) -> Result<bool, WebError> {
-    let wizard = Wizard::get(pool).await?;
-    Ok(wizard.active_wizard == ActiveWizard::AutoAdoption)
-}
 
 pub(crate) async fn advance_auto_wizard_to_step(
     pool: &PgPool,

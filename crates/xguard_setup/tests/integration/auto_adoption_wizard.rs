@@ -255,13 +255,17 @@ async fn test_auto_adoption_auth_enforcement(_: PgPoolOptions, options: PgConnec
             "password": "Passw0rd!"
         }))
         .header(USER_AGENT, "test/0.0")
+        .header(
+            xguard_setup::setup_token::SETUP_TOKEN_HEADER,
+            crate::common::TEST_SETUP_TOKEN,
+        )
         .send()
         .await
         .expect("Failed to POST admin");
     assert_eq!(
         resp.status(),
         StatusCode::CREATED,
-        "Admin creation should be allowed without auth at Welcome step"
+        "Admin creation needs only the setup code at the Welcome step"
     );
 
     let resp = unauthenticated_client

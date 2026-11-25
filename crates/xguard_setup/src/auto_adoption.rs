@@ -384,6 +384,15 @@ async fn run_edge_adoption_attempt_scoped(
 
     let response_with_metadata = match timeout(STARTUP_ADOPTION_TIMEOUT, client.start(())).await {
         Ok(Ok(response)) => response,
+        Ok(Err(err)) if err.code() == tonic::Code::Unauthenticated => {
+            return merge_failure_logs(
+                "Edge refused the adoption token: set XGUARD_ADOPT_EDGE_TOKEN to the token Edge \
+                 prints in its log at first start (or to its XGUARD_PROXY_ADOPTION_TOKEN)"
+                    .to_owned(),
+                &log_buffer,
+                &mut log_rx,
+            );
+        }
         Ok(Err(err)) => {
             return merge_failure_logs(
                 format!("Failed to start edge setup stream: {err}"),

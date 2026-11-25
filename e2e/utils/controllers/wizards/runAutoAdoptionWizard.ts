@@ -1,6 +1,6 @@
 import type { Page } from '@playwright/test';
 
-import { defaultUserAdmin, testsConfig } from '../../../config';
+import { defaultUserAdmin, E2E_SETUP_CODE, testsConfig } from '../../../config';
 
 // Run the full auto adoption wizard happy path.
 // Assumes core is in auto-adoption mode (XGUARD_ADOPT_EDGE + XGUARD_ADOPT_GATEWAY
@@ -13,6 +13,7 @@ export const runAutoAdoptionWizard = async (page: Page) => {
   await page
     .getByRole('button', { name: 'Start XGuard configuration' })
     .waitFor({ state: 'visible' });
+  await page.getByTestId('field-setup_code').fill(E2E_SETUP_CODE);
   await page.getByRole('button', { name: 'Start XGuard configuration' }).click();
 
   // Admin user step.

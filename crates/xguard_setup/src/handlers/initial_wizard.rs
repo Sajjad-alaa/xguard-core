@@ -12,19 +12,22 @@ use axum_extra::{
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use sqlx::PgPool;
+use sqlx::{PgPool, query, query_scalar};
 use tokio::sync::oneshot;
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 use xguard_certs::{CertificateInfo, der_to_pem, parse_pem_certificate};
 use xguard_common::{
-    db::models::{
-        Certificates, Session, SessionState, Settings, User,
-        group::Group,
-        initial_setup_wizard::{InitialSetupState, InitialSetupStep},
-        proxy::Proxy,
-        settings::update_current_settings,
-        setup_auto_adoption::{AutoAdoptionWizardState, AutoAdoptionWizardStep},
-        wizard::{ActiveWizard, Wizard},
+    db::{
+        Id,
+        models::{
+            Certificates, Session, SessionState, Settings, User,
+            group::Group,
+            initial_setup_wizard::{InitialSetupState, InitialSetupStep},
+            proxy::Proxy,
+            settings::{set_settings, update_current_settings},
+            setup_auto_adoption::{AutoAdoptionWizardState, AutoAdoptionWizardStep},
+            wizard::{ActiveWizard, Wizard},
+        },
     },
     types::proxy::ProxyInfo,
 };
@@ -38,10 +41,7 @@ use xguard_core::{
     headers::get_device_info,
 };
 
-use crate::handlers::{
-    auto_wizard::{advance_auto_wizard_to_step, is_auto_wizard_active},
-    cookies::setup_cookie_secure,
-};
+use crate::{handlers::cookies::setup_cookie_secure, setup_token::SetupToken};
 
 pub(crate) async fn advance_initial_wizard_to_step(
     pool: &PgPool,
@@ -75,26 +75,6 @@ pub(crate) async fn advance_initial_wizard_to_step(
     Ok(())
 }
 
-async fn advance_wizard_to_step(
-    pool: &PgPool,
-    initial_step: Option<InitialSetupStep>,
-    auto_step: Option<AutoAdoptionWizardStep>,
-) -> Result<(), WebError> {
-    if let Some(step) = auto_step
-        && is_auto_wizard_active(pool).await?
-    {
-        advance_auto_wizard_to_step(pool, step).await?;
-    }
-
-    if let Some(initial_step) = initial_step
-        && !is_auto_wizard_active(pool).await?
-    {
-        advance_initial_wizard_to_step(pool, initial_step).await?;
-    }
-
-    Ok(())
-}
-
 #[derive(Deserialize, Serialize, Debug)]
 pub struct CreateAdmin {
     first_name: String,
@@ -110,24 +90,86 @@ pub struct SetupLogin {
     password: String,
 }
 
+/// Whether the wizard is still at the step that creates the first admin.
+fn admin_step_open(
+    wizard: &Wizard,
+    initial_step: Option<InitialSetupStep>,
+    auto_step: Option<AutoAdoptionWizardStep>,
+) -> bool {
+    if wizard.completed {
+        return false;
+    }
+    match wizard.active_wizard {
+        ActiveWizard::Initial => matches!(
+            initial_step.unwrap_or_default(),
+            InitialSetupStep::Welcome | InitialSetupStep::AdminUser
+        ),
+        ActiveWizard::AutoAdoption => matches!(
+            auto_step.unwrap_or_default(),
+            AutoAdoptionWizardStep::Welcome | AutoAdoptionWizardStep::AdminUser
+        ),
+        ActiveWizard::None | ActiveWizard::Migration => false,
+    }
+}
+
+/// Create the first admin. Allowed once: the caller must present the setup code from Core's log,
+/// the wizard must be at its admin step, and no admin may exist yet. The checks run under a lock
+/// on the wizard row, so two concurrent requests cannot both pass them.
 pub async fn create_admin(
     cookies: CookieJar,
     headers: HeaderMap,
     user_agent: TypedHeader<UserAgent>,
     ClientIpAddr(ip_addr): ClientIpAddr,
     Extension(pool): Extension<PgPool>,
+    Extension(setup_token): Extension<SetupToken>,
     Json(admin): Json<CreateAdmin>,
 ) -> Result<(CookieJar, ApiResponse), WebError> {
-    advance_wizard_to_step(
-        &pool,
-        Some(InitialSetupStep::AdminUser),
-        Some(AutoAdoptionWizardStep::AdminUser),
+    if !setup_token.matches_request(&headers) {
+        warn!("Refused to create the initial admin: missing or wrong setup code from {ip_addr}");
+        return Err(WebError::Forbidden(
+            "Enter the setup code printed in the XGuard Core log",
+        ));
+    }
+
+    let mut transaction = pool.begin().await?;
+    // Serialises concurrent requests: the second one waits here and then sees the first admin.
+    query("SELECT 1 FROM wizard WHERE is_singleton FOR UPDATE")
+        .execute(&mut *transaction)
+        .await?;
+    let wizard = Wizard::get(&mut *transaction).await?;
+    let initial_step = InitialSetupState::get(&mut *transaction)
+        .await?
+        .map(|state| state.step);
+    let auto_state = AutoAdoptionWizardState::get(&mut *transaction).await?;
+    if !admin_step_open(
+        &wizard,
+        initial_step,
+        auto_state.as_ref().map(|state| state.step),
+    ) {
+        warn!("Refused to create the initial admin: the setup wizard is past its admin step");
+        return Err(WebError::Forbidden(
+            "The initial admin has already been created",
+        ));
+    }
+    let default_admin_id: Option<Id> =
+        query_scalar("SELECT default_admin_id FROM \"settings\" WHERE id = 1")
+            .fetch_optional(&mut *transaction)
+            .await?
+            .flatten();
+    let admin_exists: bool = query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM group_user gu JOIN \"group\" g ON gu.group_id = g.id \
+         WHERE g.is_admin)",
     )
+    .fetch_one(&mut *transaction)
     .await?;
-    info!(
-        "Creating initial admin user {} ({})",
-        admin.username, admin.email
-    );
+    if default_admin_id.is_some() || admin_exists {
+        warn!("Refused to create the initial admin: an admin already exists");
+        return Err(WebError::Forbidden(
+            "The initial admin has already been created",
+        ));
+    }
+
+    info!("Creating initial admin user {}", admin.username);
     let user = User::new(
         admin.username,
         Some(admin.password.as_str()),
@@ -136,31 +178,57 @@ pub async fn create_admin(
         admin.email,
         None,
     )
-    .save(&pool)
+    .save(&mut *transaction)
     .await?;
-
     debug!("Initial admin user created with ID {}", user.id);
-    let mut settings = Settings::get_current_settings();
-    settings.default_admin_id = Some(user.id);
-    update_current_settings(&pool, settings).await?;
-    debug!("Initial admin user set as default admin in settings");
 
     let default_admin_group_name = Settings::get_current_settings().default_admin_group_name;
-    let admin_group =
-        if let Some(mut group) = Group::find_by_name(&pool, &default_admin_group_name).await? {
-            group.is_admin = true;
-            group.save(&pool).await?;
-            group
-        } else {
-            let mut group = Group::new(&default_admin_group_name);
-            group.is_admin = true;
-            group.save(&pool).await?
-        };
-    user.add_to_group(&pool, &admin_group).await?;
+    let admin_group = if let Some(mut group) =
+        Group::find_by_name(&mut *transaction, &default_admin_group_name).await?
+    {
+        group.is_admin = true;
+        group.save(&mut *transaction).await?;
+        group
+    } else {
+        let mut group = Group::new(&default_admin_group_name);
+        group.is_admin = true;
+        group.save(&mut *transaction).await?
+    };
+    user.add_to_group(&mut *transaction, &admin_group).await?;
     debug!(
         "Assigned admin user {} to admin group {}",
         user.username, admin_group.name
     );
+
+    // Move the active wizard past the admin step in the same transaction.
+    match wizard.active_wizard {
+        ActiveWizard::Initial => {
+            InitialSetupState {
+                step: InitialSetupStep::GeneralConfiguration,
+            }
+            .save(&mut *transaction)
+            .await?;
+        }
+        ActiveWizard::AutoAdoption => {
+            let mut auto_state = auto_state.unwrap_or_default();
+            auto_state.step = AutoAdoptionWizardStep::UrlSettings;
+            auto_state.save(&mut *transaction).await?;
+        }
+        ActiveWizard::None | ActiveWizard::Migration => {}
+    }
+
+    // Last, because it also updates the in-memory settings.
+    let mut settings = Settings::get_current_settings();
+    settings.default_admin_id = Some(user.id);
+    update_current_settings(&mut *transaction, settings).await?;
+    if let Err(err) = transaction.commit().await {
+        // Put the cached settings back in line with the database.
+        if let Ok(Some(settings)) = Settings::get(&pool).await {
+            set_settings(Some(settings));
+        }
+        return Err(err.into());
+    }
+    debug!("Initial admin user set as default admin in settings");
 
     let device_info = get_device_info(user_agent.as_str());
 
@@ -181,13 +249,6 @@ pub async fn create_admin(
     let cookies = cookies.add(auth_cookie);
 
     info!("Initial admin user created");
-
-    advance_wizard_to_step(
-        &pool,
-        Some(InitialSetupStep::GeneralConfiguration),
-        Some(AutoAdoptionWizardStep::UrlSettings),
-    )
-    .await?;
 
     Ok((cookies, ApiResponse::with_status(StatusCode::CREATED)))
 }
