@@ -14,6 +14,7 @@ import { Icon } from '../../../shared/xguard-ui/components/Icon';
 import { SizedBox } from '../../../shared/xguard-ui/components/SizedBox/SizedBox';
 import { ThemeSpacing } from '../../../shared/xguard-ui/types';
 import worldMap from '../assets/world-map.png';
+import { SetupCodeField, useSetupCodeStore } from '../setupCode';
 import { AutoAdoptionAdminUserStep } from './steps/AutoAdoptionAdminUserStep';
 import { AutoAdoptionExternalUrlSettingsStep } from './steps/AutoAdoptionExternalUrlSettingsStep';
 import { AutoAdoptionExternalUrlSslConfigStep } from './steps/AutoAdoptionExternalUrlSslConfigStep';
@@ -126,23 +127,29 @@ type AutoAdoptionSuccessWelcomeContentProps = {
 
 const AutoAdoptionSuccessWelcomeContent = ({
   onStartFlow,
-}: AutoAdoptionSuccessWelcomeContentProps) => (
-  <div className="auto-adoption-welcome-content">
-    <Divider spacing={ThemeSpacing.Xl2} />
-    <p>{m.initial_setup_auto_adoption_success_guide_intro()}</p>
-    <SizedBox height={ThemeSpacing.Md} />
-    <p>{m.initial_setup_auto_adoption_success_guide_description()}</p>
-    <SizedBox height={ThemeSpacing.Xl} />
-    <Controls>
-      <Button
-        text={m.initial_setup_auto_adoption_success_start_button()}
-        onClick={() => {
-          onStartFlow();
-        }}
-      />
-    </Controls>
-  </div>
-);
+}: AutoAdoptionSuccessWelcomeContentProps) => {
+  const setupCode = useSetupCodeStore((s) => s.code);
+  return (
+    <div className="auto-adoption-welcome-content">
+      <Divider spacing={ThemeSpacing.Xl2} />
+      <p>{m.initial_setup_auto_adoption_success_guide_intro()}</p>
+      <SizedBox height={ThemeSpacing.Md} />
+      <p>{m.initial_setup_auto_adoption_success_guide_description()}</p>
+      <SizedBox height={ThemeSpacing.Xl} />
+      <SetupCodeField />
+      <SizedBox height={ThemeSpacing.Xl} />
+      <Controls>
+        <Button
+          text={m.initial_setup_auto_adoption_success_start_button()}
+          disabled={setupCode.trim().length === 0}
+          onClick={() => {
+            onStartFlow();
+          }}
+        />
+      </Controls>
+    </div>
+  );
+};
 
 export const AutoAdoptionSetupPage = () => {
   const activeStep = useAutoAdoptionSetupWizardStore((s) => s.activeStep);

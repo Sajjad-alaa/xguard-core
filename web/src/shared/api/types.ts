@@ -114,6 +114,8 @@ export interface CreateAdminRequest {
   username: string;
   email: string;
   password: string;
+  /** The setup code from the Core log; sent as a header, never stored. */
+  setup_code: string;
 }
 
 export interface SetGeneralConfigRequest {

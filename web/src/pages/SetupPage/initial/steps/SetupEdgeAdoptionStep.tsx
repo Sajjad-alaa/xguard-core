@@ -45,6 +45,7 @@ export const SetupEdgeAdoptionStep = () => {
       ip_or_domain: setupWizardStore.ip_or_domain,
       grpc_port: setupWizardStore.grpc_port,
       common_name: setupWizardStore.common_name,
+      adoption_token: setupWizardStore.adoption_token.trim() || null,
     },
     {
       onMessage: handleEvent,

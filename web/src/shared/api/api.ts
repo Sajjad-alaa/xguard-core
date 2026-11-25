@@ -163,8 +163,10 @@ const api = {
     createCA: (data: CreateCARequest) => client.post('/initial_setup/ca', data),
     getCA: () => client.get<GetCAResponse>('/initial_setup/ca'),
     uploadCA: (data: UploadCARequest) => client.post('/initial_setup/ca/upload', data),
-    createAdminUser: (data: CreateAdminRequest) =>
-      client.post('/initial_setup/admin', data),
+    createAdminUser: ({ setup_code, ...data }: CreateAdminRequest) =>
+      client.post('/initial_setup/admin', data, {
+        headers: { 'X-XGuard-Setup-Token': setup_code },
+      }),
     login: (data: LoginRequest) => client.post('/initial_setup/login', data),
     session: () => client.get('/initial_setup/session'),
     getAutoAdoptionResult: () =>
