@@ -502,7 +502,8 @@ fn apply_desktop_probes(
     }
     rule.edr_match_mode = probes.edr_match_mode;
     rule.custom_check_groups = sqlx::types::Json(
-        custom_checks::validate_groups(probes.custom_check_groups, rule.os_type).map_err(invalid)?,
+        custom_checks::validate_groups(probes.custom_check_groups, rule.os_type)
+            .map_err(invalid)?,
     );
     rule.trust_anchor_required = probes.trust_anchor_required;
     rule.mdm_enrolled_required = probes.mdm_enrolled_required;
@@ -908,6 +909,14 @@ fn validate_hwkey_attestation(
     if backing.is_none() {
         return Err(invalid(format!(
             "{}: requiring a verified key attestation needs a minimum hardware key backing.",
+            os.display_name()
+        )));
+    }
+    if os != OsType::Android {
+        return Err(invalid(format!(
+            "{}: verified hardware key attestation is currently only supported on Android \
+             (requiring it on {} would block all devices).",
+            os.display_name(),
             os.display_name()
         )));
     }
@@ -1471,28 +1480,56 @@ mod tests {
             }))
             .unwrap();
             assert!(edit.validate().is_err(), "{os}");
-            // Round trip; `false` is stored as "not required".
-            for (required, stored) in [(true, Some(true)), (false, None)] {
-                let edit: EditDevicePosture = serde_json::from_value(json!({
-                    "name": "p",
-                    "os_rules": [{"os_type": os, "hardware_key_min_backing": backing,
-                                  "hardware_key_attestation_required": required}],
-                }))
-                .unwrap();
-                let policy = edit.validate().unwrap();
+
+            // Only Android has verified platform attestation today; non-Android rules must
+            // reject `hardware_key_attestation_required = true` rather than locking users out.
+            let required_true: EditDevicePosture = serde_json::from_value(json!({
+                "name": "p",
+                "os_rules": [{"os_type": os, "hardware_key_min_backing": backing,
+                              "hardware_key_attestation_required": true}],
+            }))
+            .unwrap();
+            if os == "android" {
+                let policy = required_true.validate().unwrap();
                 let rule = &policy.os_rules[0];
-                assert_eq!(rule.hardware_key_attestation_required, stored, "{os}");
+                assert_eq!(rule.hardware_key_attestation_required, Some(true), "{os}");
                 let api = serde_json::to_value(ApiOsRule::from_db_rule(rule)).unwrap();
                 assert_eq!(
                     api["hardware_key_attestation_required"],
-                    json!(stored),
+                    json!(Some(true)),
                     "{os}"
                 );
                 assert_eq!(
                     ApiOsRule::from_db_rule(rule).into_db_rule(0).unwrap(),
                     *rule
                 );
+            } else {
+                assert!(
+                    required_true.validate().is_err(),
+                    "{os} must reject hardware_key_attestation_required=true until verified"
+                );
             }
+
+            // `false` is always stored as "not required" (`None`).
+            let required_false: EditDevicePosture = serde_json::from_value(json!({
+                "name": "p",
+                "os_rules": [{"os_type": os, "hardware_key_min_backing": backing,
+                              "hardware_key_attestation_required": false}],
+            }))
+            .unwrap();
+            let policy = required_false.validate().unwrap();
+            let rule = &policy.os_rules[0];
+            assert_eq!(rule.hardware_key_attestation_required, None, "{os}");
+            let api = serde_json::to_value(ApiOsRule::from_db_rule(rule)).unwrap();
+            assert_eq!(
+                api["hardware_key_attestation_required"],
+                json!(None::<bool>),
+                "{os}"
+            );
+            assert_eq!(
+                ApiOsRule::from_db_rule(rule).into_db_rule(0).unwrap(),
+                *rule
+            );
         }
     }
 }

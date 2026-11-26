@@ -73,8 +73,40 @@ fn explicit(tag: u32, content: &[u8]) -> Vec<u8> {
     out
 }
 
-/// An `AuthorizationList` with `purpose` and `origin` (plus an unknown field Core skips).
+fn root_of_trust_tlv(device_locked: bool, boot_state: u8) -> Vec<u8> {
+    let body = [
+        der_tlv(0x04, &[0x11; 32]),
+        der_tlv(0x01, &[if device_locked { 0xff } else { 0x00 }]),
+        der_tlv(0x0a, &[boot_state]),
+    ]
+    .concat();
+    der_tlv(0x30, &body)
+}
+
+fn attestation_app_id_tlv(packages: &[&str]) -> Vec<u8> {
+    let pkg_set: Vec<u8> = packages
+        .iter()
+        .flat_map(|name| {
+            let pkg_body = [der_tlv(0x04, name.as_bytes()), der_tlv(0x02, &[1])].concat();
+            der_tlv(0x30, &pkg_body)
+        })
+        .collect();
+    let sig_set = der_tlv(0x04, &[0x22; 32]);
+    let app_seq = [der_tlv(0x31, &pkg_set), der_tlv(0x31, &sig_set)].concat();
+    der_tlv(0x04, &der_tlv(0x30, &app_seq))
+}
+
+/// An `AuthorizationList` with `purpose`, `origin` and optional `rootOfTrust` / `appId`.
 fn authorization_list(purposes: &[u8], origin: Option<u8>) -> Vec<u8> {
+    authorization_list_full(purposes, origin, None, None)
+}
+
+fn authorization_list_full(
+    purposes: &[u8],
+    origin: Option<u8>,
+    root_of_trust: Option<(bool, u8)>,
+    app_id: Option<&[&str]>,
+) -> Vec<u8> {
     let mut body = Vec::new();
     if !purposes.is_empty() {
         let set: Vec<u8> = purposes.iter().flat_map(|p| der_tlv(0x02, &[*p])).collect();
@@ -83,6 +115,12 @@ fn authorization_list(purposes: &[u8], origin: Option<u8>) -> Vec<u8> {
     body.extend(explicit(3, &der_tlv(0x02, &[3]))); // algorithm EC
     if let Some(origin) = origin {
         body.extend(explicit(702, &der_tlv(0x02, &[origin])));
+    }
+    if let Some((locked, state)) = root_of_trust {
+        body.extend(explicit(704, &root_of_trust_tlv(locked, state)));
+    }
+    if let Some(pkgs) = app_id {
+        body.extend(explicit(709, &attestation_app_id_tlv(pkgs)));
     }
     der_tlv(0x30, &body)
 }
@@ -99,8 +137,13 @@ impl KeyDescription {
         Self {
             level,
             challenge: challenge.as_bytes().to_vec(),
-            hardware: authorization_list(&[PURPOSE_SIGN], Some(ORIGIN_GENERATED)),
-            software: authorization_list(&[], None),
+            hardware: authorization_list_full(
+                &[PURPOSE_SIGN],
+                Some(ORIGIN_GENERATED),
+                Some((true, 0)),
+                None,
+            ),
+            software: authorization_list_full(&[], None, None, Some(&["local.xguard.mobile"])),
         }
     }
 
@@ -260,6 +303,12 @@ fn genuine_chain_verifies_with_serials_recorded() {
     let details = outcome.details.unwrap();
     assert_eq!(details["chain_length"], 3);
     assert_eq!(details["revocation_list_checked"], true);
+    assert_eq!(details["device_locked"], true);
+    assert_eq!(details["verified_boot_state"], 0);
+    assert_eq!(
+        details["package_names"],
+        serde_json::json!(["local.xguard.mobile"])
+    );
     assert_eq!(
         details["cert_serials"],
         serde_json::json!([leaf.serial(), intermediate.serial(), root.serial()])
@@ -636,4 +685,120 @@ async fn status_list_fetch_against_a_mock_server() {
         revocation::fetch(&format!("{}/missing", server.uri())).await,
         Err(revocation::StatusListError::Status(_))
     ));
+}
+
+#[test]
+fn root_of_trust_and_app_id_are_enforced() {
+    let mut missing_rot = KeyDescription::genuine(LEVEL_TEE, &challenge());
+    missing_rot.hardware = authorization_list(&[PURPOSE_SIGN], Some(ORIGIN_GENERATED));
+    let (root, intermediate, leaf) = genuine_chain(&missing_rot);
+    assert_refused(
+        verify(
+            &leaf.spki(),
+            HardwareKeyBacking::Tee,
+            &chain(&[&leaf, &intermediate, &root]),
+            &root,
+            None,
+        ),
+        "RootOfTrust",
+    );
+
+    let mut unlocked = KeyDescription::genuine(LEVEL_TEE, &challenge());
+    unlocked.hardware = authorization_list_full(
+        &[PURPOSE_SIGN],
+        Some(ORIGIN_GENERATED),
+        Some((false, 0)),
+        None,
+    );
+    let (root, intermediate, leaf) = genuine_chain(&unlocked);
+    assert_refused(
+        verify(
+            &leaf.spki(),
+            HardwareKeyBacking::Tee,
+            &chain(&[&leaf, &intermediate, &root]),
+            &root,
+            None,
+        ),
+        "bootloader is unlocked",
+    );
+
+    let mut bad_boot_state = KeyDescription::genuine(LEVEL_TEE, &challenge());
+    bad_boot_state.hardware = authorization_list_full(
+        &[PURPOSE_SIGN],
+        Some(ORIGIN_GENERATED),
+        Some((true, 2)),
+        None,
+    );
+    let (root, intermediate, leaf) = genuine_chain(&bad_boot_state);
+    assert_refused(
+        verify(
+            &leaf.spki(),
+            HardwareKeyBacking::Tee,
+            &chain(&[&leaf, &intermediate, &root]),
+            &root,
+            None,
+        ),
+        "is not Verified",
+    );
+
+    let mut missing_app = KeyDescription::genuine(LEVEL_TEE, &challenge());
+    missing_app.software = authorization_list(&[], None);
+    let (root, intermediate, leaf) = genuine_chain(&missing_app);
+    assert_refused(
+        verify(
+            &leaf.spki(),
+            HardwareKeyBacking::Tee,
+            &chain(&[&leaf, &intermediate, &root]),
+            &root,
+            None,
+        ),
+        "attestationApplicationId",
+    );
+
+    let mut wrong_app = KeyDescription::genuine(LEVEL_TEE, &challenge());
+    wrong_app.software = authorization_list_full(&[], None, None, Some(&["com.evil.app"]));
+    let (root, intermediate, leaf) = genuine_chain(&wrong_app);
+    assert_refused(
+        verify(
+            &leaf.spki(),
+            HardwareKeyBacking::Tee,
+            &chain(&[&leaf, &intermediate, &root]),
+            &root,
+            None,
+        ),
+        "allowed XGuard Android app",
+    );
+
+    // Apple App Attest and TPM EK certs are recorded as Reported and explicitly labeled unverified.
+    let mut cbor_map = std::collections::BTreeMap::new();
+    cbor_map.insert(
+        serde_cbor::Value::Text("fmt".into()),
+        serde_cbor::Value::Text("apple-appattest".into()),
+    );
+    cbor_map.insert(
+        serde_cbor::Value::Text("attStmt".into()),
+        serde_cbor::Value::Map(Default::default()),
+    );
+    cbor_map.insert(
+        serde_cbor::Value::Text("authData".into()),
+        serde_cbor::Value::Bytes(vec![1, 2, 3]),
+    );
+    let app_att = HardwareKeyAttestation {
+        format: "apple_app_attest".into(),
+        certificate_chain_b64: vec![],
+        attestation_object_b64: Some(
+            BASE64.encode(serde_cbor::to_vec(&serde_cbor::Value::Map(cbor_map)).unwrap()),
+        ),
+    };
+    let apple_out = verify_attestation_with_status(
+        &[],
+        &challenge(),
+        HardwareKeyBacking::SecureEnclave,
+        Some(&app_att),
+        &[],
+        None,
+    )
+    .unwrap();
+    assert_eq!(apple_out.status, HardwareKeyAttestationStatus::Reported);
+    assert_eq!(apple_out.details.unwrap()["verified"], false);
 }

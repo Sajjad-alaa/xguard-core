@@ -1038,17 +1038,32 @@ fn edr_match_modes_and_windows_av_evaluation() {
 
     let mut facts = probe_facts(OsType::Windows);
     facts.facts_revision = Some(FACTS_REVISION_CUSTOM_CHECKS);
+    let any_catalog =
+        super::catalog::proto_products_for(&["bitdefender".into(), "trend_micro".into()], false);
+    let any_digest = super::catalog::catalog_digest(&any_catalog);
+    facts.catalog_digest = Some(any_digest.clone());
     facts.edr_agents = vec![agent("trend_micro", true, Some(true))];
     assert!(evaluate(&any_policies, Some(&facts), today()).is_pass());
+
+    // Tampered or missing catalog_digest fails even when agent claims to run.
+    let mut wrong_digest = facts.clone();
+    wrong_digest.catalog_digest = Some("0".repeat(64));
+    assert!(
+        failures(&evaluate(&any_policies, Some(&wrong_digest), today()))
+            .contains("AV/EDR catalog on this device is out of date")
+    );
+    let mut missing_digest = facts.clone();
+    missing_digest.catalog_digest = None;
+    assert!(
+        failures(&evaluate(&any_policies, Some(&missing_digest), today()))
+            .contains("AV/EDR catalog on this device is out of date")
+    );
 
     // Any fails when neither is running+signed, and rejects older revision 3 clients.
     facts.edr_agents = vec![agent("trend_micro", false, None)];
     assert!(!evaluate(&any_policies, Some(&facts), today()).is_pass());
     let old_facts = probe_facts(OsType::Windows);
-    assert!(
-        failures(&evaluate(&any_policies, Some(&old_facts), today()))
-            .contains("too old")
-    );
+    assert!(failures(&evaluate(&any_policies, Some(&old_facts), today())).contains("too old"));
 
     // AnyCatalog passes on any signed catalog product.
     let mut rule_cat = rule(OsType::Linux);
@@ -1056,6 +1071,8 @@ fn edr_match_modes_and_windows_av_evaluation() {
     let cat_policies = [policy("edr-cat", vec![rule_cat])];
     let mut linux_facts = probe_facts(OsType::Linux);
     linux_facts.facts_revision = Some(FACTS_REVISION_CUSTOM_CHECKS);
+    let all_catalog = super::catalog::proto_products_for(&[], true);
+    linux_facts.catalog_digest = Some(super::catalog::catalog_digest(&all_catalog));
     linux_facts.edr_agents = vec![agent("sophos", true, Some(true))];
     assert!(evaluate(&cat_policies, Some(&linux_facts), today()).is_pass());
     linux_facts.edr_agents = vec![agent("sophos", true, Some(false))];
@@ -1199,4 +1216,68 @@ fn custom_check_groups_and_probe_delivery() {
     let all_cfg = build_probe_config(&all_lists).unwrap();
     assert_eq!(all_cfg.catalog_products.len(), 34);
     let _ = EdrMatchMode::All;
+}
+
+#[test]
+fn custom_check_ids_always_bind_to_canonical_probe_id() {
+    use xguard_common::db::models::device_posture::{
+        CustomCheckCondition, CustomCheckExpect, CustomCheckGroup, CustomCheckKind, GroupLogic,
+        PostureProbeLists,
+    };
+
+    use super::{
+        custom_checks::build_probe_config,
+        facts::{CustomCheckOutcomeFact, CustomCheckResultFact, FACTS_REVISION_CUSTOM_CHECKS},
+    };
+
+    let cond = CustomCheckCondition {
+        id: "cc_tampered_id".into(),
+        kind: CustomCheckKind::FileExists,
+        expect: CustomCheckExpect::Present,
+        label: None,
+        name: None,
+        path: Some("/etc/corp/marker".into()),
+        signer: None,
+        sha256: None,
+        min_version: None,
+        registry_value_name: None,
+        registry_op: None,
+        registry_expected: None,
+        service_state: None,
+        profile_id: None,
+    };
+    let canonical = cond.canonical_probe_id();
+    assert_ne!(canonical, cond.id);
+
+    let cfg = build_probe_config(&PostureProbeLists {
+        has_policies: true,
+        custom_checks: vec![cond.clone()],
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(cfg.custom_checks[0].id, canonical);
+
+    let mut rule = rule(OsType::Linux);
+    rule.custom_check_groups = sqlx::types::Json(vec![CustomCheckGroup {
+        id: "g".into(),
+        logic: GroupLogic::All,
+        conditions: vec![cond.clone()],
+    }]);
+    let policies = [policy("custom", vec![rule])];
+
+    let mut facts = probe_facts(OsType::Linux);
+    facts.facts_revision = Some(FACTS_REVISION_CUSTOM_CHECKS);
+    facts.custom_check_results = vec![CustomCheckResultFact {
+        id: cond.id.clone(),
+        outcome: CustomCheckOutcomeFact::True,
+        matched_detail: None,
+    }];
+    assert!(!evaluate(&policies, Some(&facts), today()).is_pass());
+
+    facts.custom_check_results = vec![CustomCheckResultFact {
+        id: canonical,
+        outcome: CustomCheckOutcomeFact::True,
+        matched_detail: None,
+    }];
+    assert!(evaluate(&policies, Some(&facts), today()).is_pass());
 }

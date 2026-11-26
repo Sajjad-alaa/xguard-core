@@ -38,17 +38,17 @@ use xguard_proto::{
         DevicePostureFacts, DeviceSignChallengeRequest, DeviceSignChallengeResponse,
         HardwareKeyAttestationStatus as ProtoHardwareKeyAttestationStatus,
         HardwareKeyBacking as ProtoHardwareKeyBacking, HardwareKeySignature,
-        HardwareKeySignaturePurpose, MfaAdvanced,
-        MfaAwaitingExternal, MfaBiometricSignature, MfaCodeCredential, MfaCompleted,
-        MfaFido2Assertion, MfaFido2Challenge, MfaFlowApproveRequest, MfaFlowRemoteRejected,
-        MfaFlowRemoteRequest, MfaFlowRemoteResponse, MfaFlowStartAccepted, MfaFlowStartRejected,
-        MfaFlowStartRequest, MfaFlowStartResponse, MfaFlowStepFinishRequest,
-        MfaFlowStepFinishResponse, MfaFlowStepStartRequest, MfaFlowStepStartResponse, MfaMethod,
-        MfaRadiusChallenge, MfaRemoteRejectionReason, MfaSignatureChallenge,
-        MfaStartRejectionReason, MfaStepRejection, MfaStepResult, MfaStepStarted,
-        PostureChallenge, PostureChallengeRequest, PostureConnectRequest, PostureConnectResponse,
-        PostureReportRequest, PostureReportResponse, mfa_flow_remote_response,
-        mfa_flow_start_response, mfa_flow_step_finish_request, mfa_step_result, mfa_step_started,
+        HardwareKeySignaturePurpose, MfaAdvanced, MfaAwaitingExternal, MfaBiometricSignature,
+        MfaCodeCredential, MfaCompleted, MfaFido2Assertion, MfaFido2Challenge,
+        MfaFlowApproveRequest, MfaFlowRemoteRejected, MfaFlowRemoteRequest, MfaFlowRemoteResponse,
+        MfaFlowStartAccepted, MfaFlowStartRejected, MfaFlowStartRequest, MfaFlowStartResponse,
+        MfaFlowStepFinishRequest, MfaFlowStepFinishResponse, MfaFlowStepStartRequest,
+        MfaFlowStepStartResponse, MfaMethod, MfaRadiusChallenge, MfaRemoteRejectionReason,
+        MfaSignatureChallenge, MfaStartRejectionReason, MfaStepRejection, MfaStepResult,
+        MfaStepStarted, PostureChallenge, PostureChallengeRequest, PostureConnectRequest,
+        PostureConnectResponse, PostureReportRequest, PostureReportResponse,
+        mfa_flow_remote_response, mfa_flow_start_response, mfa_flow_step_finish_request,
+        mfa_step_result, mfa_step_started,
     },
     device_key_already_registered_status, device_revoked_status, posture_rejected_status,
     posture_signature_invalid_status,
@@ -513,8 +513,12 @@ impl ClientMfaServer {
     pub async fn posture_challenge(
         &self,
         request: PostureChallengeRequest,
+        info: Option<proxy::DeviceInfo>,
     ) -> Result<PostureChallenge, Status> {
-        self.continuous.challenge(&self.pool, &request).await
+        let ip = parse_client_ip_agent(&info).ok().map(|(ip, _)| ip);
+        self.continuous
+            .challenge_from(&self.pool, &request, ip)
+            .await
     }
 
     /// Continuous posture: handles a device's posture report.
@@ -1119,9 +1123,9 @@ impl ClientMfaServer {
             return Err(device_revoked_status());
         }
 
-        let reason = match self.check_connect_or_mfa_signature(
-            device, key_row, location, hw_sig, posture, purpose,
-        ) {
+        let reason = match self
+            .check_connect_or_mfa_signature(device, key_row, location, hw_sig, posture, purpose)
+        {
             Ok(()) => {
                 self.continuous.hwkey_store().signature_succeeded(device.id);
                 if let Err(err) = DeviceHardwareKey::touch_verified(&self.pool, device.id).await {
@@ -1284,7 +1288,9 @@ impl ClientMfaServer {
                 error!("Device key rotate: failed to load hardware key: {err}");
                 Status::internal("unexpected error")
             })?
-            .ok_or_else(|| Status::failed_precondition("the device has no hardware key to rotate"))?;
+            .ok_or_else(|| {
+                Status::failed_precondition("the device has no hardware key to rotate")
+            })?;
         if !old.is_active() {
             return Err(device_revoked_status());
         }
@@ -1315,7 +1321,8 @@ impl ClientMfaServer {
             &fingerprint,
             backing,
         );
-        let reg_msg = hwkey::register_message(&request.pubkey, &request.nonce, backing, &fingerprint);
+        let reg_msg =
+            hwkey::register_message(&request.pubkey, &request.nonce, backing, &fingerprint);
         let checked = hwkey::verify_signature(
             &old.public_key_spki,
             &rotate_msg,
@@ -1381,12 +1388,8 @@ impl ClientMfaServer {
             old.fingerprint,
             backing.as_str()
         );
-        let context = BidiRequestContext::new(
-            user.id,
-            user.username.clone(),
-            ip,
-            device.name.clone(),
-        );
+        let context =
+            BidiRequestContext::new(user.id, user.username.clone(), ip, device.name.clone());
         if let Err(err) = self.emit_event(BidiStreamEvent {
             context,
             event: BidiStreamEventType::DesktopClientMfa(Box::new(
@@ -1483,7 +1486,8 @@ impl ClientMfaServer {
             .consume_challenge(device.id, &request.nonce, Instant::now())
             .map_err(hwkey_error_to_status)?;
 
-        let reg_msg = hwkey::register_message(&request.pubkey, &request.nonce, backing, &fingerprint);
+        let reg_msg =
+            hwkey::register_message(&request.pubkey, &request.nonce, backing, &fingerprint);
         if let Err(err) =
             hwkey::verify_signature(&canonical_spki, &reg_msg, &request.proof_signature)
         {
@@ -1534,15 +1538,12 @@ impl ClientMfaServer {
         }
 
         info!(
-            "Registered {} hardware key ({fingerprint}) for device {device}",
-            backing.as_str()
+            "Registered {} hardware key ({fingerprint}, attestation: {}) for device {device}",
+            backing.as_str(),
+            attestation.status,
         );
-        let context = BidiRequestContext::new(
-            user.id,
-            user.username.clone(),
-            ip,
-            device.name.clone(),
-        );
+        let context =
+            BidiRequestContext::new(user.id, user.username.clone(), ip, device.name.clone());
         if let Err(err) = self.emit_event(BidiStreamEvent {
             context,
             event: BidiStreamEventType::DesktopClientMfa(Box::new(
@@ -1658,7 +1659,7 @@ impl ClientMfaServer {
             &user,
             ip,
             request.posture.as_ref(),
-            hwkey_fp,
+            hwkey_fp.clone(),
         )
         .await?;
 
@@ -1669,6 +1670,32 @@ impl ClientMfaServer {
             Status::internal("unexpected error")
         };
         let mut transaction = self.pool.begin().await.map_err(|err| internal(&err))?;
+        let current_device = Device::find_by_id(&mut *transaction, device.id)
+            .await
+            .map_err(|err| internal(&err))?;
+        if !current_device.is_some_and(|d| d.configured) {
+            return Err(Status::unauthenticated("unauthorized"));
+        }
+        let current_user = User::find_by_id(&mut *transaction, device.user_id)
+            .await
+            .map_err(|err| internal(&err))?;
+        if !current_user.is_some_and(|u| u.is_active) {
+            return Err(Status::permission_denied("user is inactive"));
+        }
+        let current_hwkey = DeviceHardwareKey::find_by_device(&mut *transaction, device.id)
+            .await
+            .map_err(|err| internal(&err))?;
+        if let Some(ref k) = current_hwkey {
+            if !k.is_active() {
+                self.continuous.remove_device(device.id);
+                return Err(device_revoked_status());
+            }
+            if hwkey_fp.as_deref() != Some(k.fingerprint.as_str()) {
+                return Err(posture_signature_invalid_status(
+                    "hardware key changed during connect",
+                ));
+            }
+        }
         let network_device =
             WireguardNetworkDevice::find(&mut *transaction, device.id, location.id)
                 .await
@@ -2396,7 +2423,9 @@ fn hwkey_error_to_status(err: hwkey::HwKeyError) -> Status {
         hwkey::HwKeyError::InvalidPublicKey(_)
         | hwkey::HwKeyError::InvalidNonce(_)
         | hwkey::HwKeyError::InvalidAttestation(_) => Status::invalid_argument(err.to_string()),
-        hwkey::HwKeyError::InvalidSignature(_) => posture_signature_invalid_status(&err.to_string()),
+        hwkey::HwKeyError::InvalidSignature(_) => {
+            posture_signature_invalid_status(&err.to_string())
+        }
     }
 }
 

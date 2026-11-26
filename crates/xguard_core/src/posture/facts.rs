@@ -163,6 +163,8 @@ pub struct PostureFacts {
     pub catalog_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub av_signature_age_days: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog_digest: Option<String>,
 }
 
 /// Keeps a version-like string only when it is short, printable ASCII and starts with a number.
@@ -229,7 +231,9 @@ fn custom_check_results(facts: &DevicePostureFacts) -> Vec<CustomCheckResultFact
             Some(CustomCheckResultFact {
                 id,
                 outcome,
-                matched_detail: capped_string(item.matched_detail.as_deref(), MAX_PATH_LEN),
+                // Never persist client-supplied matched_detail (e.g. registry values) into
+                // snapshots, activity logs, SIEM, or the web UI.
+                matched_detail: None,
             })
         })
         .take(MAX_CUSTOM_CHECK_RESULTS)
@@ -351,6 +355,10 @@ impl PostureFacts {
             av_signature_age_days: facts
                 .av_signature_age_days
                 .filter(|days| *days <= MAX_AGE_DAYS),
+            catalog_digest: facts
+                .catalog_digest
+                .as_deref()
+                .and_then(probes::canonical_thumbprint),
         }
         .shrink()
     }
@@ -558,5 +566,23 @@ mod tests {
         let facts = PostureFacts::from_proto(&raw);
         assert_eq!(facts.forbidden_processes.len(), MAX_PROCESS_MATCHES);
         assert!(facts.to_json().to_string().len() <= MAX_FACTS_JSON);
+    }
+
+    #[test]
+    fn custom_check_matched_detail_is_never_persisted_and_catalog_digest_is_kept() {
+        use xguard_proto::client_types::{PostureCheckOutcome, PostureCustomCheckResult};
+
+        let mut raw = proto();
+        raw.facts_revision = FACTS_REVISION_CUSTOM_CHECKS;
+        raw.catalog_digest = Some("EF".repeat(32));
+        raw.custom_check_results = vec![PostureCustomCheckResult {
+            id: "cc_0123456789abcdef".into(),
+            outcome: PostureCheckOutcome::True as i32,
+            matched_detail: Some("SuperSecretDefaultPassword123".into()),
+        }];
+        let facts = PostureFacts::from_proto(&raw);
+        assert_eq!(facts.catalog_digest, Some("ef".repeat(32)));
+        assert_eq!(facts.custom_check_results.len(), 1);
+        assert_eq!(facts.custom_check_results[0].matched_detail, None);
     }
 }

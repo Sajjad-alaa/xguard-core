@@ -132,11 +132,7 @@ const probeRows = (facts: Partial<DevicePostureFacts>): FactRow[] => {
           {
             label: m.posture_device_fact_custom_checks(),
             value: facts.custom_check_results
-              .map((res) =>
-                res.matched_detail
-                  ? `${res.id}: ${res.outcome} (${res.matched_detail})`
-                  : `${res.id}: ${res.outcome}`,
-              )
+              .map((res) => `${res.id}: ${res.outcome}`)
               .join('; '),
           },
         ]

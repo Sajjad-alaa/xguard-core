@@ -171,7 +171,10 @@ pub struct ContinuousPosture {
     rate_limit: AtomicBool,
     hwkey_store: hwkey::HwKeyChallengeStore,
     /// Throttles challenges before their database lookup.
-    db_challenges: Mutex<(throttle::KeyedThrottle<String>, throttle::KeyedThrottle<IpAddr>)>,
+    db_challenges: Mutex<(
+        throttle::KeyedThrottle<String>,
+        throttle::KeyedThrottle<IpAddr>,
+    )>,
 }
 
 impl Default for ContinuousPosture {
@@ -508,9 +511,19 @@ impl ContinuousPosture {
                 request.hardware_key_signature.as_deref(),
                 request.hardware_key_fingerprint.as_deref(),
             ) {
-                emit_report_sig_failure(pool, channels, key, Some(fp), ip, reason.clone()).await;
+                self.emit_report_sig_failure(
+                    pool,
+                    channels,
+                    key,
+                    Some(fp),
+                    ip,
+                    reason.clone(),
+                    now,
+                )
+                .await;
                 return Err(posture_signature_invalid_status(&reason));
             }
+            self.hwkey_store.signature_succeeded(key.0);
             cached_verified_fp = Some(fp);
         }
         let plan = self
@@ -535,7 +548,9 @@ impl ContinuousPosture {
             Err(_) => None,
         };
         match plan {
-            ReportPlan::Heartbeat => Ok(self.respond(&key, None, Outcome::default(), None, probes, now)),
+            ReportPlan::Heartbeat => {
+                Ok(self.respond(&key, None, Outcome::default(), None, probes, now))
+            }
             ReportPlan::FullRequired => {
                 let mut store = self.store();
                 let challenge = store.challenge(&key, generation, now).map(|mut challenge| {
@@ -633,11 +648,23 @@ impl ContinuousPosture {
             {
                 let fp = key_row.fingerprint.clone();
                 drop(conn);
-                emit_report_sig_failure(pool, channels, key, Some(fp), ip, reason.clone()).await;
+                self.emit_report_sig_failure(
+                    pool,
+                    channels,
+                    key,
+                    Some(fp),
+                    ip,
+                    reason.clone(),
+                    now,
+                )
+                .await;
                 return Err(posture_signature_invalid_status(&reason));
             }
+            self.hwkey_store.signature_succeeded(key.0);
             if let Err(err) = DeviceHardwareKey::touch_verified(&mut *conn, device_id).await {
-                warn!("Continuous posture: failed to update last_verified_at for device {device_id}: {err}");
+                warn!(
+                    "Continuous posture: failed to update last_verified_at for device {device_id}: {err}"
+                );
             }
         }
         let policies = DevicePosture::find_for_location(&mut conn, location_id)
@@ -1012,36 +1039,54 @@ fn verify_report_signature(
     hwkey::verify_signature(spki_der, &msg, sig_b64).map_err(|err| err.to_string())
 }
 
-async fn emit_report_sig_failure(
-    pool: &PgPool,
-    channels: &EventChannels,
-    (device_id, location_id): Key,
-    key_fingerprint: Option<String>,
-    ip: Option<IpAddr>,
-    reason: String,
-) {
-    let Ok(Some(device)) = Device::find_by_id(pool, device_id).await else {
-        return;
-    };
-    let Ok(Some(user)) = User::find_by_id(pool, device.user_id).await else {
-        return;
-    };
-    let location = WireguardNetwork::find_by_id(pool, location_id)
-        .await
-        .ok()
-        .flatten();
-    let context = BidiRequestContext::new(user.id, user.username, ip, device.name.clone());
-    if let Err(err) = channels.emit_event(BidiStreamEvent {
-        context,
-        event: BidiStreamEventType::DesktopClientMfa(Box::new(
-            DesktopClientMfaEvent::HardwareKeySignatureFailed {
-                device,
-                location,
-                key_fingerprint,
-                reason,
-            },
-        )),
-    }) {
-        error!("Failed to emit hardware key signature failure event: {err}");
+impl ContinuousPosture {
+    async fn emit_report_sig_failure(
+        &self,
+        pool: &PgPool,
+        channels: &EventChannels,
+        (device_id, location_id): Key,
+        key_fingerprint: Option<String>,
+        ip: Option<IpAddr>,
+        reason: String,
+        now: Instant,
+    ) {
+        let Some(suppressed) = self
+            .hwkey_store
+            .should_log_signature_failure(device_id, &reason, now)
+        else {
+            debug!(
+                "Continuous posture signature failure for device {device_id} repeated: {reason}"
+            );
+            return;
+        };
+        let reason = if suppressed > 0 {
+            format!("{reason} ({suppressed} similar failures not logged)")
+        } else {
+            reason
+        };
+        let Ok(Some(device)) = Device::find_by_id(pool, device_id).await else {
+            return;
+        };
+        let Ok(Some(user)) = User::find_by_id(pool, device.user_id).await else {
+            return;
+        };
+        let location = WireguardNetwork::find_by_id(pool, location_id)
+            .await
+            .ok()
+            .flatten();
+        let context = BidiRequestContext::new(user.id, user.username, ip, device.name.clone());
+        if let Err(err) = channels.emit_event(BidiStreamEvent {
+            context,
+            event: BidiStreamEventType::DesktopClientMfa(Box::new(
+                DesktopClientMfaEvent::HardwareKeySignatureFailed {
+                    device,
+                    location,
+                    key_fingerprint,
+                    reason,
+                },
+            )),
+        }) {
+            error!("Failed to emit hardware key signature failure event: {err}");
+        }
     }
 }

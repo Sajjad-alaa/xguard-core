@@ -4,9 +4,10 @@
 //! without a client release. When sending `PostureProbeConfig`, Core attaches only the
 //! entries needed by the location's policies.
 
-use std::sync::LazyLock;
+use std::{fmt::Write, sync::LazyLock};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use xguard_common::db::models::device_posture::OsType;
 use xguard_proto::client_types::PostureCatalogProduct;
 
@@ -143,6 +144,57 @@ pub fn proto_products_for(ids: &[String], include_all: bool) -> Vec<PostureCatal
         .collect()
 }
 
+/// Computes the canonical lowercase hex SHA-256 digest of a slice of [`PostureCatalogProduct`]
+/// definitions so Core can verify the client evaluated the exact catalog delivered to it.
+#[must_use]
+pub fn catalog_digest(products: &[PostureCatalogProduct]) -> String {
+    let mut sorted: Vec<&PostureCatalogProduct> = products.iter().collect();
+    sorted.sort_by(|a, b| a.id.cmp(&b.id));
+    sorted.dedup_by(|a, b| a.id == b.id);
+
+    let mut hasher = Sha256::new();
+    for (idx, product) in sorted.iter().enumerate() {
+        if idx > 0 {
+            hasher.update(b"\x1e");
+        }
+        hasher.update(product.id.as_bytes());
+        for list in [
+            &product.process_names,
+            &product.service_names,
+            &product.install_paths,
+            &product.bundle_ids,
+            &product.package_names,
+            &product.linux_packages,
+        ] {
+            let mut items: Vec<&str> = list.iter().map(String::as_str).collect();
+            items.sort_unstable();
+            items.dedup();
+            hasher.update(b"\x1f");
+            for (j, item) in items.iter().enumerate() {
+                if j > 0 {
+                    hasher.update(b"\x1d");
+                }
+                hasher.update(item.as_bytes());
+            }
+        }
+        for opt in [
+            product.windows_signer.as_deref(),
+            product.macos_team_id.as_deref(),
+        ] {
+            hasher.update(b"\x1f");
+            if let Some(value) = opt {
+                hasher.update(value.as_bytes());
+            }
+        }
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -187,5 +239,47 @@ mod tests {
 
         let all = proto_products_for(&[], true);
         assert_eq!(all.len(), 34);
+    }
+
+    #[test]
+    fn catalog_digest_is_canonical_sensitive_and_pinned() {
+        let acme = PostureCatalogProduct {
+            id: "acme_edr".into(),
+            name: "Acme EDR".into(),
+            process_names: vec!["acmed".into(), "acme-agent".into(), "acmed".into()],
+            service_names: vec!["AcmeSvc".into()],
+            install_paths: vec![r"C:\Program Files\Acme".into()],
+            bundle_ids: vec!["com.acme.edr".into()],
+            package_names: vec!["com.acme.mobile".into()],
+            windows_signer: Some("Acme Security Inc.".into()),
+            macos_team_id: Some("TEAM123456".into()),
+            linux_packages: vec!["acme-edr".into()],
+        };
+        let pinned = catalog_digest(std::slice::from_ref(&acme));
+        assert_eq!(
+            pinned,
+            "cd06f58e89bffc7c5368e1804ed313aa9ed2b149d2fed26f6a9557f3816322df"
+        );
+
+        let mut reordered = acme.clone();
+        reordered.process_names = vec!["acme-agent".into(), "acmed".into()];
+        let other = PostureCatalogProduct {
+            id: "zeta_av".into(),
+            name: "Zeta AV".into(),
+            process_names: vec!["zetad".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            catalog_digest(&[acme.clone(), other.clone()]),
+            catalog_digest(&[other, reordered])
+        );
+
+        let mut tampered = acme.clone();
+        tampered.process_names.clear();
+        assert_ne!(catalog_digest(&[tampered]), pinned);
+
+        let mut wrong_signer = acme;
+        wrong_signer.windows_signer = None;
+        assert_ne!(catalog_digest(&[wrong_signer]), pinned);
     }
 }

@@ -581,9 +581,7 @@ impl DevicePosture<Id> {
             if let Some(groups) = groups {
                 for group in groups.0 {
                     for mut cond in group.conditions {
-                        if cond.id.is_empty() {
-                            cond.id = cond.canonical_probe_id();
-                        }
+                        cond.id = cond.canonical_probe_id();
                         if seen_check_ids.insert(cond.id.clone()) {
                             lists.custom_checks.push(cond);
                         }

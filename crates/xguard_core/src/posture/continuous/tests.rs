@@ -316,14 +316,30 @@ fn already_failing_session_is_enforced_again_without_an_event() {
     let mut store = store(t0, PostureAction::Disconnect);
     let failing = vec!["firewall is required".to_owned()];
     // Failed while the location only alerted, then the action became `disconnect`.
-    store.upsert(KEY, Some(11), settings(PostureAction::Alert), false, 0, t0, t0);
+    store.upsert(
+        KEY,
+        Some(11),
+        settings(PostureAction::Alert),
+        false,
+        0,
+        t0,
+        t0,
+    );
     assert!(
         store
             .apply_evaluation(&KEY, &failing, DIGEST.into(), 0, t0)
             .is_some()
     );
     store.commit_failure(&KEY, false, false);
-    store.upsert(KEY, Some(11), settings(PostureAction::Disconnect), false, 0, t0, t0);
+    store.upsert(
+        KEY,
+        Some(11),
+        settings(PostureAction::Disconnect),
+        false,
+        0,
+        t0,
+        t0,
+    );
     let expired = store.expire(t0 + Duration::from_hours(1));
     assert_eq!(expired.len(), 1);
     assert!(!expired[0].transition);
@@ -351,7 +367,10 @@ fn failed_enforcement_is_retried_with_bounded_backoff() {
             .apply_evaluation(&KEY, &failing, OTHER_DIGEST.into(), 0, t0)
             .is_some()
     );
-    assert_eq!(store.enforcement_failed(&KEY, t0), Some(Duration::from_secs(5)));
+    assert_eq!(
+        store.enforcement_failed(&KEY, t0),
+        Some(Duration::from_secs(5))
+    );
     let state = store.get(&KEY).unwrap();
     // Not committed: still compliant, the digest is dropped, a retry is armed soon.
     assert_eq!(state.compliance, Compliance::Compliant);
@@ -373,7 +392,10 @@ fn failed_enforcement_is_retried_with_bounded_backoff() {
         }]
     );
     // It fails again: the delay doubles.
-    assert_eq!(store.enforcement_failed(&KEY, t5), Some(Duration::from_secs(10)));
+    assert_eq!(
+        store.enforcement_failed(&KEY, t5),
+        Some(Duration::from_secs(10))
+    );
     assert_eq!(store.next_deadline(), Some(t5 + Duration::from_secs(10)));
     // A digest-only report cannot hide the pending failure.
     let n = nonce(&mut store, t5);
@@ -387,7 +409,10 @@ fn failed_enforcement_is_retried_with_bounded_backoff() {
             .apply_evaluation(&KEY, &failing, OTHER_DIGEST.into(), 0, t5)
             .is_some()
     );
-    assert_eq!(store.enforcement_failed(&KEY, t5), Some(Duration::from_secs(20)));
+    assert_eq!(
+        store.enforcement_failed(&KEY, t5),
+        Some(Duration::from_secs(20))
+    );
     // Finally enforced: committed and the ended session is forgotten.
     let t30 = t5 + Duration::from_secs(25);
     assert_eq!(store.expire(t30).len(), 1);
@@ -404,14 +429,20 @@ fn missed_reports_enforcement_failure_is_retried() {
     let deadline = settings(PostureAction::Disconnect).deadline(t0);
     assert_eq!(store.expire(deadline).len(), 1);
     // The database was down: still compliant, retried.
-    assert_eq!(store.enforcement_failed(&KEY, deadline), Some(Duration::from_secs(5)));
+    assert_eq!(
+        store.enforcement_failed(&KEY, deadline),
+        Some(Duration::from_secs(5))
+    );
     let retry = store.expire(deadline + Duration::from_secs(5));
     assert_eq!(retry.len(), 1);
     assert!(retry[0].transition);
     assert!(retry[0].reports_stopped);
     assert_eq!(retry[0].checks, vec![REPORTS_STOPPED.to_owned()]);
     // A device that complies again before the retry needs nothing.
-    assert_eq!(store.enforcement_failed(&KEY, deadline), Some(Duration::from_secs(10)));
+    assert_eq!(
+        store.enforcement_failed(&KEY, deadline),
+        Some(Duration::from_secs(10))
+    );
     assert_eq!(
         store.apply_evaluation(&KEY, &[], DIGEST.into(), 0, deadline),
         None
@@ -476,7 +507,10 @@ fn forbidden_process_on_an_alert_location_is_a_new_failure() {
     store.commit_failure(&KEY, false, false);
     // Still failing, now with a forbidden process: enforced (and logged) as a change.
     let forbidden = vec![
-        format!("{}ngrok", crate::posture::evaluate::FORBIDDEN_PROCESS_PREFIX),
+        format!(
+            "{}ngrok",
+            crate::posture::evaluate::FORBIDDEN_PROCESS_PREFIX
+        ),
         firewall[0].clone(),
     ];
     assert_eq!(
@@ -505,7 +539,15 @@ fn removing_sessions_keeps_the_device_index() {
     let t0 = Instant::now();
     let mut store = store(t0, PostureAction::Disconnect);
     let second = (KEY.0, 4);
-    assert!(store.upsert(second, Some(12), settings(PostureAction::Disconnect), false, 0, t0, t0));
+    assert!(store.upsert(
+        second,
+        Some(12),
+        settings(PostureAction::Disconnect),
+        false,
+        0,
+        t0,
+        t0
+    ));
     store.set_credentials(second, PUBKEY, vec![TOKEN.into()]);
     assert_eq!(store.device_count(), 1);
     // One of two sessions ends: the device is still found by its key.
@@ -708,4 +750,53 @@ fn reconcile_keeps_quarantines_until_released() {
     quarantines.clear();
     store.reconcile(&[], &location_settings, &quarantines, 0, t0);
     assert!(store.is_empty());
+}
+
+#[test]
+fn db_challenge_ip_throttle_and_sig_failure_log_throttle_work() {
+    use std::net::{IpAddr, Ipv4Addr};
+
+    let continuous = super::ContinuousPosture::new();
+    let now = Instant::now();
+    let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7));
+
+    // Exhaust the per-IP burst using distinct device pubkeys so per-pubkey doesn't trip first.
+    for i in 0..super::DB_CHALLENGE_IP_BURST {
+        assert!(
+            continuous.take_db_challenge(&format!("pubkey-{i}"), Some(ip), now),
+            "attempt {i} should fit within IP burst"
+        );
+    }
+    assert!(
+        !continuous.take_db_challenge("pubkey-over-limit", Some(ip), now),
+        "exceeding per-IP burst must throttle even a fresh device pubkey"
+    );
+    // A different client IP still gets its own budget.
+    let other_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 8));
+    assert!(continuous.take_db_challenge("pubkey-other", Some(other_ip), now));
+
+    // Signature failure log throttle suppresses repeats until signature_succeeded or interval.
+    assert_eq!(
+        continuous
+            .hwkey_store()
+            .should_log_signature_failure(42, "bad sig", now),
+        Some(0)
+    );
+    assert_eq!(
+        continuous.hwkey_store().should_log_signature_failure(
+            42,
+            "bad sig",
+            now + Duration::from_secs(1)
+        ),
+        None
+    );
+    continuous.hwkey_store().signature_succeeded(42);
+    assert_eq!(
+        continuous.hwkey_store().should_log_signature_failure(
+            42,
+            "bad sig",
+            now + Duration::from_secs(2)
+        ),
+        Some(0)
+    );
 }

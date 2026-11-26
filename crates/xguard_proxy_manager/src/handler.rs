@@ -884,7 +884,13 @@ impl ProxyHandler {
             }
             // Continuous posture: scan schedule and nonce for a connected device.
             Some(core_request::Payload::PostureChallenge(request)) => {
-                match boxed(services.client_mfa.posture_challenge(request)).await {
+                match boxed(
+                    services
+                        .client_mfa
+                        .posture_challenge(request, received.device_info),
+                )
+                .await
+                {
                     Ok(response) => Some(core_response::Payload::PostureChallenge(response)),
                     Err(err) => {
                         debug!("posture challenge refused: {err}");
