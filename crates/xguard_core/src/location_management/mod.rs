@@ -333,6 +333,11 @@ pub(crate) async fn handle_mapped_devices(
         Device::validate_pubkey(&mapped_device.wireguard_pubkey).map_err(|_| {
             WireguardNetworkError::InvalidDevicePubkey(mapped_device.wireguard_pubkey.clone())
         })?;
+        xguard_common::db::models::device_limit::enforce_registered_device_limit(
+            &mut *conn,
+            mapped_device.user_id,
+        )
+        .await?;
         // save a new device
         let device = Device::new(
             mapped_device.name.clone(),

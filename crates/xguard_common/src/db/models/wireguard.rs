@@ -198,6 +198,8 @@ pub enum WireguardNetworkError {
     DeviceNotAllowed(String),
     #[error("Device error")]
     DeviceError(#[from] DeviceError),
+    #[error(transparent)]
+    DeviceLimitError(#[from] crate::db::models::device_limit::DeviceLimitError),
 }
 
 #[derive(Debug, Error)]

@@ -101,10 +101,28 @@ async fn free_username(pool: &PgPool, identity: &Identity) -> Result<String, Lin
     Err(LinkError::NoUsername)
 }
 
+/// Scopes an OpenID subject identifier to its issuer so identical `sub` values from different
+/// identity providers cannot collide.
+#[must_use]
+pub fn scoped_subject(issuer: &str, subject: &str) -> String {
+    if issuer.is_empty() {
+        subject.to_owned()
+    } else {
+        format!("{issuer}\n{subject}")
+    }
+}
+
+/// Returns the bare subject portion from a potentially issuer-scoped `openid_sub`.
+#[must_use]
+pub fn bare_subject(stored: &str) -> &str {
+    stored.rsplit_once('\n').map_or(stored, |(_, sub)| sub)
+}
+
 /// Finds, links or creates the XGuard account for a verified identity.
 pub async fn resolve_user(pool: &PgPool, identity: &Identity) -> Result<User<Id>, LinkError> {
+    let scoped = scoped_subject(&identity.issuer, &identity.subject);
     let linked: Option<Id> = sqlx::query_scalar(r#"SELECT id FROM "user" WHERE openid_sub = $1"#)
-        .bind(&identity.subject)
+        .bind(&scoped)
         .fetch_optional(pool)
         .await?;
     if let Some(id) = linked
@@ -128,14 +146,14 @@ pub async fn resolve_user(pool: &PgPool, identity: &Identity) -> Result<User<Id>
         let updated = sqlx::query(
             r#"UPDATE "user" SET openid_sub = $1 WHERE id = $2 AND openid_sub IS NULL AND is_active = true"#,
         )
-        .bind(&identity.subject)
+        .bind(&scoped)
         .bind(user.id)
         .execute(pool)
         .await?;
         if updated.rows_affected() == 0 {
             return Err(LinkError::LinkedElsewhere);
         }
-        user.openid_sub = Some(identity.subject.clone());
+        user.openid_sub = Some(scoped);
         info!("Linked {} to their OpenID identity", user.username);
         return Ok(user);
     }
@@ -159,7 +177,7 @@ pub async fn resolve_user(pool: &PgPool, identity: &Identity) -> Result<User<Id>
         email,
         identity.phone.clone(),
     );
-    user.openid_sub = Some(identity.subject.clone());
+    user.openid_sub = Some(scoped);
     let user = user.save(pool).await?;
     info!("Added {} through OpenID sign-in", user.username);
     Ok(user)

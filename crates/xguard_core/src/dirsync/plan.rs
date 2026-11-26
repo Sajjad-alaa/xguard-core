@@ -256,7 +256,11 @@ pub fn plan(
         .collect();
     let by_subject: HashMap<&str, &LocalUser> = users
         .iter()
-        .filter_map(|u| u.openid_sub.as_deref().map(|sub| (sub, *u)))
+        .filter_map(|u| {
+            u.openid_sub
+                .as_deref()
+                .map(|sub| (crate::sso::bare_subject(sub), *u))
+        })
         .collect();
     let mut by_email: HashMap<String, Vec<&LocalUser>> = HashMap::new();
     for user in &users {
@@ -297,7 +301,7 @@ pub fn plan(
                     && candidate
                         .openid_sub
                         .as_deref()
-                        .is_some_and(|sub| sub != d.id);
+                        .is_some_and(|sub| crate::sso::bare_subject(sub) != d.id);
                 let out_of_scope_unlinked = candidate.external_id.is_none()
                     && candidate.openid_sub.is_none()
                     && !in_scope(d);

@@ -66,6 +66,7 @@ pub struct PendingLogin {
 /// Who the provider says signed in.
 #[derive(Clone, Debug)]
 pub struct Identity {
+    pub issuer: String,
     pub subject: String,
     pub email: Option<String>,
     pub email_verified: bool,
@@ -334,6 +335,7 @@ fn identity(claims: &CoreIdTokenClaims) -> Identity {
                 .map(|name| name.to_string())
         };
     Identity {
+        issuer: claims.issuer().to_string(),
         subject: claims.subject().to_string(),
         email: claims.email().map(|email| email.to_string()),
         email_verified: claims.email_verified().unwrap_or(false),

@@ -6,7 +6,10 @@
 //! run it on its own: `cargo test -p xguard_core --test integration directory_enrollment --
 //! --test-threads=1`.
 
-use std::time::Duration;
+use std::{
+    net::{IpAddr, Ipv4Addr},
+    time::Duration,
+};
 
 use reqwest::StatusCode;
 use serde_json::{Value, json};
@@ -122,24 +125,31 @@ async fn test_directory_remote_enrollment(_: PgPoolOptions, options: PgConnectOp
         .expect("invitation token for de_ann");
 
     // --- The enrollment portal checks the directory password. ---
+    let client_ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10));
     let mut known = None;
     assert!(matches!(
-        authenticate(&pool, "de_ann", "wrong-password", &mut known).await,
+        authenticate(&pool, "de_ann", "wrong-password", client_ip, &mut known).await,
         Err(EnrollmentError::Rejected)
     ));
     assert_eq!(known.as_ref().map(|user| user.id), Some(ann.id));
     assert!(matches!(
-        authenticate(&pool, "de_ann", "", &mut known).await,
+        authenticate(&pool, "de_ann", "", client_ip, &mut known).await,
         Err(EnrollmentError::Rejected)
     ));
-    let authenticated = authenticate(&pool, "de_ann", "AnnSecret123!", &mut known)
+    let authenticated = authenticate(&pool, "de_ann", "AnnSecret123!", client_ip, &mut known)
         .await
         .expect("directory password accepted");
     assert_eq!(authenticated.user.id, ann.id);
     // Email works as the login name too.
-    let authenticated = authenticate(&pool, "de_ann@example.org", "AnnSecret123!", &mut None)
-        .await
-        .expect("email accepted");
+    let authenticated = authenticate(
+        &pool,
+        "de_ann@example.org",
+        "AnnSecret123!",
+        client_ip,
+        &mut None,
+    )
+    .await
+    .expect("email accepted");
     assert_eq!(authenticated.user.id, ann.id);
 
     // --- An admin stores enrollment tokens in the directory. ---
@@ -222,8 +232,9 @@ async fn test_directory_remote_enrollment(_: PgPoolOptions, options: PgConnectOp
     ann.enrollment_pending = false;
     ann.ldap_remote_enrollment_completed = true;
     ann.save(&pool).await.unwrap();
+    let client_ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10));
     assert!(matches!(
-        authenticate(&pool, "de_ann", "AnnSecret123!", &mut None).await,
+        authenticate(&pool, "de_ann", "AnnSecret123!", client_ip, &mut None).await,
         Err(EnrollmentError::AlreadyEnrolled)
     ));
 
@@ -246,7 +257,7 @@ async fn test_directory_remote_enrollment(_: PgPoolOptions, options: PgConnectOp
     settings.ldap_remote_enrollment_enabled = false;
     update_current_settings(&pool, settings).await.unwrap();
     assert!(matches!(
-        authenticate(&pool, "de_ben", "BenSecret123!", &mut None).await,
+        authenticate(&pool, "de_ben", "BenSecret123!", client_ip, &mut None).await,
         Err(EnrollmentError::Disabled)
     ));
 

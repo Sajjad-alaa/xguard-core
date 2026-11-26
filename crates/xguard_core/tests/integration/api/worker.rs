@@ -177,13 +177,36 @@ async fn test_worker_management_permissions(_: PgPoolOptions, options: PgConnect
         state.register_worker("worker_3".into());
     }
 
-    // admin can create worker tokens
+    // admin can create worker tokens via POST only, and not via API token
     let auth = Auth::new("admin", "pass123");
     let response = client.post("/api/v1/auth").json(&auth).send().await;
     assert_eq!(response.status(), StatusCode::OK);
 
     let response = client.get("/api/v1/worker/token").send().await;
+    assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+    let response = client.post("/api/v1/worker/token").send().await;
     assert_eq!(response.status(), StatusCode::CREATED);
+    let body: serde_json::Value = response.json().await;
+    let token = body["token"].as_str().unwrap();
+    let worker_id = body["worker_id"].as_str().unwrap();
+    assert!(!worker_id.is_empty());
+    let claims = xguard_common::auth::claims::Claims::from_jwt(
+        xguard_common::auth::claims::ClaimsType::YubiBridge,
+        token,
+    )
+    .unwrap();
+    assert_eq!(claims.client_id, worker_id);
+    assert_eq!(claims.exp - claims.nbf, 3600);
+
+    let api_token_resp = client
+        .post("/api/v1/user/admin/api_token")
+        .json(&serde_json::json!({ "name": "worker-test" }))
+        .send()
+        .await;
+    assert_eq!(api_token_resp.status(), StatusCode::CREATED);
+    let api_token_json: serde_json::Value = api_token_resp.json().await;
+    let api_token = api_token_json["token"].as_str().unwrap();
 
     // admin can list workers
     let response = client.get("/api/v1/worker").send().await;
@@ -203,7 +226,7 @@ async fn test_worker_management_permissions(_: PgPoolOptions, options: PgConnect
     let response = client.post("/api/v1/auth").json(&auth).send().await;
     assert_eq!(response.status(), StatusCode::OK);
 
-    let response = client.get("/api/v1/worker/token").send().await;
+    let response = client.post("/api/v1/worker/token").send().await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
 
     // normal user cannot list workers
@@ -212,5 +235,17 @@ async fn test_worker_management_permissions(_: PgPoolOptions, options: PgConnect
 
     // normal user cannot remove a worker
     let response = client.delete("/api/v1/worker/worker_2").send().await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    // API tokens cannot mint worker tokens even when owned by an admin
+    client.post("/api/v1/auth/logout").send().await;
+    let response = client
+        .post("/api/v1/worker/token")
+        .header(
+            reqwest::header::AUTHORIZATION,
+            &format!("Bearer {api_token}"),
+        )
+        .send()
+        .await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
 }

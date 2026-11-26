@@ -548,19 +548,33 @@ fn map_to_activity_log_event(message: EventLoggerMessage) -> ActivityLogEvent<No
                 ),
                 ApiEventType::WebHookAdded { webhook } => (
                     EventType::WebHookAdded,
-                    serde_json::to_value(WebHookMetadata { webhook }).ok(),
+                    serde_json::to_value(WebHookMetadata {
+                        webhook: webhook.into(),
+                    })
+                    .ok(),
                 ),
                 ApiEventType::WebHookModified { before, after } => (
                     EventType::WebHookModified,
-                    serde_json::to_value(WebHookModifiedMetadata { before, after }).ok(),
+                    serde_json::to_value(WebHookModifiedMetadata {
+                        before: before.into(),
+                        after: after.into(),
+                    })
+                    .ok(),
                 ),
                 ApiEventType::WebHookRemoved { webhook } => (
                     EventType::WebHookRemoved,
-                    serde_json::to_value(WebHookMetadata { webhook }).ok(),
+                    serde_json::to_value(WebHookMetadata {
+                        webhook: webhook.into(),
+                    })
+                    .ok(),
                 ),
                 ApiEventType::WebHookStateChanged { webhook, enabled } => (
                     EventType::WebHookStateChanged,
-                    serde_json::to_value(WebHookStateChangedMetadata { webhook, enabled }).ok(),
+                    serde_json::to_value(WebHookStateChangedMetadata {
+                        webhook: webhook.into(),
+                        enabled,
+                    })
+                    .ok(),
                 ),
                 ApiEventType::FirewallRuleAdded { rule } => (
                     EventType::FirewallRuleAdded,

@@ -86,6 +86,11 @@ impl SessionInfo {
             .iter()
             .any(|group| group_names.contains(&group.name.as_str()))
     }
+
+    #[must_use]
+    pub const fn is_api_token(&self) -> bool {
+        matches!(self.session.state, SessionState::ApiTokenVerified)
+    }
 }
 
 impl<S> FromRequestParts<S> for SessionInfo

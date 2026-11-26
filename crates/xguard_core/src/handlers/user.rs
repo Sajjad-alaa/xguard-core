@@ -1323,6 +1323,11 @@ pub(crate) async fn delete_security_key(
     State(appstate): State<AppState>,
     Path((username, id)): Path<(String, i64)>,
 ) -> ApiResult {
+    if session.is_api_token() {
+        return Err(WebError::Forbidden(
+            "MFA management requires a browser session",
+        ));
+    }
     debug!(
         "User {} deleting security key {id} for user {username}",
         session.user.username,

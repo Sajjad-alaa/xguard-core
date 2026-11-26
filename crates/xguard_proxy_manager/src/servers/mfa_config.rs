@@ -562,7 +562,13 @@ impl MfaConfigServer {
                 }
                 true
             }
-            _ => user.verify_email_mfa_code(&request.code),
+            _ => {
+                if email_fallback {
+                    user.verify_email_mfa_code_for_setup(&request.code)
+                } else {
+                    user.verify_email_mfa_code(&request.code)
+                }
+            }
         };
         if !valid {
             error!(

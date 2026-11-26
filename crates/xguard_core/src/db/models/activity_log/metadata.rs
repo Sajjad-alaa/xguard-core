@@ -485,8 +485,37 @@ pub struct GroupMembersModifiedMetadata {
     pub removed: Vec<UserNoSecrets>,
 }
 #[derive(Serialize)]
+pub struct WebHookNoSecrets {
+    pub id: Id,
+    pub url: String,
+    pub description: String,
+    pub token_set: bool,
+    pub enabled: bool,
+    pub on_user_created: bool,
+    pub on_user_deleted: bool,
+    pub on_user_modified: bool,
+    pub on_hwkey_provision: bool,
+}
+
+impl From<WebHook<Id>> for WebHookNoSecrets {
+    fn from(value: WebHook<Id>) -> Self {
+        Self {
+            id: value.id,
+            url: value.url,
+            description: value.description,
+            token_set: !value.token.is_empty(),
+            enabled: value.enabled,
+            on_user_created: value.on_user_created,
+            on_user_deleted: value.on_user_deleted,
+            on_user_modified: value.on_user_modified,
+            on_hwkey_provision: value.on_hwkey_provision,
+        }
+    }
+}
+
+#[derive(Serialize)]
 pub struct WebHookMetadata {
-    pub webhook: WebHook<Id>,
+    pub webhook: WebHookNoSecrets,
 }
 
 #[derive(Serialize)]
@@ -555,13 +584,13 @@ pub struct FirewallRuleModifiedMetadata {
 
 #[derive(Serialize)]
 pub struct WebHookModifiedMetadata {
-    pub before: WebHook<Id>,
-    pub after: WebHook<Id>,
+    pub before: WebHookNoSecrets,
+    pub after: WebHookNoSecrets,
 }
 
 #[derive(Serialize)]
 pub struct WebHookStateChangedMetadata {
-    pub webhook: WebHook<Id>,
+    pub webhook: WebHookNoSecrets,
     pub enabled: bool,
 }
 

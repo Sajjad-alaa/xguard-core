@@ -27,15 +27,12 @@ fn in_sync_groups(config: &super::DirectoryConfig, groups: &[String]) -> bool {
     config.sync_groups.is_empty() || groups.iter().any(|group| config.is_sync_group(group))
 }
 
-/// Whether `user` is linked to the directory: it came from there, or a sync or push recorded
-/// its entry. A local account that merely shares a username with a directory entry is not, so
-/// an unrelated directory user named like a local admin cannot sign in as them.
-pub(super) fn is_linked(user: &User<Id>, remote: &DirectoryUser) -> bool {
+/// Whether `user` is linked to the directory: an admin explicitly marked `from_ldap`, or
+/// directory sync/sign-in created the account. A local account that merely shares a username or
+/// path with a directory entry is not linked, so an unrelated directory user named like a local
+/// admin cannot sign in as them.
+pub(super) fn is_linked(user: &User<Id>, _remote: &DirectoryUser) -> bool {
     user.from_ldap
-        || user
-            .ldap_user_path
-            .as_deref()
-            .is_some_and(|path| path.eq_ignore_ascii_case(&remote.path))
 }
 
 /// Checks `password` against the directory for `username_or_email`.

@@ -1,3 +1,5 @@
+use std::net::IpAddr;
+
 use sqlx::PgExecutor;
 use xguard_common::db::{
     Id,
@@ -6,13 +8,15 @@ use xguard_common::db::{
 
 use crate::error::WebError;
 
-/// A known account uses its stored username, so that its username and email share one count.
+/// A known account uses its stored username, scoped by client IP so attackers cannot lock out
+/// arbitrary accounts from unrelated addresses.
 #[must_use]
-pub fn login_key(user: Option<&User<Id>>, username_or_email: &str) -> String {
-    user.map_or_else(
+pub fn login_key(user: Option<&User<Id>>, username_or_email: &str, ip: IpAddr) -> String {
+    let account = user.map_or_else(
         || username_or_email.to_lowercase(),
         |user| user.username.clone(),
-    )
+    );
+    format!("{ip}:{account}")
 }
 
 /// Call before the credential is examined, and [`refund_login_attempt`] a correct one.

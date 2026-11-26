@@ -380,7 +380,11 @@ pub fn parse_mfa_state(state: &str) -> Option<(&str, Option<&str>)> {
 /// Who an identity belongs to, for the MFA checks: only the linked subject counts.
 #[must_use]
 pub fn subject_matches(linked_subject: Option<&str>, identity: &Identity) -> bool {
-    linked_subject.is_some_and(|subject| same_secret(subject, &identity.subject))
+    let scoped = super::scoped_subject(&identity.issuer, &identity.subject);
+    linked_subject.is_some_and(|subject| {
+        same_secret(subject, &scoped)
+            || (!subject.contains('\n') && same_secret(subject, &identity.subject))
+    })
 }
 
 #[cfg(test)]
@@ -477,6 +481,7 @@ mod tests {
     #[test]
     fn subjects_must_match_exactly() {
         let identity = Identity {
+            issuer: "https://idp.example.org".into(),
             subject: "sub-1".into(),
             email: None,
             email_verified: false,
@@ -485,6 +490,14 @@ mod tests {
             preferred_username: None,
             phone: None,
         };
+        assert!(subject_matches(
+            Some("https://idp.example.org\nsub-1"),
+            &identity
+        ));
+        assert!(!subject_matches(
+            Some("https://other.example.org\nsub-1"),
+            &identity
+        ));
         assert!(subject_matches(Some("sub-1"), &identity));
         assert!(!subject_matches(Some("sub-12"), &identity));
         assert!(!subject_matches(Some("SUB-1"), &identity));

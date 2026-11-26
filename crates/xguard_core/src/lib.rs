@@ -772,7 +772,7 @@ pub fn build_webapp_with_continuous_posture(
         "/api/v1/worker",
         Router::new()
             .route("/job", post(create_job))
-            .route("/token", get(create_worker_token))
+            .route("/token", post(create_worker_token))
             .route("/", get(list_workers))
             .route("/{id}", delete(remove_worker).get(job_status))
             .layer(Extension(worker_state)),

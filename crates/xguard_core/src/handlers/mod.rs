@@ -8,12 +8,12 @@ use axum::{
 };
 use axum_client_ip::{RightmostForwarded, RightmostXForwardedFor};
 use axum_extra::{TypedHeader, headers::UserAgent};
-use ipnetwork::IpNetworkError;
+use ipnetwork::{IpNetwork, IpNetworkError};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use webauthn_rs::prelude::RegisterPublicKeyCredential;
 use xguard_common::{
-    config::server_config,
+    config::{SERVER_CONFIG, server_config},
     db::{
         Id, NoId,
         models::{Device, User},
@@ -116,8 +116,18 @@ pub(crate) const SIGN_IN_COOKIE_MAX_AGE: time::Duration = time::Duration::minute
 
 const X_FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
 
-/// Extracts client IP address. It tries "forwarded", then "x-forwarded-for" headers,
-/// with a fallback to `ConnectInfo` when these headers are absent.
+#[must_use]
+pub fn is_trusted_proxy(peer_ip: IpAddr, trusted_proxies: &[IpNetwork]) -> bool {
+    if trusted_proxies.is_empty() {
+        peer_ip.is_loopback()
+    } else {
+        trusted_proxies.iter().any(|net| net.contains(peer_ip))
+    }
+}
+
+/// Extracts client IP address from `ConnectInfo`. Reads "forwarded" / "x-forwarded-for"
+/// headers only when the peer socket belongs to a configured trusted proxy (or loopback if
+/// `trusted_proxies` is empty).
 pub struct ClientIpAddr(pub IpAddr);
 
 impl<S> FromRequestParts<S> for ClientIpAddr
@@ -127,23 +137,32 @@ where
     type Rejection = WebError;
 
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
-        let ip_addr = if parts.headers.contains_key(FORWARDED) {
-            let RightmostForwarded(ip_addr) = RightmostForwarded::from_request_parts(parts, state)
-                .await
-                .map_err(|_| WebError::ClientIpError)?;
-            ip_addr
-        } else if parts.headers.contains_key(X_FORWARDED_FOR) {
-            let RightmostXForwardedFor(ip_addr) =
-                RightmostXForwardedFor::from_request_parts(parts, state)
-                    .await
-                    .map_err(|_| WebError::ClientIpError)?;
-            ip_addr
+        let ConnectInfo(socket_addr) = ConnectInfo::<SocketAddr>::from_request_parts(parts, state)
+            .await
+            .map_err(|_| WebError::ClientIpError)?;
+        let peer_ip = socket_addr.ip();
+        let trusted_proxies = SERVER_CONFIG
+            .get()
+            .map_or(&[][..], |cfg| cfg.trusted_proxies.as_slice());
+
+        let ip_addr = if is_trusted_proxy(peer_ip, trusted_proxies) {
+            if parts.headers.contains_key(FORWARDED) {
+                let RightmostForwarded(ip_addr) =
+                    RightmostForwarded::from_request_parts(parts, state)
+                        .await
+                        .map_err(|_| WebError::ClientIpError)?;
+                ip_addr
+            } else if parts.headers.contains_key(X_FORWARDED_FOR) {
+                let RightmostXForwardedFor(ip_addr) =
+                    RightmostXForwardedFor::from_request_parts(parts, state)
+                        .await
+                        .map_err(|_| WebError::ClientIpError)?;
+                ip_addr
+            } else {
+                peer_ip
+            }
         } else {
-            let ConnectInfo(socket_addr) =
-                ConnectInfo::<SocketAddr>::from_request_parts(parts, state)
-                    .await
-                    .map_err(|_| WebError::ClientIpError)?;
-            socket_addr.ip()
+            peer_ip
         };
 
         Ok(Self(ip_addr))
@@ -663,5 +682,31 @@ where
             ip_addr,
             user_agent.to_string(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    use super::is_trusted_proxy;
+
+    #[test]
+    fn test_is_trusted_proxy() {
+        let loopback_v4 = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let loopback_v6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
+        let remote: IpAddr = "203.0.113.5".parse().unwrap();
+        let proxy: IpAddr = "10.10.0.4".parse().unwrap();
+
+        // Empty list trusts loopback only.
+        assert!(is_trusted_proxy(loopback_v4, &[]));
+        assert!(is_trusted_proxy(loopback_v6, &[]));
+        assert!(!is_trusted_proxy(remote, &[]));
+
+        // Configured list restricts trust strictly to the configured CIDRs.
+        let configured = ["10.10.0.0/24".parse().unwrap()];
+        assert!(is_trusted_proxy(proxy, &configured));
+        assert!(!is_trusted_proxy(loopback_v4, &configured));
+        assert!(!is_trusted_proxy(remote, &configured));
     }
 }

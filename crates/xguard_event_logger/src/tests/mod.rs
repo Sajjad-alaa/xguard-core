@@ -2412,3 +2412,39 @@ fn test_all_event_variants_map_to_correct_activity_log_events() {
         }
     }
 }
+
+#[test]
+fn test_webhook_metadata_omits_secret_token() {
+    let webhook = WebHook {
+        id: 7,
+        url: "https://hooks.example.org/x".into(),
+        description: "Test hook".into(),
+        token: "super-secret-webhook-token".into(),
+        enabled: true,
+        on_user_created: true,
+        on_user_deleted: false,
+        on_user_modified: false,
+        on_hwkey_provision: false,
+    };
+    for msg in [
+        api_message(ApiEventType::WebHookAdded {
+            webhook: webhook.clone(),
+        }),
+        api_message(ApiEventType::WebHookModified {
+            before: webhook.clone(),
+            after: webhook.clone(),
+        }),
+        api_message(ApiEventType::WebHookStateChanged {
+            webhook,
+            enabled: false,
+        }),
+    ] {
+        let logged = map_to_activity_log_event(msg);
+        let serialized = serde_json::to_string(&logged.metadata).unwrap();
+        assert!(
+            !serialized.contains("super-secret-webhook-token"),
+            "webhook secret token leaked in metadata: {serialized}"
+        );
+        assert!(serialized.contains("\"token_set\":true"));
+    }
+}

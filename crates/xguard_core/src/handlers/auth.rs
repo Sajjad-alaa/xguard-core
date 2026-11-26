@@ -1,6 +1,7 @@
 use std::net::IpAddr;
 
 use axum::{
+    body::Bytes,
     extract::{Json, Path, State},
     http::StatusCode,
 };
@@ -193,7 +194,7 @@ pub async fn authenticate(
     // Attempt to find a user: first by username, and then by email.
     let mut conn = appstate.pool.acquire().await?;
     let found_user = User::find_by_username_or_email(&mut conn, &username_or_email).await?;
-    let throttle_key = login_key(found_user.as_ref(), &username_or_email);
+    let throttle_key = login_key(found_user.as_ref(), &username_or_email, ip_addr);
     charge_login_attempt(&mut *conn, &throttle_key).await?;
 
     let local_check = found_user
@@ -437,6 +438,11 @@ pub async fn mfa_disable(
     context: ApiRequestContext,
     State(appstate): State<AppState>,
 ) -> ApiResult {
+    if session_info.is_api_token() {
+        return Err(WebError::Forbidden(
+            "MFA management requires a browser session",
+        ));
+    }
     let mut user = session_info.user;
     debug!("Disabling MFA for user {}", user.username);
     user.disable_mfa(&appstate.pool).await?;
@@ -473,6 +479,11 @@ pub async fn disable_user_mfa(
     State(appstate): State<AppState>,
     Path(username): Path<String>,
 ) -> ApiResult {
+    if session_info.is_api_token() {
+        return Err(WebError::Forbidden(
+            "MFA management requires a browser session",
+        ));
+    }
     let mut user = user_for_admin_or_self(&appstate.pool, &session_info, &username).await?;
     debug!("Disabling MFA for user {}", user.username);
     user.disable_mfa(&appstate.pool).await?;
@@ -511,6 +522,11 @@ pub async fn webauthn_init(
     mut session_info: SessionInfo,
     State(appstate): State<AppState>,
 ) -> ApiResult {
+    if session_info.is_api_token() {
+        return Err(WebError::Forbidden(
+            "MFA management requires a browser session",
+        ));
+    }
     let user = session_info.user;
     info!(
         "Initializing WebAuthn registration for user {}",
@@ -564,6 +580,11 @@ pub async fn webauthn_finish(
     State(appstate): State<AppState>,
     Json(webauth_reg): Json<WebAuthnRegistration>,
 ) -> ApiResult {
+    if session.is_api_token() {
+        return Err(WebError::Forbidden(
+            "MFA management requires a browser session",
+        ));
+    }
     info!(
         "Finishing WebAuthn registration for user {}",
         session.user.username
@@ -840,6 +861,10 @@ pub async fn webauthn_end(
     post,
     path = "/api/v1/auth/totp/init",
     tag = "auth",
+    request_body(
+        content = Option<AuthCode>,
+        description = "Current TOTP code when rotating an already-enabled secret."
+    ),
     responses(
         (status = 200, description = "New TOTP secret. It becomes active only after `POST /api/v1/auth/totp`.", body = AuthTotp),
         (status = 401, description = "Session is missing or invalid.", body = ApiErrorResponse, example = json!({"msg": "Session is required"})),
@@ -849,8 +874,25 @@ pub async fn webauthn_end(
         ("cookie" = [])
     )
 ))]
-pub async fn totp_secret(session: SessionInfo, State(appstate): State<AppState>) -> ApiResult {
+pub async fn totp_secret(
+    session: SessionInfo,
+    State(appstate): State<AppState>,
+    body: Bytes,
+) -> ApiResult {
+    if session.is_api_token() {
+        return Err(WebError::Forbidden(
+            "MFA management requires a browser session",
+        ));
+    }
     let mut user = session.user;
+    if user.totp_enabled {
+        let code: AuthCode = serde_json::from_slice(&body).map_err(|_| {
+            WebError::Authorization("Current TOTP code is required to rotate secret".into())
+        })?;
+        if !user.verify_totp_code(&code.code) {
+            return Err(WebError::Authorization("Invalid TOTP code".into()));
+        }
+    }
     debug!("Generating new TOTP secret for user {}", user.username);
 
     let secret = user.new_totp_secret(&appstate.pool).await?;
@@ -882,9 +924,14 @@ pub async fn totp_enable(
     State(appstate): State<AppState>,
     Json(data): Json<AuthCode>,
 ) -> ApiResult {
+    if session.is_api_token() {
+        return Err(WebError::Forbidden(
+            "MFA management requires a browser session",
+        ));
+    }
     let mut user = session.user;
     debug!("Enabling TOTP for user {}", user.username);
-    if user.verify_totp_code(&data.code) {
+    if user.verify_totp_code_for_setup(&data.code) {
         let mut conn = appstate.pool.begin().await?;
         let recovery_codes = RecoveryCodes::new(user.get_recovery_codes(&mut *conn).await?);
         user.enable_totp(&mut *conn).await?;
@@ -938,6 +985,11 @@ pub async fn totp_disable(
     State(appstate): State<AppState>,
     username: Path<String>,
 ) -> ApiResult {
+    if session.is_api_token() {
+        return Err(WebError::Forbidden(
+            "MFA management requires a browser session",
+        ));
+    }
     let mut user = user_for_admin_or_self(&appstate.pool, &session, &username).await?;
     debug!("Disabling TOTP for user {}", user.username);
     user.disable_totp(&appstate.pool).await?;
@@ -979,11 +1031,12 @@ pub async fn totp_code(
 ) -> Result<(PrivateCookieJar, ApiResponse), WebError> {
     if let Some(user) = User::find_by_id(&appstate.pool, session.user_id).await? {
         let username = user.username.clone();
-        charge_login_attempt(&appstate.pool, &username).await?;
+        let throttle_key = login_key(Some(&user), &username, ip_addr);
+        charge_login_attempt(&appstate.pool, &throttle_key).await?;
 
         debug!("Verifying TOTP for user {}", username);
         if user.totp_enabled && user.verify_totp_code(&data.code) {
-            refund_login_attempt(&appstate.pool, &username).await?;
+            refund_login_attempt(&appstate.pool, &throttle_key).await?;
             session
                 .set_state(&appstate.pool, SessionState::MultiFactorVerified)
                 .await?;
@@ -1114,11 +1167,12 @@ pub async fn radius_code(
     };
 
     let username = user.username.clone();
+    let throttle_key = login_key(Some(&user), &username, ip_addr);
     // Charge every non-poll RADIUS submission (including empty-code SMS/push challenge triggers)
     // so an authenticated password session cannot flood the upstream RADIUS server or SMS gateway.
     let should_charge = !data.poll;
     if should_charge {
-        charge_login_attempt(&appstate.pool, &username).await?;
+        charge_login_attempt(&appstate.pool, &throttle_key).await?;
     }
 
     let pending = xguard_common::db::models::radius::WebRadiusChallenge::find_active(
@@ -1150,7 +1204,7 @@ pub async fn radius_code(
             )
             .await;
             if should_charge {
-                refund_login_attempt(&appstate.pool, &username).await?;
+                refund_login_attempt(&appstate.pool, &throttle_key).await?;
             }
             session
                 .set_state(&appstate.pool, SessionState::MultiFactorVerified)
@@ -1284,6 +1338,11 @@ pub async fn radius_code(
     )
 ))]
 pub async fn email_mfa_init(session: SessionInfo, State(appstate): State<AppState>) -> ApiResult {
+    if session.is_api_token() {
+        return Err(WebError::Forbidden(
+            "MFA management requires a browser session",
+        ));
+    }
     // check if SMTP is configured
     let settings = Settings::get_current_settings();
     if !settings.smtp_configured() {
@@ -1339,9 +1398,14 @@ pub async fn email_mfa_enable(
     State(appstate): State<AppState>,
     Json(data): Json<AuthCode>,
 ) -> ApiResult {
+    if session.is_api_token() {
+        return Err(WebError::Forbidden(
+            "MFA management requires a browser session",
+        ));
+    }
     let mut user = session.user;
     debug!("Enabling email MFA for user {}", user.username);
-    if user.verify_email_mfa_code(&data.code) {
+    if user.verify_email_mfa_code_for_setup(&data.code) {
         let mut conn = appstate.pool.begin().await?;
         let recovery_codes = RecoveryCodes::new(user.get_recovery_codes(&mut *conn).await?);
         user.enable_email_mfa(&mut *conn).await?;
@@ -1394,6 +1458,11 @@ pub async fn email_mfa_disable(
     State(appstate): State<AppState>,
     username: Path<String>,
 ) -> ApiResult {
+    if session.is_api_token() {
+        return Err(WebError::Forbidden(
+            "MFA management requires a browser session",
+        ));
+    }
     let mut user = user_for_admin_or_self(&appstate.pool, &session, &username).await?;
     debug!("Disabling email MFA for user {}", user.username);
     user.disable_email_mfa(&appstate.pool).await?;
@@ -1481,11 +1550,12 @@ pub async fn email_mfa_code(
 ) -> Result<(PrivateCookieJar, ApiResponse), WebError> {
     if let Some(user) = User::find_by_id(&appstate.pool, session.user_id).await? {
         let username = user.username.clone();
-        charge_login_attempt(&appstate.pool, &username).await?;
+        let throttle_key = login_key(Some(&user), &username, ip_addr);
+        charge_login_attempt(&appstate.pool, &throttle_key).await?;
 
         debug!("Verifying email MFA code for user {}", username);
         if user.email_mfa_enabled && user.verify_email_mfa_code(&data.code) {
-            refund_login_attempt(&appstate.pool, &username).await?;
+            refund_login_attempt(&appstate.pool, &throttle_key).await?;
             session
                 .set_state(&appstate.pool, SessionState::MultiFactorVerified)
                 .await?;
@@ -1590,13 +1660,14 @@ pub async fn recovery_code(
 ) -> Result<(PrivateCookieJar, ApiResponse), WebError> {
     if let Some(mut user) = User::find_by_id(&appstate.pool, session.user_id).await? {
         let username = user.username.clone();
-        charge_login_attempt(&appstate.pool, &username).await?;
+        let throttle_key = login_key(Some(&user), &username, ip_addr);
+        charge_login_attempt(&appstate.pool, &throttle_key).await?;
         debug!("Authenticating user {username} with recovery code");
         if user
             .verify_recovery_code(&appstate.pool, &recovery_code.code)
             .await?
         {
-            refund_login_attempt(&appstate.pool, &username).await?;
+            refund_login_attempt(&appstate.pool, &throttle_key).await?;
             session
                 .set_state(&appstate.pool, SessionState::MultiFactorVerified)
                 .await?;

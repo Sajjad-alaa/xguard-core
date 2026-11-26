@@ -247,3 +247,69 @@ fn mass_deletion_needs_confirmation() {
             .is_ok()
     );
 }
+
+#[test]
+fn local_accounts_and_admins_are_never_auto_linked() {
+    let config = test_config();
+    let mut local_user = local(1, "alice", &["ops"]);
+    local_user.from_directory = false;
+    local_user.path = None;
+    let mut local_admin = local(2, "admin", &["admin"]);
+    local_admin.from_directory = false;
+    local_admin.is_admin = true;
+    local_admin.path = None;
+    let mut ldap_admin = local(3, "boss", &["admin"]);
+    ldap_admin.from_directory = true;
+    ldap_admin.is_admin = true;
+
+    let mut remote_alice = remote("alice");
+    remote_alice.email = "attacker-alice@evil.example".into();
+    let mut remote_admin = remote("admin");
+    remote_admin.email = "attacker-admin@evil.example".into();
+    let mut remote_boss = remote("boss");
+    remote_boss.email = "attacker-boss@evil.example".into();
+
+    let snapshot = DirectorySnapshot {
+        users: vec![remote_alice, remote_admin, remote_boss],
+        groups: vec![group("ops", &["alice", "admin", "boss"])],
+    };
+
+    let result = plan(
+        &config,
+        &[local_user, local_admin, ldap_admin],
+        &names(&["ops", "admin"]),
+        &snapshot,
+    );
+    assert!(result.update_local.is_empty(), "{:?}", result.update_local);
+    assert!(
+        result.record_location.is_empty(),
+        "{:?}",
+        result.record_location
+    );
+    assert!(result.local_status.is_empty());
+    assert!(result.add_local_members.is_empty());
+    assert!(result.skipped.iter().any(|s| s.starts_with("alice:")));
+    assert!(result.skipped.iter().any(|s| s.starts_with("admin:")));
+    assert!(result.skipped.iter().any(|s| s.starts_with("boss:")));
+}
+
+#[test]
+fn xguard_authority_skips_unlinked_remote_name_clash() {
+    let mut config = test_config();
+    config.authority = Authority::XGuard;
+    let mut unlinked = local(1, "alice", &["ops"]);
+    unlinked.from_directory = false;
+    unlinked.path = None;
+    let mut pushed = local(2, "bob", &["ops"]);
+    pushed.from_directory = false;
+    pushed.path = Some("ou=users,dc=example,dc=org".into());
+    pushed.last_name = "Changed".into();
+
+    let snapshot = DirectorySnapshot {
+        users: vec![remote("alice"), remote("bob")],
+        groups: vec![group("ops", &["alice", "bob"])],
+    };
+    let result = plan(&config, &[unlinked, pushed], &names(&["ops"]), &snapshot);
+    assert_eq!(result.update_remote, ["bob"]);
+    assert!(result.skipped.iter().any(|s| s.starts_with("alice:")));
+}

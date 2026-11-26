@@ -1,13 +1,16 @@
 use chrono::Utc;
 use model_derive::Model;
-use sqlx::{PgExecutor, query_as};
+use sqlx::{FromRow, PgExecutor};
 
 use crate::{
     db::{Id, NoId},
     random::gen_alphanumeric,
 };
 
-#[derive(Model)]
+/// Maximum lifetime of an OAuth2 authorization code in seconds.
+pub const AUTH_CODE_TTL_SECS: i64 = 60;
+
+#[derive(FromRow, Model)]
 #[table(authorization_code)]
 pub struct AuthCode<I = NoId> {
     #[allow(dead_code)]
@@ -63,22 +66,45 @@ impl From<AuthCode<Id>> for AuthCode<NoId> {
     }
 }
 
+impl<I> AuthCode<I> {
+    /// Returns whether this authorization code has exceeded [`AUTH_CODE_TTL_SECS`].
+    #[must_use]
+    pub fn is_expired(&self) -> bool {
+        Utc::now().timestamp() >= self.auth_time + AUTH_CODE_TTL_SECS
+    }
+}
+
 impl AuthCode<Id> {
-    /// Find by code.
-    /// If found, delete `AuthCode` from the database right away, so it can't be reused.
-    pub async fn find_code<'e, E>(executor: E, code: &str) -> sqlx::Result<Option<AuthCode<NoId>>>
+    /// Find and atomically consume an authorization code bound to `client_id`.
+    pub async fn find_code_for_client<'e, E>(
+        executor: E,
+        code: &str,
+        client_id: &str,
+    ) -> sqlx::Result<Option<AuthCode<NoId>>>
     where
         E: PgExecutor<'e>,
     {
-        query_as!(
-            Self,
-            "DELETE FROM authorization_code WHERE code = $1 \
-            RETURNING id, user_id, client_id, code, redirect_uri, scope, auth_time, nonce, \
-            code_challenge",
-            code
+        sqlx::query_as::<_, Self>(
+            "DELETE FROM authorization_code WHERE code = $1 AND client_id = $2 \
+             RETURNING id, user_id, client_id, code, redirect_uri, scope, auth_time, nonce, \
+             code_challenge",
         )
+        .bind(code)
+        .bind(client_id)
         .fetch_optional(executor)
         .await
         .map(|inner_option| inner_option.map(Into::into))
+    }
+
+    /// Delete all pending authorization codes belonging to `user_id`.
+    pub async fn delete_all_for_user<'e, E>(executor: E, user_id: Id) -> sqlx::Result<u64>
+    where
+        E: PgExecutor<'e>,
+    {
+        sqlx::query("DELETE FROM authorization_code WHERE user_id = $1")
+            .bind(user_id)
+            .execute(executor)
+            .await
+            .map(|result| result.rows_affected())
     }
 }

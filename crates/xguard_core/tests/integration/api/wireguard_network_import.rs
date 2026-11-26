@@ -420,3 +420,88 @@ async fn test_config_import_nonadmin(_: PgPoolOptions, options: PgConnectOptions
         .await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
 }
+
+#[sqlx::test]
+async fn test_config_import_map_enforces_registered_device_limit(
+    _: PgPoolOptions,
+    options: PgConnectOptions,
+) {
+    let pool = setup_pool(options).await;
+    let wg_config = "
+        [Interface]
+        PrivateKey = GAA2X3DW0WakGVx+DsGjhDpTgg50s1MlmrLf24Psrlg=
+        Address = 10.0.0.1/24
+        ListenPort = 55055
+        DNS = 10.0.0.2
+
+        [Peer]
+        PublicKey = 2LYRr2HgSSpGCdXKDDAlcFe0Uuc6RR8TFgSquNc9VAE=
+        AllowedIPs = 10.0.0.10/24
+        PersistentKeepalive = 300
+
+        [Peer]
+        PublicKey = OLQNaEH3FxW0hiodaChEHoETzd+7UzcqIbsLs+X8rD0=
+        AllowedIPs = 10.0.0.11/24
+        PersistentKeepalive = 300
+    ";
+    let (client, _state) = make_test_client(pool.clone()).await;
+
+    let auth = Auth::new("admin", "pass123");
+    assert_eq!(
+        client
+            .post("/api/v1/auth")
+            .json(&auth)
+            .send()
+            .await
+            .status(),
+        StatusCode::OK
+    );
+
+    // Restrict each user to 1 registered device.
+    let limit_resp = client
+        .patch("/api/v1/device_limits")
+        .json(&json!({"max_devices_per_user": 1, "max_connections_per_user": 0}))
+        .send()
+        .await;
+    assert_eq!(limit_resp.status(), StatusCode::OK);
+
+    let import_resp = client
+        .post("/api/v1/network/import")
+        .json(&json!({
+            "name": "network",
+            "endpoint": "192.168.1.1",
+            "config": wg_config,
+            "allow_all_groups": true,
+            "allowed_groups": []
+        }))
+        .send()
+        .await;
+    assert_eq!(import_resp.status(), StatusCode::CREATED);
+    let imported: ImportedNetworkData = import_resp.json().await;
+    assert_eq!(imported.devices.len(), 2);
+
+    let mut device1 = imported.devices[0].clone();
+    device1.user_id = Some(1);
+    device1.name = "dev-1".into();
+    let mut device2 = imported.devices[1].clone();
+    device2.user_id = Some(1);
+    device2.name = "dev-2".into();
+
+    // Mapping 2 devices for the same user exceeds max_devices_per_user=1 and must roll back.
+    let map_resp = client
+        .post(format!("/api/v1/network/{}/devices", imported.network.id))
+        .json(&json!({"devices": [device1, device2]}))
+        .send()
+        .await;
+    assert!(
+        !map_resp.status().is_success(),
+        "mapping past limit should fail, got {}",
+        map_resp.status()
+    );
+
+    let user_info = fetch_user_details(&client, "admin").await;
+    assert!(
+        user_info.user.devices.is_empty(),
+        "failed import map must roll back without creating partial devices"
+    );
+}
