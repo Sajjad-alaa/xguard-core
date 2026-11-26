@@ -138,6 +138,17 @@ pub(crate) async fn do_letsencrypt_refresh(
         Ok(Ok((cert_pem, key_pem, new_account_credentials_json))) => {
             let acme_cert_expiry = parse_cert_expiry(&cert_pem);
             match Certificates::get_or_default(pool).await {
+                Ok(updated_certs)
+                    if updated_certs.proxy_http_cert_source != ProxyCertSource::LetsEncrypt =>
+                {
+                    // The admin switched to another certificate source while the renewal ran.
+                    warn!(
+                        "Edge certificate source changed to {:?} during the Let's Encrypt renewal; \
+                         discarding the renewed certificate",
+                        updated_certs.proxy_http_cert_source
+                    );
+                    return Ok(());
+                }
                 Ok(mut updated_certs) => {
                     updated_certs.acme_domain = Some(domain.clone());
                     updated_certs.proxy_http_cert_pem = Some(cert_pem.clone());
@@ -223,6 +234,84 @@ pub(crate) fn parse_cert_expiry(cert_pem: &str) -> Option<NaiveDateTime> {
         .map(|info| info.not_after)
         .map_err(|e| warn!("Failed to extract expiry from ACME cert: {e}"))
         .ok()
+}
+
+/// Check a certificate an Edge returned from a `TriggerAcme` run before Core stores it or sends
+/// it to any Edge. The chain and key must parse, the key must belong to the leaf, the leaf must be
+/// valid now, and its subject alternative names must be exactly the requested `domain`.
+/// Returns the certificate's expiry.
+pub(crate) fn validate_acme_certificate(
+    cert_pem: &str,
+    key_pem: &str,
+    domain: &str,
+) -> Result<NaiveDateTime, String> {
+    use rustls::sign::CertifiedKey;
+    use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+    use x509_parser::{extensions::GeneralName, parse_x509_certificate};
+
+    let chain = CertificateDer::pem_slice_iter(cert_pem.as_bytes())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| format!("certificate PEM does not parse: {err}"))?;
+    let leaf = chain
+        .first()
+        .cloned()
+        .ok_or_else(|| "certificate PEM holds no certificate".to_owned())?;
+    let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes())
+        .map_err(|err| format!("private key PEM does not parse: {err}"))?;
+    let signing_key = rustls::crypto::ring::sign::any_supported_type(&key)
+        .map_err(|err| format!("private key is not usable: {err}"))?;
+    CertifiedKey::new(chain, signing_key)
+        .keys_match()
+        .map_err(|_| "private key does not match the certificate".to_owned())?;
+
+    let (_, parsed) = parse_x509_certificate(&leaf)
+        .map_err(|err| format!("certificate does not parse: {err}"))?;
+    let now = Utc::now().timestamp();
+    let validity = parsed.validity();
+    if validity.not_after.timestamp() <= now {
+        return Err("certificate has expired".to_owned());
+    }
+    if validity.not_before.timestamp() > now {
+        return Err("certificate is not valid yet".to_owned());
+    }
+
+    let expected = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    if expected.is_empty() {
+        return Err("no ACME domain is configured".to_owned());
+    }
+    let san = parsed
+        .subject_alternative_name()
+        .map_err(|err| format!("certificate SAN does not parse: {err}"))?
+        .ok_or_else(|| "certificate has no subject alternative names".to_owned())?;
+    let mut names = Vec::new();
+    for name in &san.value.general_names {
+        match name {
+            GeneralName::DNSName(dns) => {
+                names.push(dns.trim_end_matches('.').to_ascii_lowercase());
+            }
+            GeneralName::IPAddress(bytes) => {
+                let ip = match bytes.len() {
+                    4 => <[u8; 4]>::try_from(*bytes).map(std::net::IpAddr::from).ok(),
+                    16 => <[u8; 16]>::try_from(*bytes)
+                        .map(std::net::IpAddr::from)
+                        .ok(),
+                    _ => None,
+                };
+                names.push(ip.map_or_else(|| "<invalid ip>".to_owned(), |ip| ip.to_string()));
+            }
+            other => names.push(format!("{other:?}")),
+        }
+    }
+    if names.is_empty() || names.iter().any(|name| *name != expected) {
+        return Err(format!(
+            "certificate names {names:?} do not match the ACME domain {expected:?}"
+        ));
+    }
+
+    let expiry = chrono::DateTime::from_timestamp(validity.not_after.timestamp(), 0)
+        .ok_or_else(|| "certificate expiry is out of range".to_owned())?
+        .naive_utc();
+    Ok(expiry)
 }
 
 /// Maps a proto [`AcmeStep`] to the SSE step string expected by the frontend.
@@ -311,6 +400,17 @@ pub(crate) async fn call_proxy_trigger_acme(
                     }
                 }
                 Some(acme_issue_event::Payload::Certificate(cert)) => {
+                    // Accept the certificate only after checking it: a broken or foreign one
+                    // would otherwise be stored and pushed to every Edge.
+                    if let Err(reason) =
+                        validate_acme_certificate(&cert.cert_pem, &cert.key_pem, &domain)
+                    {
+                        warn!("Rejected the certificate Edge returned for {domain}: {reason}");
+                        return Err((
+                            format!("Edge returned an unusable certificate: {reason}"),
+                            collected_logs,
+                        ));
+                    }
                     return Ok((cert.cert_pem, cert.key_pem, cert.account_credentials_json));
                 }
                 Some(acme_issue_event::Payload::Logs(AcmeLogs { lines })) => {
@@ -853,5 +953,117 @@ mod tests {
 
         drop(mock_server);
         sleep(Duration::from_millis(50)).await;
+    }
+
+    fn issue_cert(
+        ca: &CertificateAuthority<'_>,
+        names: &[&str],
+        valid_for_days: i64,
+    ) -> (String, String) {
+        let key_pair = generate_key_pair().expect("failed to generate key pair");
+        let san = names
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect::<Vec<_>>();
+        let dn = vec![(DnType::CommonName, names[0])];
+        let csr = Csr::new(&key_pair, &san, dn).expect("failed to create CSR");
+        let cert = ca
+            .sign_csr_with_validity(&csr, valid_for_days, &[ExtendedKeyUsagePurpose::ServerAuth])
+            .expect("failed to sign cert");
+        (
+            xguard_certs::der_to_pem(cert.der(), PemLabel::Certificate).expect("cert PEM"),
+            xguard_certs::der_to_pem(key_pair.serialize_der().as_slice(), PemLabel::PrivateKey)
+                .expect("key PEM"),
+        )
+    }
+
+    #[test]
+    fn acme_certificate_validation() {
+        use super::validate_acme_certificate;
+
+        init_rustls_crypto_provider();
+        let ca = make_ca();
+        let (cert, key) = issue_cert(&ca, &["edge.example.com"], 90);
+        let expiry = validate_acme_certificate(&cert, &key, "Edge.Example.com.")
+            .expect("matching certificate is accepted");
+        assert!(expiry > chrono::Utc::now().naive_utc());
+
+        // Garbage.
+        assert!(validate_acme_certificate("not a cert", &key, "edge.example.com").is_err());
+        assert!(validate_acme_certificate(&cert, "not a key", "edge.example.com").is_err());
+        // Another key.
+        let (_, other_key) = issue_cert(&ca, &["edge.example.com"], 90);
+        let err = validate_acme_certificate(&cert, &other_key, "edge.example.com").unwrap_err();
+        assert!(err.contains("does not match"), "{err}");
+        // Another domain, or an extra one.
+        let err = validate_acme_certificate(&cert, &key, "other.example.com").unwrap_err();
+        assert!(err.contains("do not match the ACME domain"), "{err}");
+        let (wide_cert, wide_key) = issue_cert(&ca, &["edge.example.com", "evil.example"], 90);
+        assert!(validate_acme_certificate(&wide_cert, &wide_key, "edge.example.com").is_err());
+        assert!(validate_acme_certificate(&cert, &key, " ").is_err());
+        // Expired.
+        let (old_cert, old_key) = issue_cert(&ca, &["edge.example.com"], -1);
+        let err = validate_acme_certificate(&old_cert, &old_key, "edge.example.com").unwrap_err();
+        assert!(err.contains("expired"), "{err}");
+    }
+
+    #[sqlx::test]
+    async fn letsencrypt_refresh_rejects_a_certificate_for_another_domain(
+        _: PgPoolOptions,
+        options: PgConnectOptions,
+    ) {
+        let pool = setup_pool(options).await;
+        let ca = make_ca();
+        seed_settings(&pool, "localhost").await;
+        seed_ca(&pool, &ca).await;
+        seed_admin(&pool).await;
+        seed_letsencrypt_cert(&pool, &ca, "localhost", 1).await;
+        let certs_before = Certificates::get_or_default(&pool)
+            .await
+            .expect("failed to load certificates");
+
+        let (cert_pem, key_pem) = issue_cert(&ca, &["attacker.example"], 90);
+        let mock_server = MockAcmeServer::start(
+            &ca,
+            "localhost",
+            MockAcmeBehavior::Success {
+                cert_pem,
+                key_pem,
+                account_credentials_json: TEST_ACCOUNT_JSON.to_owned(),
+                logs: Vec::new(),
+            },
+        )
+        .await;
+        let core_client_cert = ca
+            .issue_core_client_cert("localhost")
+            .expect("failed to issue core client cert");
+        create_proxy(
+            &pool,
+            "localhost",
+            mock_server.port,
+            &mock_server.server_cert_serial,
+            &core_client_cert,
+        )
+        .await;
+
+        let (proxy_control_tx, mut proxy_control_rx) = mpsc::channel(8);
+        let result = do_letsencrypt_refresh(&pool, proxy_control_tx).await;
+        assert!(matches!(
+            result,
+            Err(LetsencryptError::AcmeIssuanceFailed(message)) if message.contains("unusable certificate")
+        ));
+
+        let certs_after = Certificates::get_or_default(&pool)
+            .await
+            .expect("failed to reload certificates");
+        assert_eq!(
+            certs_after.proxy_http_cert_pem,
+            certs_before.proxy_http_cert_pem
+        );
+        assert_eq!(
+            certs_after.proxy_http_cert_key_pem,
+            certs_before.proxy_http_cert_key_pem
+        );
+        assert_eq!(drain_broadcasts(&mut proxy_control_rx).await.len(), 0);
     }
 }

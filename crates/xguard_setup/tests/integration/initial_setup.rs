@@ -991,6 +991,7 @@ async fn test_setup_flow(_: PgPoolOptions, options: PgConnectOptions) {
         pool.clone(),
         Version::parse(VERSION).expect("Invalid version"),
         setup_shutdown_tx,
+        crate::common::test_setup_token(),
     );
 
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
@@ -1014,6 +1015,10 @@ async fn test_setup_flow(_: PgPoolOptions, options: PgConnectOptions) {
     let jar = Arc::new(Jar::default());
     let mut headers = HeaderMap::new();
     headers.insert(USER_AGENT, TEST_USER_AGENT);
+    headers.insert(
+        xguard_setup::setup_token::SETUP_TOKEN_HEADER,
+        crate::common::TEST_SETUP_TOKEN.parse().unwrap(),
+    );
     let client = Client::builder()
         .default_headers(headers)
         .cookie_provider(jar)

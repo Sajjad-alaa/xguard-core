@@ -201,13 +201,26 @@ pub struct XGuardConfig {
     #[arg(long, env = "XGUARD_GRPC_BIND_ADDRESS")]
     pub grpc_bind_address: Option<IpAddr>,
 
+    /// Address the initial setup wizard listens on. Defaults to `XGUARD_HTTP_BIND_ADDRESS` when
+    /// set, else to loopback (all addresses inside a container, where the published port decides
+    /// who can reach it).
+    #[arg(long, env = "XGUARD_SETUP_BIND_ADDRESS")]
+    pub setup_bind_address: Option<IpAddr>,
+
+    /// One-time code the setup wizard asks for before it creates the first admin. Generated and
+    /// printed to the log at startup when not set; set it only to script an installation.
+    #[arg(long, env = "XGUARD_SETUP_TOKEN", hide_env_values = true)]
+    #[serde(skip_serializing)]
+    pub setup_token: Option<SecretString>,
+
     #[arg(long, env = "XGUARD_ADOPT_GATEWAY")]
     pub adopt_gateway: Option<String>,
 
     #[arg(long, env = "XGUARD_ADOPT_EDGE")]
     pub adopt_edge: Option<String>,
 
-    /// The adoption token set on the Edge (`XGUARD_PROXY_ADOPTION_TOKEN`), when it has one.
+    /// The Edge adoption token: the one Edge prints at first start, or its
+    /// `XGUARD_PROXY_ADOPTION_TOKEN`. Edge refuses adoption without it.
     #[arg(long, env = "XGUARD_ADOPT_EDGE_TOKEN", hide_env_values = true)]
     pub adopt_edge_token: Option<String>,
 
@@ -411,6 +424,8 @@ impl XGuardConfig {
             check_period_renewal_window: std::time::Duration::from_hours(1).into(),
             http_bind_address: None,
             grpc_bind_address: None,
+            setup_bind_address: None,
+            setup_token: None,
             adopt_gateway: None,
             adopt_edge: None,
             adopt_edge_token: None,

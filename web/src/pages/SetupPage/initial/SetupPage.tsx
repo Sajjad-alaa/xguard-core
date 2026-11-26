@@ -8,8 +8,10 @@ import { WizardPage } from '../../../shared/components/wizard/WizardPage/WizardP
 import { getSessionInfoQueryOptions } from '../../../shared/query';
 import { Button } from '../../../shared/xguard-ui/components/Button/Button';
 import { Divider } from '../../../shared/xguard-ui/components/Divider/Divider';
+import { SizedBox } from '../../../shared/xguard-ui/components/SizedBox/SizedBox';
 import { ThemeSpacing } from '../../../shared/xguard-ui/types';
 import worldMap from '../assets/world-map.png';
+import { SetupCodeField, useSetupCodeStore } from '../setupCode';
 import { SetupAdminUserStep } from './steps/SetupAdminUserStep';
 import { SetupCertificateAuthorityStep } from './steps/SetupCertificateAuthorityStep';
 import { SetupCertificateAuthoritySummaryStep } from './steps/SetupCertificateAuthoritySummaryStep';
@@ -30,17 +32,23 @@ const handleStartWizard = () => {
   useSetupWizardStore.setState({ isOnWelcomePage: false });
 };
 
-const WelcomePageContent = () => (
-  <div className="left">
-    <Divider spacing={ThemeSpacing.Xl2} />
-    <Controls>
-      <Button
-        text={m.initial_setup_welcome_button_configure()}
-        onClick={handleStartWizard}
-      />
-    </Controls>
-  </div>
-);
+const WelcomePageContent = () => {
+  const setupCode = useSetupCodeStore((s) => s.code);
+  return (
+    <div className="left">
+      <Divider spacing={ThemeSpacing.Xl2} />
+      <SetupCodeField />
+      <SizedBox height={ThemeSpacing.Xl} />
+      <Controls>
+        <Button
+          text={m.initial_setup_welcome_button_configure()}
+          disabled={setupCode.trim().length === 0}
+          onClick={handleStartWizard}
+        />
+      </Controls>
+    </div>
+  );
+};
 
 export const SetupPage = () => {
   const activeStep = useSetupWizardStore((s) => s.activeStep);

@@ -3,6 +3,7 @@ services:
     image: ghcr.io/sajjad-alaa/xguard-core:${CORE_IMAGE_TAG:-${IMAGE_TAG}}
     environment:
       XGUARD_COOKIE_INSECURE: true
+      XGUARD_SETUP_TOKEN: E2E-SETUP-CODE-0000-0000
       XGUARD_COOKIE_DOMAIN: localhost
       XGUARD_LOG_LEVEL: debug
       XGUARD_DB_HOST: db
@@ -12,6 +13,7 @@ services:
       XGUARD_DB_NAME: xguard
       XGUARD_GRPC_PORT: 50055
       XGUARD_ADOPT_EDGE: "edge:50051"
+      XGUARD_ADOPT_EDGE_TOKEN: e2e-edge-adoption-token-0000
       XGUARD_ADOPT_GATEWAY: "gateway:50066"
       RUST_BACKTRACE: 1
     ports:
@@ -42,6 +44,7 @@ services:
       - "50051:50051"
     environment:
       XGUARD_PROXY_GRPC_PORT: 50051
+      XGUARD_PROXY_ADOPTION_TOKEN: e2e-edge-adoption-token-0000
       RUST_BACKTRACE: 1
 
   gateway:

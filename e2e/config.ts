@@ -87,6 +87,11 @@ export const routes = {
   authorize: '/api/v1/oauth/authorize',
 };
 
+// Must match XGUARD_SETUP_TOKEN and XGUARD_PROXY_ADOPTION_TOKEN in the e2e compose files.
+export const E2E_SETUP_CODE = process.env.E2E_SETUP_CODE ?? 'E2E-SETUP-CODE-0000-0000';
+export const E2E_EDGE_ADOPTION_TOKEN =
+  process.env.E2E_EDGE_ADOPTION_TOKEN ?? 'e2e-edge-adoption-token-0000';
+
 export const defaultUserAdmin: User = {
   username: 'admin',
   password: 'DefaultPass123@',

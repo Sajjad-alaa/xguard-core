@@ -243,10 +243,7 @@ async fn main() -> Result<(), anyhow::Error> {
                     warn!("Failed to store startup auto-adoption states: {err}");
                 }
 
-                if let Err(err) =
-                    run_setup_web_server(pool.clone(), config.http_bind_address, config.http_port)
-                        .await
-                {
+                if let Err(err) = run_setup_web_server(pool.clone(), &config).await {
                     bail!("Setup web server exited with error: {err}");
                 }
             }

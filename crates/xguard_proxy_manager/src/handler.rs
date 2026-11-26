@@ -10,21 +10,19 @@ use std::{
 };
 
 use axum_extra::extract::cookie::Key;
-use chrono::NaiveDateTime;
 use reqwest::Url;
 use semver::Version;
 use sqlx::PgPool;
 use tokio::{
     select,
     sync::{
-        Mutex, Semaphore, TryAcquireError,
-        mpsc::{self, UnboundedSender},
-        oneshot, watch,
+        Mutex, OwnedSemaphorePermit, Semaphore, TryAcquireError, mpsc::UnboundedSender, oneshot,
+        watch,
     },
     task::JoinSet,
     time::sleep,
 };
-use tokio_stream::wrappers::UnboundedReceiverStream;
+use tokio_stream::wrappers::ReceiverStream;
 #[cfg(test)]
 use tonic::transport::Endpoint;
 use tonic::{
@@ -41,7 +39,10 @@ use xguard_core::{
     events::{ApiEvent, DirectorySyncEvent, LdapSyncEventType, ProxyConnectionEvent},
     grpc::{
         GatewayCommand,
-        proxy::client_mfa::{ClientMfaServer, MfaStartRejection, RemoteAuthWaiters},
+        proxy::{
+            EDGE_RESPONSE_QUEUE_CAPACITY, EdgeResponseTx,
+            client_mfa::{ClientMfaServer, MfaStartRejection, RemoteAuthWaiters},
+        },
     },
     handlers::settings::{edge_public_settings, load_edge_settings},
     version::{IncompatibleComponents, IncompatibleProxyData, is_proxy_version_supported},
@@ -58,7 +59,7 @@ use xguard_version::{
 #[cfg(test)]
 use crate::ProxyManagerTestSupport;
 use crate::{
-    HandlerTxMap, ProxyError, ProxyTxSet, TEN_SECS,
+    BIDI_PER_EDGE_CONCURRENCY, HandlerTxMap, ProxyError, ProxyTxSet, TEN_SECS,
     servers::{
         EnrollmentServer, MfaConfigServer, OpenIdServer, PasswordResetServer, PollingServer,
     },
@@ -106,11 +107,16 @@ pub(super) struct ProxyHandler {
     /// can push messages to a specific proxy.
     handler_tx_map: HandlerTxMap,
     connection_events_tx: UnboundedSender<ProxyConnectionEvent>,
+    /// Limits concurrent requests across all Edges.
     semaphore: Arc<Semaphore>,
+    /// Limits concurrent requests from this Edge, so one Edge cannot take every global permit.
+    edge_semaphore: Arc<Semaphore>,
     #[cfg(test)]
     test_transport: ProxyTestTransport,
     #[cfg(test)]
     test_support: Option<ProxyManagerTestSupport>,
+    #[cfg(test)]
+    test_response_queue_capacity: Option<usize>,
 }
 
 impl ProxyHandler {
@@ -140,10 +146,13 @@ impl ProxyHandler {
             handler_tx_map,
             connection_events_tx: tx.connection_events.clone(),
             semaphore,
+            edge_semaphore: Arc::new(Semaphore::new(BIDI_PER_EDGE_CONCURRENCY)),
             #[cfg(test)]
             test_transport: ProxyTestTransport::default(),
             #[cfg(test)]
             test_support: None,
+            #[cfg(test)]
+            test_response_queue_capacity: None,
         }
     }
 
@@ -320,14 +329,14 @@ impl ProxyHandler {
             let interceptor = ClientVersionInterceptor::new(parsed_version.clone());
             let mut client = ProxyClient::with_interceptor(channel, interceptor);
             self.client = Some(client.clone());
-            let (tx, rx) = mpsc::unbounded_channel();
+            let (tx, rx) = EdgeResponseTx::channel(EDGE_RESPONSE_QUEUE_CAPACITY);
 
             // Register this handler's sender so the manager can push messages to this proxy.
             if let Ok(mut map) = self.handler_tx_map.write() {
                 map.insert(self.proxy_id, tx.clone());
             }
 
-            let response = match client.bidi(UnboundedReceiverStream::new(rx)).await {
+            let response = match client.bidi(ReceiverStream::new(rx)).await {
                 Ok(response) => response,
                 Err(err) => {
                     match err.code() {
@@ -492,12 +501,7 @@ impl ProxyHandler {
         Ok(())
     }
 
-    fn send_error(
-        tx: &UnboundedSender<CoreResponse>,
-        request_id: u64,
-        status_code: Code,
-        message: &'static str,
-    ) {
+    fn send_error(tx: &EdgeResponseTx, request_id: u64, status_code: Code, message: &'static str) {
         let response = CoreResponse {
             id: request_id,
             payload: Some(core_response::Payload::CoreError(CoreError {
@@ -511,17 +515,15 @@ impl ProxyHandler {
         }
     }
 
-    fn send_internal_error(tx: &UnboundedSender<CoreResponse>, request_id: u64) {
+    fn send_internal_error(tx: &EdgeResponseTx, request_id: u64) {
         Self::send_error(tx, request_id, Code::Internal, "internal server error");
     }
 
     async fn handle_request(
-        pool: PgPool,
         received: CoreRequest,
-        response_tx: UnboundedSender<CoreResponse>,
+        response_tx: EdgeResponseTx,
         services: Arc<ProxyServices>,
         _gateway_tx: UnboundedSender<GatewayCommand>,
-        handler_tx_map: HandlerTxMap,
     ) -> Result<(), ProxyError> {
         let payload = match received.payload {
             // rpc MfaConfigStart return (MfaConfigStartResponse)
@@ -1059,42 +1061,15 @@ impl ProxyHandler {
                 }
             }
             None => None,
-            Some(core_request::Payload::AcmeCertificate(cert)) => {
-                info!("Received AcmeCertificate from proxy, saving and broadcasting");
-                let acme_cert_expiry = parse_cert_expiry(&cert.cert_pem);
-                match boxed(Certificates::get_or_default(&pool)).await {
-                    Ok(mut certs) => {
-                        certs.proxy_http_cert_pem = Some(cert.cert_pem.clone());
-                        certs.proxy_http_cert_key_pem = Some(cert.key_pem.clone());
-                        certs.acme_account_credentials =
-                            Some(cert.account_credentials_json.clone());
-                        certs.proxy_http_cert_expiry = acme_cert_expiry;
-                        certs.proxy_http_cert_source =
-                            xguard_common::db::models::ProxyCertSource::LetsEncrypt;
-                        if let Err(err) = boxed(certs.save(&pool)).await {
-                            error!("Failed to save ACME certificate to certificates: {err}");
-                        } else {
-                            info!("ACME certificate saved to certificates");
-                            let https_certs = CoreResponse {
-                                id: 0,
-                                payload: Some(core_response::Payload::HttpsCerts(HttpsCerts {
-                                    cert_pem: cert.cert_pem,
-                                    key_pem: cert.key_pem,
-                                })),
-                            };
-                            if let Ok(map) = handler_tx_map.read() {
-                                for (pid, handler_tx) in map.iter() {
-                                    debug!("Broadcasting HttpsCerts to proxy {pid}");
-                                    let _ = handler_tx.send(https_certs.clone());
-                                }
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        error!("Failed to load certificates for ACME save: {err}");
-                    }
-                }
-                None
+            // An Edge may not push an HTTPS certificate on its own. Certificates are accepted only
+            // as the answer to an admin-started `TriggerAcme` run, where Core checks them first.
+            Some(core_request::Payload::AcmeCertificate(_)) => {
+                warn!("Refused an unsolicited AcmeCertificate from the Edge");
+                Some(core_response::Payload::CoreError(CoreError {
+                    status_code: Code::PermissionDenied as i32,
+                    message: "unsolicited certificate refused".to_owned(),
+                    ..Default::default()
+                }))
             }
         };
 
@@ -1116,7 +1091,7 @@ impl ProxyHandler {
     /// also register routing state for future responses.
     async fn message_loop(
         &mut self,
-        tx: UnboundedSender<CoreResponse>,
+        tx: EdgeResponseTx,
         gateway_tx: UnboundedSender<GatewayCommand>,
         resp_stream: &mut Streaming<CoreRequest>,
     ) -> Result<(), ProxyError> {
@@ -1124,6 +1099,13 @@ impl ProxyHandler {
         'message: loop {
             tokio::select! {
                 biased;
+                () = tx.overflowed() => {
+                    error!(
+                        "Edge at {} is not reading its responses; disconnecting it",
+                        self.url
+                    );
+                    break 'message;
+                }
                 Some(result) = tasks.join_next(), if !tasks.is_empty() => {
                     match result {
                         Ok((request_id, Ok(()))) => debug!("Request {request_id} completed"),
@@ -1143,13 +1125,11 @@ impl ProxyHandler {
                         Ok(Some(request)) => {
                             debug!("Received message from proxy; ID={}", request.id);
                             let services = Arc::clone(&self.services);
-                            let handler_tx_map = Arc::clone(&self.handler_tx_map);
-                            let pool = self.pool.clone();
                             let response_tx = tx.clone();
                             let gateway_tx = gateway_tx.clone();
                             let request_id = request.id;
-                            let permit = match Arc::clone(&self.semaphore).try_acquire_owned() {
-                                Ok(permit) => permit,
+                            let permits = match self.acquire_request_permits() {
+                                Ok(permits) => permits,
                                 Err(TryAcquireError::NoPermits) => {
                                     Self::send_error(
                                         &tx,
@@ -1167,14 +1147,12 @@ impl ProxyHandler {
                             tasks.spawn(async move {
                                 // Keep the semaphore permit owned by the task. It is released automatically
                                 // when the request task finishes, allowing another request to start.
-                                let _permit = permit;
+                                let _permits = permits;
                                 let result = Self::handle_request(
-                                    pool,
                                     request,
                                     response_tx,
                                     services,
                                     gateway_tx,
-                                    handler_tx_map,
                                 ).await;
                                 (request_id, result)
                             });
@@ -1204,6 +1182,18 @@ impl ProxyHandler {
     }
 }
 
+impl ProxyHandler {
+    /// Take one permit from this Edge's limit and one from the global limit. The Edge's own
+    /// limit is taken first, so an Edge at its limit never holds a global permit.
+    fn acquire_request_permits(
+        &self,
+    ) -> Result<(OwnedSemaphorePermit, OwnedSemaphorePermit), TryAcquireError> {
+        let edge_permit = Arc::clone(&self.edge_semaphore).try_acquire_owned()?;
+        let global_permit = Arc::clone(&self.semaphore).try_acquire_owned()?;
+        Ok((edge_permit, global_permit))
+    }
+}
+
 fn boxed<'a, T>(
     fut: impl Future<Output = T> + Send + 'a,
 ) -> Pin<Box<dyn Future<Output = T> + Send + 'a>> {
@@ -1223,8 +1213,8 @@ impl ProxyHandler {
         proxy_cookie_key: Key,
         socket_path: PathBuf,
         semaphore: Arc<Semaphore>,
+        handler_tx_map: HandlerTxMap,
     ) -> Self {
-        let handler_tx_map: HandlerTxMap = Arc::new(RwLock::new(HashMap::new()));
         let mut handler = Self::new(
             pool,
             url,
@@ -1251,6 +1241,21 @@ impl ProxyHandler {
     /// proxy over a Unix socket.
     pub(crate) fn set_test_socket_path(&mut self, socket_path: PathBuf) {
         self.test_transport = ProxyTestTransport::with_socket_path(socket_path);
+    }
+
+    /// Use a smaller response queue, so tests can overflow it.
+    pub(crate) fn set_test_response_queue_capacity(&mut self, capacity: usize) {
+        self.test_response_queue_capacity = Some(capacity);
+    }
+
+    /// Use a different per-Edge concurrency limit.
+    pub(crate) fn set_test_edge_concurrency(&mut self, permits: usize) {
+        self.edge_semaphore = Arc::new(Semaphore::new(permits));
+    }
+
+    fn response_queue_capacity(&self) -> usize {
+        self.test_response_queue_capacity
+            .unwrap_or(EDGE_RESPONSE_QUEUE_CAPACITY)
     }
 
     fn handler_retry_delay(&self) -> Duration {
@@ -1303,8 +1308,11 @@ impl ProxyHandler {
         let interceptor = ClientVersionInterceptor::new(parsed_version);
         let mut client = ProxyClient::with_interceptor(channel, interceptor);
         self.client = Some(client.clone());
-        let (tx, rx) = mpsc::unbounded_channel();
-        let response = match client.bidi(UnboundedReceiverStream::new(rx)).await {
+        let (tx, rx) = EdgeResponseTx::channel(self.response_queue_capacity());
+        if let Ok(mut map) = self.handler_tx_map.write() {
+            map.insert(self.proxy_id, tx.clone());
+        }
+        let response = match client.bidi(ReceiverStream::new(rx)).await {
             Ok(response) => response,
             Err(err) => {
                 self.mark_disconnected().await?;
@@ -1359,6 +1367,9 @@ impl ProxyHandler {
         let result = self
             .message_loop(tx, tx_set.wireguard.clone(), &mut resp_stream)
             .await;
+        if let Ok(mut map) = self.handler_tx_map.write() {
+            map.remove(&self.proxy_id);
+        }
         self.mark_disconnected().await?;
         result
     }
@@ -1420,20 +1431,4 @@ impl ProxyServices {
             event_tx: tx.event_tx.clone(),
         }
     }
-}
-
-/// Parse the `not_after` expiry timestamp from a PEM-encoded certificate.
-///
-/// Returns `None` if the PEM is unparseable (e.g. empty or malformed), so the
-/// caller can still proceed without a stored expiry.
-fn parse_cert_expiry(cert_pem: &str) -> Option<NaiveDateTime> {
-    use xguard_certs::{CertificateInfo, parse_pem_certificate};
-
-    let der = parse_pem_certificate(cert_pem)
-        .map_err(|e| warn!("Failed to parse ACME cert PEM for expiry: {e}"))
-        .ok()?;
-    CertificateInfo::from_der(&der)
-        .map(|info| info.not_after)
-        .map_err(|e| warn!("Failed to extract expiry from ACME cert: {e}"))
-        .ok()
 }

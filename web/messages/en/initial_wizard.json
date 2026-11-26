@@ -257,5 +257,8 @@
   "initial_setup_wizard_welcome_docs_alt": "Documentation",
   "initial_setup_wizard_welcome_docs_link": "Read documentation",
   "initial_setup_wizard_footer_support_text": "For help, contact our support team at",
-  "initial_setup_general_config_error_urls_must_differ": "XGuard URL and Public Edge component URL must be different."
+  "initial_setup_general_config_error_urls_must_differ": "XGuard URL and Public Edge component URL must be different.",
+  "initial_setup_setup_code_label": "Setup code",
+  "initial_setup_setup_code_helper": "Enter the setup code from the Core log. XGuard Core prints it when it starts the setup wizard (\"Initial setup code: ...\").",
+  "initial_setup_setup_code_rejected": "The setup code is wrong, or the admin user has already been created. Check the setup code in the Core log."
 }

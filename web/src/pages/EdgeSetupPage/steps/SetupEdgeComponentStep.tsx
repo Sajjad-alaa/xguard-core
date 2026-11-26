@@ -76,6 +76,7 @@ export const SetupEdgeComponentStep = () => {
         adoption_token: z
           .string()
           .trim()
+          .min(1, m.edge_setup_component_error_adoption_token_required())
           .regex(
             /^[\x21-\x7e]{0,256}$/,
             m.edge_setup_component_error_adoption_token_invalid(),
@@ -145,6 +146,7 @@ export const SetupEdgeComponentStep = () => {
           <form.AppField name="adoption_token">
             {(field) => (
               <field.FormInput
+                required
                 label={m.edge_setup_component_label_adoption_token()}
                 helper={m.edge_setup_component_label_adoption_token_help()}
                 type="password"

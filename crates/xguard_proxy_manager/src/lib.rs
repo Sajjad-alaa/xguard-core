@@ -29,7 +29,7 @@ use xguard_core::{
     events::{
         ApiEvent, BidiStreamEvent, DirectorySyncEvent, LdapSyncEventType, ProxyConnectionEvent,
     },
-    grpc::proxy::client_mfa::RemoteAuthWaiters,
+    grpc::proxy::{EdgeResponseTx, client_mfa::RemoteAuthWaiters},
     posture::continuous::ContinuousPosture,
     version::IncompatibleComponents,
 };
@@ -49,7 +49,22 @@ mod tests;
 extern crate tracing;
 
 const TEN_SECS: Duration = Duration::from_secs(10);
+/// Requests processed at the same time across all Edges.
 const BIDI_CONCURRENCY: usize = 1024;
+/// Requests processed at the same time for one Edge, on top of [`BIDI_CONCURRENCY`].
+const BIDI_PER_EDGE_CONCURRENCY: usize = 256;
+
+/// Derive the private-cookie key for one Edge from Core's cookie master key.
+///
+/// Every Edge gets its own key (HKDF over the master key, a label and the Edge id), so a cookie
+/// one Edge issued, or the key a compromised Edge holds, is useless on the others.
+fn edge_cookie_key(master: &Key, proxy_id: Id) -> Key {
+    let mut input = Vec::with_capacity(master.master().len() + 32);
+    input.extend_from_slice(master.master());
+    input.extend_from_slice(b"\0xguard-edge-cookie-key-v1\0");
+    input.extend_from_slice(&proxy_id.to_be_bytes());
+    Key::derive_from(&input)
+}
 
 #[cfg(test)]
 #[derive(Clone, Default)]
@@ -141,7 +156,7 @@ impl ProxyManagerTestSupport {
 ///
 /// Populated by each `ProxyHandler` when it establishes a stream; used by the manager
 /// to push messages to a specific proxy.
-pub(crate) type HandlerTxMap = Arc<RwLock<HashMap<i64, UnboundedSender<CoreResponse>>>>;
+pub(crate) type HandlerTxMap = Arc<RwLock<HashMap<i64, EdgeResponseTx>>>;
 
 /// Coordinates communication between the Core and multiple proxy instances.
 ///
@@ -207,8 +222,9 @@ impl ProxyManager {
         remote_mfa_responses: RemoteAuthWaiters,
         handler_tx_map: HandlerTxMap,
         shutdown_rx: Arc<Mutex<oneshot::Receiver<bool>>>,
-        proxy_cookie_key: Key,
+        proxy_cookie_key: &Key,
     ) -> Result<ProxyHandler, ProxyError> {
+        let proxy_cookie_key = edge_cookie_key(proxy_cookie_key, proxy.id);
         #[cfg(test)]
         if let Some(test_support) = self.test_support.clone() {
             use reqwest::Url;
@@ -278,7 +294,7 @@ impl ProxyManager {
                     Arc::clone(&remote_mfa_responses),
                     Arc::clone(&handler_tx_map),
                     Arc::new(Mutex::new(shutdown_rx)),
-                    self.proxy_cookie_key.clone(),
+                    &self.proxy_cookie_key,
                 )
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -335,7 +351,7 @@ impl ProxyManager {
                                     Arc::clone(&remote_mfa_responses),
                                     Arc::clone(&handler_tx_map),
                                     Arc::new(Mutex::new(shutdown_rx)),
-                                    self.proxy_cookie_key.clone(),
+                                    &self.proxy_cookie_key,
                                 ) {
                                     Ok(proxy) => {
                                         debug!("Spawning proxy task for proxy {}", proxy.url);
@@ -494,5 +510,21 @@ impl ProxyTxSet {
     ) -> Self {
         self.connection_events = connection_events;
         self
+    }
+}
+
+#[cfg(test)]
+mod cookie_key_tests {
+    use super::*;
+
+    #[test]
+    fn every_edge_gets_its_own_cookie_key() {
+        let master = Key::derive_from(&[7_u8; 64]);
+        let first = edge_cookie_key(&master, 1);
+        let second = edge_cookie_key(&master, 2);
+        assert_ne!(first.master(), second.master());
+        assert_ne!(first.master(), master.master());
+        // Stable across restarts: the same Edge always gets the same key.
+        assert_eq!(first.master(), edge_cookie_key(&master, 1).master());
     }
 }

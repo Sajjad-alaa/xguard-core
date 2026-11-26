@@ -17,6 +17,7 @@ import { Icon } from '../../../../shared/xguard-ui/components/Icon';
 import { SizedBox } from '../../../../shared/xguard-ui/components/SizedBox/SizedBox';
 import { Snackbar } from '../../../../shared/xguard-ui/providers/snackbar/snackbar';
 import { ThemeSpacing } from '../../../../shared/xguard-ui/types';
+import { createAdminErrorMessage, useSetupCodeStore } from '../../setupCode';
 import { SetupPageStep } from '../types';
 import { useSetupWizardStore } from '../useSetupWizardStore';
 
@@ -130,7 +131,7 @@ export const SetupAdminUserStep = () => {
       setActiveStep(SetupPageStep.GeneralConfig);
     },
     onError: (error) => {
-      Snackbar.error(m.initial_setup_admin_user_error_create_failed());
+      Snackbar.error(createAdminErrorMessage(error));
       console.error('Failed to create admin user:', error);
     },
   });
@@ -156,6 +157,7 @@ export const SetupAdminUserStep = () => {
         username: value.username,
         email: value.email,
         password: value.password,
+        setup_code: useSetupCodeStore.getState().code,
       });
     },
   });

@@ -25,11 +25,17 @@ use xguard_common::{
         },
     },
 };
-use xguard_setup::{migration::build_migration_webapp, setup_server::build_setup_webapp};
+use xguard_setup::{
+    migration::build_migration_webapp,
+    setup_server::build_setup_webapp,
+    setup_token::{SETUP_TOKEN_HEADER, SetupToken},
+};
 
 pub(crate) const SESSION_COOKIE_NAME: &str = "xguard_session";
 pub(crate) const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 pub(crate) const TEST_USER_AGENT: HeaderValue = HeaderValue::from_static("test/0.0");
+/// The setup code the test setup server expects; [`TestClient`] sends it on every request.
+pub(crate) const TEST_SETUP_TOKEN: &str = "TEST-SETUP-CODE-0000-0000";
 pub(crate) const TEST_SECRET_KEY: &str =
     "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
@@ -55,6 +61,10 @@ impl TestClient {
         let jar = Arc::new(Jar::default());
         let mut headers = HeaderMap::new();
         headers.insert(USER_AGENT, TEST_USER_AGENT);
+        headers.insert(
+            SETUP_TOKEN_HEADER,
+            HeaderValue::from_static(TEST_SETUP_TOKEN),
+        );
         let client = Client::builder()
             .default_headers(headers)
             .cookie_provider(jar.clone())
@@ -86,6 +96,10 @@ impl TestClient {
     }
 }
 
+pub(crate) fn test_setup_token() -> SetupToken {
+    SetupToken::configured(TEST_SETUP_TOKEN).expect("valid test setup code")
+}
+
 pub async fn make_setup_test_client(pool: PgPool) -> (TestClient, oneshot::Receiver<()>) {
     let mut config = XGuardConfig::new_test_config();
     config.cookie_insecure = None;
@@ -96,6 +110,7 @@ pub async fn make_setup_test_client(pool: PgPool) -> (TestClient, oneshot::Recei
         pool,
         Version::parse(VERSION).expect("Invalid version"),
         setup_shutdown_tx,
+        test_setup_token(),
     );
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
     let listener = TcpListener::bind(addr)
