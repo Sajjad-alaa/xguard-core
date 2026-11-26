@@ -8,7 +8,7 @@
 use std::{
     collections::{HashMap, HashSet},
     net::IpAddr,
-    sync::{LazyLock, Mutex},
+    sync::{Arc, LazyLock, Mutex},
     time::{Duration, Instant},
 };
 
@@ -117,6 +117,7 @@ fn poll_allowed(token_hash: &str) -> bool {
 pub struct MfaEngine {
     pool: PgPool,
     channels: EventChannels,
+    geoip: Arc<crate::posture::geoip::GeoIpService>,
 }
 
 pub(crate) fn filter_supported_mfa_methods(
@@ -178,11 +179,19 @@ impl MfaEngine {
         Self {
             pool,
             channels: EventChannels::new(gateway_tx, bidi_event_tx),
+            geoip: Arc::new(crate::posture::geoip::GeoIpService::empty()),
         }
     }
 
-    /// Create and persist the initial MFA session and attempt, carrying optional posture facts
-    /// to commit only once authentication succeeds.
+    /// Attaches a shared [`GeoIpService`](crate::posture::geoip::GeoIpService) to the MFA engine.
+    #[must_use]
+    pub fn with_geoip(mut self, geoip: Arc<crate::posture::geoip::GeoIpService>) -> Self {
+        self.geoip = geoip;
+        self
+    }
+
+    /// Create and persist the initial MFA session and attempt, carrying optional posture facts to
+    /// commit only once authentication succeeds.
     #[allow(clippy::too_many_arguments)]
     async fn start_session_with_posture(
         &self,
@@ -450,19 +459,23 @@ impl MfaEngine {
         let device_configured = Device::find_by_id(&mut *transaction, ctx.device.id)
             .await
             .map_err(|err| {
-                error!("Failed to reload device {} on MFA completion: {err}", ctx.device);
+                error!(
+                    "Failed to reload device {} on MFA completion: {err}",
+                    ctx.device
+                );
                 FinishCoreError::Internal
             })?
             .is_some_and(|device| device.configured);
-        let hwkey = xguard_common::db::models::device_hardware_key::DeviceHardwareKey::find_by_device(
-            &mut *transaction,
-            ctx.device.id,
-        )
-        .await
-        .map_err(|err| {
-            error!("Failed to load hardware key for {}: {err}", ctx.device);
-            FinishCoreError::Internal
-        })?;
+        let hwkey =
+            xguard_common::db::models::device_hardware_key::DeviceHardwareKey::find_by_device(
+                &mut *transaction,
+                ctx.device.id,
+            )
+            .await
+            .map_err(|err| {
+                error!("Failed to load hardware key for {}: {err}", ctx.device);
+                FinishCoreError::Internal
+            })?;
         if !device_configured || hwkey.as_ref().is_some_and(|key| !key.is_active()) {
             warn!(
                 "Refusing MFA completion for unconfigured or revoked device {} in {}",
@@ -486,15 +499,19 @@ impl MfaEngine {
         };
 
         // Authorization point: evaluate/commit any deferred MFA-start posture facts or verify the
-        // stored posture snapshot against the location's current policies.
+        // stored posture snapshot against the location's current policies. Always evaluate Geo-IP
+        // against the desktop client's MFA-start IP stamped inside `posture_facts` (never the
+        // mobile approver's IP).
         let (posture_result, posture_facts, emit_passed) =
             if let Some(facts_json) = &snapshot.posture_facts {
-                match crate::posture::commit_and_check_facts(
+                match crate::posture::commit_and_check_facts_with_geoip(
                     &mut *transaction,
                     ctx.location.id,
                     ctx.device.id,
                     facts_json,
                     session.created_at,
+                    None,
+                    Some(&self.geoip),
                 )
                 .await
                 .map_err(|err| {
@@ -505,10 +522,12 @@ impl MfaEngine {
                     None => (crate::posture::PostureResult::Pass, None, false),
                 }
             } else {
-                let result = crate::posture::check_stored_snapshot(
+                let result = crate::posture::check_stored_snapshot_with_geoip(
                     &mut *transaction,
                     ctx.location.id,
                     ctx.device.id,
+                    None,
+                    Some(&self.geoip),
                 )
                 .await
                 .map_err(|err| {
@@ -517,10 +536,18 @@ impl MfaEngine {
                 })?;
                 (result, None, false)
             };
+        let mut posture_event_context = context.clone();
+        if let Some(desktop_ip) = posture_facts
+            .as_ref()
+            .and_then(|f| f.client_ip.as_deref())
+            .and_then(|s| s.parse::<IpAddr>().ok())
+        {
+            posture_event_context.ip = Some(desktop_ip);
+        }
         let hwkey_fp = hwkey.filter(|k| k.is_active()).map(|k| k.fingerprint);
         let posture_event = match posture_result {
             crate::posture::PostureResult::Pass => emit_passed.then(|| BidiStreamEvent {
-                context: context.clone(),
+                context: posture_event_context.clone(),
                 event: BidiStreamEventType::DesktopClientMfa(Box::new(
                     DesktopClientMfaEvent::PostureCheckPassed {
                         device: ctx.device.clone(),
@@ -596,7 +623,7 @@ impl MfaEngine {
                 };
 
                 events.push(BidiStreamEvent {
-                    context: context.clone(),
+                    context: posture_event_context,
                     event: BidiStreamEventType::DesktopClientMfa(Box::new(
                         DesktopClientMfaEvent::PostureCheckFailed {
                             device: ctx.device.clone(),

@@ -41,13 +41,20 @@ export const client = axios.create({
   },
 });
 
+const isBinaryPayload = (value: unknown): boolean =>
+  (typeof Blob !== 'undefined' && value instanceof Blob) ||
+  (typeof ArrayBuffer !== 'undefined' && value instanceof ArrayBuffer) ||
+  ArrayBuffer.isView(value) ||
+  (typeof FormData !== 'undefined' && value instanceof FormData);
+
 client.interceptors.request.use((config) => {
   if (
     config.method &&
     TRIM_METHODS.includes(config.method.toLowerCase()) &&
     config.data !== null &&
     config.data !== undefined &&
-    typeof config.data === 'object'
+    typeof config.data === 'object' &&
+    !isBinaryPayload(config.data)
   ) {
     config.data = trimStrings(config.data);
   }

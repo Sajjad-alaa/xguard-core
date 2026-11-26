@@ -6,7 +6,11 @@
 //! the policies). Sessions that no longer comply, or whose device never reported posture, are
 //! disconnected.
 
-use std::{collections::BTreeSet, sync::OnceLock};
+use std::{
+    collections::BTreeSet,
+    net::IpAddr,
+    sync::{Arc, OnceLock},
+};
 
 use chrono::Utc;
 use sqlx::PgPool;
@@ -21,7 +25,10 @@ use xguard_common::db::{
     },
 };
 
-use super::{PostureFacts, PostureResult, evaluate_with_hwkey};
+use super::{
+    PostureFacts, PostureResult, continuous::ContinuousPosture, evaluate_with_hwkey,
+    geoip::GeoIpService,
+};
 use crate::{
     events::{BidiRequestContext, BidiStreamEvent, BidiStreamEventType, DesktopClientMfaEvent},
     grpc::GatewayCommand,
@@ -50,15 +57,46 @@ pub async fn run_worker(
     gateway_tx: UnboundedSender<GatewayCommand>,
     bidi_event_tx: UnboundedSender<BidiStreamEvent>,
 ) {
+    run_worker_with_geoip(
+        pool,
+        gateway_tx,
+        bidi_event_tx,
+        Arc::new(GeoIpService::empty()),
+        Arc::new(ContinuousPosture::new()),
+    )
+    .await;
+}
+
+/// Runs the re-evaluation worker using the live [`GeoIpService`] and [`ContinuousPosture`] state.
+pub async fn run_worker_with_geoip(
+    pool: PgPool,
+    gateway_tx: UnboundedSender<GatewayCommand>,
+    bidi_event_tx: UnboundedSender<BidiStreamEvent>,
+    geoip: Arc<GeoIpService>,
+    continuous: Arc<ContinuousPosture>,
+) {
     let (tx, rx) = unbounded_channel();
     if QUEUE.set(tx).is_err() {
         error!("Posture re-evaluation worker started twice");
         return;
     }
-    run(pool, EventChannels::new(gateway_tx, bidi_event_tx), rx).await;
+    run(
+        pool,
+        EventChannels::new(gateway_tx, bidi_event_tx),
+        rx,
+        geoip,
+        continuous,
+    )
+    .await;
 }
 
-async fn run(pool: PgPool, channels: EventChannels, mut rx: UnboundedReceiver<Id>) {
+async fn run(
+    pool: PgPool,
+    channels: EventChannels,
+    mut rx: UnboundedReceiver<Id>,
+    geoip: Arc<GeoIpService>,
+    continuous: Arc<ContinuousPosture>,
+) {
     info!("Posture re-evaluation worker started");
     while let Some(first) = rx.recv().await {
         let mut locations = BTreeSet::from([first]);
@@ -66,7 +104,15 @@ async fn run(pool: PgPool, channels: EventChannels, mut rx: UnboundedReceiver<Id
             locations.insert(location);
         }
         for location_id in locations {
-            match reevaluate_location(&pool, &channels, location_id).await {
+            match reevaluate_location_with_geoip(
+                &pool,
+                &channels,
+                location_id,
+                &geoip,
+                Some(&continuous),
+            )
+            .await
+            {
                 Ok(0) => {}
                 Ok(count) => info!(
                     "Disconnected {count} device(s) from location {location_id} after a posture \
@@ -86,6 +132,18 @@ pub async fn reevaluate_location(
     channels: &EventChannels,
     location_id: Id,
 ) -> sqlx::Result<usize> {
+    reevaluate_location_with_geoip(pool, channels, location_id, &GeoIpService::empty(), None).await
+}
+
+/// Like [`reevaluate_location`], using the current [`GeoIpService`] and `last_ip` from
+/// [`ContinuousPosture`] when available.
+pub async fn reevaluate_location_with_geoip(
+    pool: &PgPool,
+    channels: &EventChannels,
+    location_id: Id,
+    geoip: &GeoIpService,
+    continuous: Option<&ContinuousPosture>,
+) -> sqlx::Result<usize> {
     let mut conn = pool.acquire().await?;
     let Some(location) = WireguardNetwork::find_by_id(&mut *conn, location_id).await? else {
         return Ok(0);
@@ -99,28 +157,60 @@ pub async fn reevaluate_location(
     let hwkeys = DeviceHardwareKey::find_by_devices(&mut *conn, &device_ids).await?;
     let today = Utc::now().date_naive();
 
-    type FailingEntry = (Id, Option<PostureFacts>, Vec<String>, Option<String>);
+    type FailingEntry = (
+        Id,
+        Option<PostureFacts>,
+        Vec<String>,
+        Option<String>,
+        Option<IpAddr>,
+    );
     let mut failing: Vec<FailingEntry> = Vec::new();
+    let mut refreshed_passing: Vec<(Id, serde_json::Value)> = Vec::new();
     for session in sessions {
         if failing
             .iter()
-            .any(|(device, _, _, _)| *device == session.device_id)
+            .any(|(device, _, _, _, _)| *device == session.device_id)
         {
             continue;
         }
-        let facts = session.facts.as_ref().and_then(PostureFacts::from_json);
-        let hwkey = hwkeys.get(&session.device_id);
-        if let PostureResult::Fail(failures) =
-            evaluate_with_hwkey(&policies, facts.as_ref(), hwkey, today)
-        {
-            let fp = hwkey.filter(|k| k.is_active()).map(|k| k.fingerprint.clone());
-            failing.push((session.device_id, facts, failures, fp));
+        let orig_facts = session.facts.as_ref().and_then(PostureFacts::from_json);
+        let effective_ip = continuous
+            .and_then(|c| c.last_ip(session.device_id, location_id))
+            .or_else(|| {
+                orig_facts
+                    .as_ref()
+                    .and_then(|f| f.client_ip.as_deref())
+                    .and_then(|s| s.parse::<IpAddr>().ok())
+            });
+        let mut facts = orig_facts.clone();
+        if let (Some(f), Some(ip)) = (&mut facts, effective_ip) {
+            f.stamp_geoip(Some(ip), geoip);
         }
+        let hwkey = hwkeys.get(&session.device_id);
+        match evaluate_with_hwkey(&policies, facts.as_ref(), hwkey, today) {
+            PostureResult::Fail(failures) => {
+                let fp = hwkey
+                    .filter(|k| k.is_active())
+                    .map(|k| k.fingerprint.clone());
+                failing.push((session.device_id, facts, failures, fp, effective_ip));
+            }
+            PostureResult::Pass => {
+                if let (Some(orig), Some(updated)) = (&orig_facts, &facts)
+                    && orig != updated
+                {
+                    refreshed_passing.push((session.device_id, updated.to_json()));
+                }
+            }
+        }
+    }
+    for (device_id, facts_json) in refreshed_passing {
+        PostureSnapshot::set_facts_and_result(&mut *conn, device_id, &facts_json, true, &[])
+            .await?;
     }
     drop(conn);
 
     let mut disconnected = 0;
-    for (device_id, facts, failures, hardware_key_fingerprint) in failing {
+    for (device_id, facts, failures, hardware_key_fingerprint, effective_ip) in failing {
         let mut transaction = pool.begin().await?;
         let Some(device) = Device::find_by_id(&mut *transaction, device_id).await? else {
             continue;
@@ -128,8 +218,15 @@ pub async fn reevaluate_location(
         let Some(user) = User::find_by_id(&mut *transaction, device.user_id).await? else {
             continue;
         };
-        if facts.is_some() {
-            PostureSnapshot::set_result(&mut *transaction, device_id, false, &failures).await?;
+        if let Some(ref f) = facts {
+            PostureSnapshot::set_facts_and_result(
+                &mut *transaction,
+                device_id,
+                &f.to_json(),
+                false,
+                &failures,
+            )
+            .await?;
         }
         let active = VpnClientSession::get_all_active_device_sessions_in_location(
             &mut *transaction,
@@ -173,7 +270,7 @@ pub async fn reevaluate_location(
             timestamp: Utc::now().naive_utc(),
             user_id: user.id,
             username: user.username.clone(),
-            ip: None,
+            ip: effective_ip,
             device_name: format!("{device}"),
         };
         if let Err(err) = channels.emit_event(BidiStreamEvent {

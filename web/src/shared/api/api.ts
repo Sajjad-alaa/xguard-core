@@ -24,6 +24,8 @@ import type {
   AddWebhookRequest,
   AdminChangeUserPasswordRequest,
   ApiDevicePosture,
+  ApiGeoIpLookup,
+  ApiGeoIpStatus,
   ApiToken,
   ApplicationInfo,
   AssignStaticIpsRequest,
@@ -326,6 +328,24 @@ const api = {
       client.post<DeviceHardwareKeyView>(`/device/${deviceId}/hardware-key/revoke`),
     getUserSnapshots: (username: string) =>
       client.get<DevicePostureSnapshot[]>(`/user/${username}/device-posture`),
+    getGeoIpStatus: () => client.get<ApiGeoIpStatus>('/device-posture/geoip/status'),
+    uploadGeoIpDatabase: (
+      data: ArrayBuffer | Uint8Array | Blob | File,
+      filename?: string,
+    ) =>
+      client.put<ApiGeoIpStatus>('/device-posture/geoip/database', data, {
+        headers: {
+          'Content-Type': 'application/octet-stream',
+          ...(filename ? { 'X-GeoIP-Filename': filename } : {}),
+        },
+        transformRequest: [(payload) => payload],
+      }),
+    deleteGeoIpDatabase: () =>
+      client.delete<ApiGeoIpStatus>('/device-posture/geoip/database'),
+    lookupGeoIp: (ip: string) =>
+      client.get<ApiGeoIpLookup>('/device-posture/geoip/lookup', {
+        params: { ip },
+      }),
   },
   firewall: {
     getRules: () => client.get<FirewallRule[]>('/firewall/rule'),

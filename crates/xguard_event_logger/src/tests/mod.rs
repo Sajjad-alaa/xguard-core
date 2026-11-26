@@ -296,6 +296,11 @@ fn sample_posture() -> xguard_core::posture::policy::ApiDevicePosture {
         scan_interval: 5,
         grace_reports: 2,
         action: xguard_common::db::models::device_posture::PostureAction::Disconnect,
+        geo_allowed_countries: Vec::new(),
+        geo_blocked_countries: Vec::new(),
+        geo_allowed_regions: Vec::new(),
+        geo_blocked_regions: Vec::new(),
+        geo_allow_private_ips: false,
     }
 }
 

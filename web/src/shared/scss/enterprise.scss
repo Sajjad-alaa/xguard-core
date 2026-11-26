@@ -1,0 +1,218 @@
+/* Enterprise design tokens, elevation, surfaces, focus rings, and UI refinements.
+ * Layered after xguard-ui/scss/index.scss in src/main.tsx without modifying the submodule.
+ */
+
+:root {
+  --border-radius-sm: var(--radius-sm);
+  --border-radius-md: var(--radius-md);
+  --border-radius-lg: var(--radius-lg);
+  --font-size-xs: 12px;
+  --font-size-sm: 14px;
+  --spacing-xxs: 2px;
+  --min-width: 320px;
+
+  --t-label-sm: normal 600 11px / 16px var(--font-family-body);
+  --t-body-sm: var(--t-body-sm-400);
+  --t-body-md: var(--t-body-sm-400);
+  --t-body-md-400: var(--t-body-sm-400);
+  --t-body-md-500: var(--t-body-sm-500);
+  --t-body-lg-400: var(--t-body-primary-400);
+  --t-body-lg-500: var(--t-body-primary-500);
+}
+
+:root[data-theme='light'] {
+  --bg-primary: var(--c-white);
+  --bg-secondary: var(--c-neutral-50);
+  --bg-surface-primary: var(--c-white);
+  --bg-surface-secondary: var(--c-neutral-50);
+  --bg-surface-tertiary: var(--c-neutral-100);
+  --bg-topbar: rgb(255 255 255 / 86%);
+
+  --border-primary: var(--c-neutral-200);
+  --border-subtle: rgb(223 227 233 / 85%);
+  --border-hover: var(--c-neutral-300);
+
+  --fg-primary: var(--c-neutral-1400);
+  --fg-secondary: var(--c-neutral-700);
+  --fg-warning: var(--c-orange-600);
+
+  --shadow-xs: 0 1px 2px 0 rgb(20 21 23 / 4%);
+  --shadow-sm: 0 2px 6px -1px rgb(20 21 23 / 6%), 0 1px 2px -1px rgb(20 21 23 / 4%);
+  --shadow-md: 0 10px 24px -6px rgb(20 21 23 / 10%), 0 2px 6px -1px rgb(20 21 23 / 5%);
+  --shadow-drawer: -8px 0 32px rgb(20 21 23 / 14%);
+}
+
+:root[data-theme='dark'] {
+  --bg-primary: var(--c-neutral-1400);
+  --bg-secondary: var(--c-neutral-1300);
+  --bg-surface-primary: var(--c-neutral-1300);
+  --bg-surface-secondary: var(--c-neutral-1200);
+  --bg-surface-tertiary: var(--c-neutral-1100);
+  --bg-topbar: rgb(20 21 23 / 84%);
+
+  --border-primary: var(--c-neutral-900);
+  --border-subtle: rgb(61 67 75 / 72%);
+  --border-hover: var(--c-neutral-700);
+
+  --fg-primary: var(--c-white);
+  --fg-secondary: var(--c-neutral-400);
+  --fg-warning: var(--c-orange-400);
+
+  --shadow-xs: 0 1px 2px 0 rgb(0 0 0 / 28%);
+  --shadow-sm: 0 4px 12px -2px rgb(0 0 0 / 36%);
+  --shadow-md: 0 14px 30px -6px rgb(0 0 0 / 48%);
+  --shadow-drawer: -12px 0 36px rgb(0 0 0 / 55%);
+}
+
+/* Crisp accessible keyboard focus indicators */
+a:focus-visible,
+button:focus-visible,
+[role='button']:focus-visible,
+summary:focus-visible,
+input:focus-visible,
+textarea:focus-visible,
+select:focus-visible {
+  outline: 2px solid var(--border-action);
+  outline-offset: 2px;
+}
+
+.field-box input:focus-visible,
+.field-box textarea:focus-visible {
+  outline: none;
+}
+
+/* Sticky translucent enterprise topbar */
+.page-top-bar {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background-color: var(--bg-topbar);
+  backdrop-filter: blur(10px);
+  border-bottom: var(--border-1) solid var(--border-subtle);
+}
+
+/* Refined sidebar navigation grouping and active indicator */
+.navigation {
+  background-color: var(--bg-surface-primary);
+  border-right: var(--border-1) solid var(--border-subtle);
+
+  .nav-group {
+    & > .track {
+      padding: var(--spacing-xs) 0;
+
+      p {
+        font: var(--t-label-sm);
+        color: var(--fg-secondary);
+        letter-spacing: 0.05em;
+        text-transform: uppercase;
+      }
+    }
+
+    .nav-item {
+      background-color: transparent;
+      position: relative;
+
+      &[data-status='active'] {
+        background-color: var(--bg-action-muted);
+        color: var(--fg-action);
+        font-weight: 500;
+        box-shadow: inset 3px 0 0 var(--fg-action);
+      }
+    }
+  }
+}
+
+/* Surface elevation & card border refinement */
+.settings-card,
+.edit-page .page-content > .layout-grid > .main-content > .card,
+.location-overview-card,
+.fleet-kpi-strip .kpi-card,
+.device-limits-card {
+  background-color: var(--bg-surface-primary);
+  border-color: var(--border-subtle);
+  box-shadow: var(--shadow-xs);
+}
+
+/* Table contrast & hover refinement */
+.table {
+  .table-header {
+    .cells {
+      background-color: var(--bg-surface-secondary);
+
+      .table-cell {
+        border-color: var(--border-subtle);
+
+        span {
+          color: var(--fg-secondary);
+          letter-spacing: 0.01em;
+        }
+      }
+    }
+  }
+
+  .table-row-container {
+    border-color: var(--border-subtle);
+
+    &:not(.variant-sub-header):hover {
+      --bg-color: var(--bg-grid-hover);
+    }
+  }
+}
+
+/* Badge refinement for crisp legibility across themes */
+.badge {
+  letter-spacing: 0.01em;
+
+  &.variant-outlined {
+    border-color: var(--border-primary);
+    color: var(--fg-secondary);
+  }
+}
+
+/* Modal & slide-over drawer chrome */
+#modals-root > .modal-root {
+  .modal {
+    background-color: var(--bg-surface-primary);
+    border: 1px solid var(--border-subtle);
+    box-shadow: var(--shadow-md);
+
+    & > .modal-header {
+      border-bottom-color: var(--border-subtle);
+    }
+  }
+
+  .drawer-modal {
+    background-color: var(--bg-surface-primary);
+    border-left: 1px solid var(--border-subtle);
+    box-shadow: var(--shadow-drawer);
+
+    & > .modal-header {
+      padding: var(--spacing-lg) var(--spacing-xl);
+      border-bottom: 1px solid var(--border-subtle);
+
+      .title {
+        font: var(--t-body-primary-600);
+        color: var(--fg-primary);
+      }
+    }
+
+    & > .modal-content {
+      .modal-controls {
+        margin-top: auto;
+        padding-top: var(--spacing-xl);
+        border-top: 1px solid var(--border-subtle);
+      }
+    }
+  }
+}
+
+/* Activity log details drawer dark/light contrast polish */
+.log-details-drawer .info > .row > .label {
+  color: var(--fg-secondary);
+}
+
+#modals-root > .modal-root .drawer-modal.ce-group-drawer,
+#modals-root > .modal-root .drawer-modal.ce-openid-drawer,
+#modals-root > .modal-root .drawer-modal.ce-webhook-drawer {
+  --max-width: min(560px, 100dvw);
+}

@@ -252,6 +252,12 @@ export const getDevicePostureSnapshotQueryOptions = (deviceId: number) =>
     select: (resp) => resp.data,
   });
 
+export const getGeoIpStatusQueryOptions = queryOptions({
+  queryFn: () => api.devicePosture.getGeoIpStatus(),
+  queryKey: ['device-posture', 'geoip', 'status'],
+  select: (resp) => resp.data,
+});
+
 export const getFirewallRulesQueryOptions = queryOptions({
   queryFn: api.firewall.getRules,
   queryKey: ['firewall', 'rule'],

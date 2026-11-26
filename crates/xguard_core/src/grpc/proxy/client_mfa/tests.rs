@@ -1979,6 +1979,11 @@ mod posture {
             scan_interval: 5,
             grace_reports: 2,
             action: PostureAction::Disconnect,
+            geo_allowed_countries: Vec::new(),
+            geo_blocked_countries: Vec::new(),
+            geo_allowed_regions: Vec::new(),
+            geo_blocked_regions: Vec::new(),
+            geo_allow_private_ips: false,
         }
         .save(&mut conn)
         .await
@@ -3196,5 +3201,216 @@ mod posture {
             )
             .await
             .unwrap();
+    }
+
+    #[sqlx::test]
+    async fn test_mfa_geo_ip_preserves_desktop_start_ip_on_finish(
+        _: PgPoolOptions,
+        options: PgConnectOptions,
+    ) {
+        use std::net::Ipv4Addr;
+
+        use crate::posture::{
+            continuous::ContinuousPosture,
+            geoip::{
+                GeoIpService,
+                mmdb::test_builder::{MmdbBuilder, geo_record_value},
+            },
+        };
+
+        let pool = setup_pool(options).await;
+        initialize_current_settings(&pool).await.unwrap();
+        let location = create_mfa_location(&pool).await;
+        create_and_assign_mfa_flow(&pool, location.id).await;
+        let mut user = create_user(&pool).await;
+        user.new_totp_secret(&pool).await.unwrap();
+        user.totp_enabled = true;
+        user.save(&pool).await.unwrap();
+        let device = create_device(&pool, user.id).await;
+        attach_device_to_location(&pool, location.id, device.id).await;
+
+        let mut builder = MmdbBuilder::new(4, 24, "GeoLite2-City");
+        builder.insert_v4(
+            Ipv4Addr::new(198, 51, 100, 0),
+            24,
+            geo_record_value(
+                Some("US"),
+                Some("United States"),
+                Some("CA"),
+                Some("California"),
+                Some("San Francisco"),
+            ),
+        );
+        builder.insert_v4(
+            Ipv4Addr::new(203, 0, 113, 0),
+            24,
+            geo_record_value(
+                Some("DE"),
+                Some("Germany"),
+                Some("BE"),
+                Some("Berlin"),
+                Some("Berlin"),
+            ),
+        );
+        let geoip = Arc::new(
+            GeoIpService::from_mmdb_bytes("test-city.mmdb", builder.build(), None).unwrap(),
+        );
+        let continuous = Arc::new(ContinuousPosture::new().with_geoip(geoip));
+
+        let mut conn = pool.acquire().await.unwrap();
+        let mut posture_policy = DevicePosture {
+            id: NoId,
+            name: "US Only".into(),
+            description: None,
+            min_desktop_client_version: None,
+            min_mobile_client_version: None,
+            allow_prerelease_client: false,
+            forbidden_processes: Vec::new(),
+            trusted_root_sha256: Vec::new(),
+            scan_interval: 5,
+            grace_reports: 2,
+            action: PostureAction::Disconnect,
+            geo_allowed_countries: vec!["US".into()],
+            geo_blocked_countries: Vec::new(),
+            geo_allowed_regions: Vec::new(),
+            geo_blocked_regions: Vec::new(),
+            geo_allow_private_ips: false,
+        }
+        .save(&mut conn)
+        .await
+        .unwrap();
+        LocationPostures::set(&mut conn, location.id, &[posture_policy.id])
+            .await
+            .unwrap();
+        drop(conn);
+
+        let (base_server, _event_rx, _gateway_rx) = make_server(pool.clone());
+        let server = base_server.with_continuous_posture(continuous);
+
+        let info_for = |ip: &str| {
+            Some(DeviceInfo {
+                ip_address: ip.to_owned(),
+                user_agent: Some("xguard-client/2.4.0".to_owned()),
+                ..Default::default()
+            })
+        };
+
+        // Desktop in blocked country (DE) is rejected at MFA start before any code check.
+        let blocked_start = server
+            .legacy_mfa_start(
+                ClientMfaStartRequest {
+                    location_id: location.id,
+                    pubkey: device.wireguard_pubkey.clone(),
+                    method: MfaMethod::Totp as i32,
+                    posture: Some(facts(true)),
+                    hardware_signature: None,
+                },
+                info_for("203.0.113.10"),
+            )
+            .await
+            .expect_err("DE desktop IP must fail fast at MFA start");
+        let MfaStartRejection::Status(err) = blocked_start;
+        rejected(&err, "country DE is not in the allowed countries list");
+
+        // Desktop in allowed country (US) starts MFA.
+        let started = server
+            .legacy_mfa_start(
+                ClientMfaStartRequest {
+                    location_id: location.id,
+                    pubkey: device.wireguard_pubkey.clone(),
+                    method: MfaMethod::Totp as i32,
+                    posture: Some(facts(true)),
+                    hardware_signature: None,
+                },
+                info_for("198.51.100.10"),
+            )
+            .await
+            .expect("US desktop IP should start MFA");
+
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let code = totp_custom::<Sha1>(
+            TOTP_CODE_VALIDITY_PERIOD,
+            TOTP_CODE_DIGITS,
+            user.totp_secret.as_ref().unwrap(),
+            now,
+        );
+
+        // Even when finish arrives from another (DE) IP, MFA completion evaluates desktop start IP!
+        server
+            .legacy_mfa_finish(
+                ClientMfaFinishRequest {
+                    token: started.token,
+                    code: Some(code),
+                    auth_pub_key: None,
+                },
+                info_for("203.0.113.10"),
+            )
+            .await
+            .expect("finish must evaluate stamped desktop IP (US), not finish caller IP (DE)");
+
+        let snapshot = PostureSnapshot::find(&pool, device.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(snapshot.compliant);
+        assert_eq!(snapshot.facts["client_ip"], "198.51.100.10");
+        assert_eq!(snapshot.facts["geo_ip"]["country_code"], "US");
+        assert_eq!(snapshot.facts["geo_ip"]["region_code"], "US-CA");
+
+        // Separate user/device avoids TOTP replay rejection across same-second completions:
+        // tighten policy to require US-NY while desktop in US-CA starts MFA.
+        let mut user2 = create_user(&pool).await;
+        user2.new_totp_secret(&pool).await.unwrap();
+        user2.totp_enabled = true;
+        user2.save(&pool).await.unwrap();
+        let device2 = create_device(&pool, user2.id).await;
+        attach_device_to_location(&pool, location.id, device2.id).await;
+
+        let second_start = server
+            .legacy_mfa_start(
+                ClientMfaStartRequest {
+                    location_id: location.id,
+                    pubkey: device2.wireguard_pubkey.clone(),
+                    method: MfaMethod::Totp as i32,
+                    posture: Some(facts(true)),
+                    hardware_signature: None,
+                },
+                info_for("198.51.100.10"),
+            )
+            .await
+            .expect("second start in US-CA");
+
+        posture_policy.geo_allowed_regions = vec!["US-NY".into()];
+        let mut conn = pool.acquire().await.unwrap();
+        posture_policy.update(&mut conn).await.unwrap();
+        drop(conn);
+
+        let now2 = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let code2 = totp_custom::<Sha1>(
+            TOTP_CODE_VALIDITY_PERIOD,
+            TOTP_CODE_DIGITS,
+            user2.totp_secret.as_ref().unwrap(),
+            now2,
+        );
+        let Err(status) = server
+            .legacy_mfa_finish(
+                ClientMfaFinishRequest {
+                    token: second_start.token,
+                    code: Some(code2),
+                    auth_pub_key: None,
+                },
+                info_for("198.51.100.10"),
+            )
+            .await
+        else {
+            panic!("tightened US-NY policy must reject desktop in US-CA at finish");
+        };
+        rejected(&status, "region US-CA is not in the allowed regions list");
     }
 }

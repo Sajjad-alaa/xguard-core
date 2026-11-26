@@ -12,12 +12,14 @@
 //!   matches have their own code ([`reason::FORBIDDEN_PROCESS`]) so enforcement can treat them
 //!   more strictly; they are listed first and are never cut off by the failure limit.
 
+use std::net::IpAddr;
+
 use chrono::NaiveDate;
 use xguard_common::db::models::{
     device_hardware_key::{DeviceHardwareKey, HardwareKeyAttestationStatus},
     device_posture::{
-        CustomCheckCondition, CustomCheckExpect, DevicePostureOsRule, DevicePostureWithRules,
-        EdrMatchMode, GroupLogic, OsType,
+        CustomCheckCondition, CustomCheckExpect, DevicePosture, DevicePostureOsRule,
+        DevicePostureWithRules, EdrMatchMode, GroupLogic, OsType,
     },
 };
 
@@ -44,10 +46,14 @@ pub mod reason {
     pub const IP_FORWARDING: &str = "ip_forwarding";
     /// Required hardware-backed device key missing, too weak, or not attested as required.
     pub const HARDWARE_KEY: &str = "hardware_key";
+    /// Geo-IP country/region or private-IP restriction failed or could not be resolved.
+    pub const GEO_LOCATION: &str = "geo_location";
     /// Any other failed check.
     pub const POSTURE_CHECK: &str = "posture_check";
 }
 
+/// Prefix of every Geo-IP posture failure; [`failure_reason_code`] relies on it.
+const GEO_LOCATION_PREFIX: &str = "device location ";
 /// Prefix of every forbidden-process failure; [`failure_reason_code`] relies on it.
 pub const FORBIDDEN_PROCESS_PREFIX: &str = "forbidden process running: ";
 const CLIENT_MODIFIED_MESSAGE: &str =
@@ -78,6 +84,8 @@ pub fn failure_reason_code(failure: &str) -> &'static str {
         || failure.starts_with(HARDWARE_KEY_ATTESTATION_PREFIX)
     {
         reason::HARDWARE_KEY
+    } else if failure.starts_with(GEO_LOCATION_PREFIX) {
+        reason::GEO_LOCATION
     } else {
         reason::POSTURE_CHECK
     }
@@ -279,6 +287,8 @@ fn evaluate_policy(
         );
     }
 
+    evaluate_geoip(posture, facts, failures);
+
     if policy.os_rules.is_empty() {
         return;
     }
@@ -300,6 +310,112 @@ fn evaluate_policy(
     );
     evaluate_windows_av(rule, facts, failures);
     evaluate_custom_checks(rule, facts, failures);
+}
+
+fn evaluate_geoip<I>(posture: &DevicePosture<I>, facts: &PostureFacts, failures: &mut Vec<String>) {
+    if !posture.has_geo_constraints() {
+        return;
+    }
+    let valid_ip = facts
+        .client_ip
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<IpAddr>().ok());
+    if valid_ip.is_none() {
+        failures.push(format!(
+            "{GEO_LOCATION_PREFIX}could not be verified: client IP address is missing or invalid"
+        ));
+        return;
+    }
+
+    let Some(geo) = facts.geo_ip.as_ref() else {
+        failures.push(format!(
+            "{GEO_LOCATION_PREFIX}could not be verified: Geo-IP database did not resolve this IP"
+        ));
+        return;
+    };
+
+    if geo.is_private {
+        if !posture.geo_allow_private_ips {
+            failures.push(format!(
+                "{GEO_LOCATION_PREFIX}is not allowed: private IP addresses are not permitted by policy"
+            ));
+        }
+        return;
+    }
+
+    let Some(country) = geo
+        .country_code
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_uppercase)
+    else {
+        failures.push(format!(
+            "{GEO_LOCATION_PREFIX}could not be verified: country could not be determined from IP"
+        ));
+        return;
+    };
+
+    if posture
+        .geo_blocked_countries
+        .iter()
+        .any(|c| c.eq_ignore_ascii_case(&country))
+    {
+        failures.push(format!(
+            "{GEO_LOCATION_PREFIX}is blocked: country {country} is not allowed"
+        ));
+    }
+    if !posture.geo_allowed_countries.is_empty()
+        && !posture
+            .geo_allowed_countries
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case(&country))
+    {
+        failures.push(format!(
+            "{GEO_LOCATION_PREFIX}is not allowed: country {country} is not in the allowed countries list"
+        ));
+    }
+
+    let has_region_rules =
+        !posture.geo_allowed_regions.is_empty() || !posture.geo_blocked_regions.is_empty();
+    if !has_region_rules {
+        return;
+    }
+
+    let Some(region) = geo
+        .region_code
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_uppercase)
+    else {
+        failures.push(format!(
+            "{GEO_LOCATION_PREFIX}could not be verified: region/subdivision could not be determined (upload a City/subdivision Geo-IP database)"
+        ));
+        return;
+    };
+
+    if posture
+        .geo_blocked_regions
+        .iter()
+        .any(|r| r.eq_ignore_ascii_case(&region))
+    {
+        failures.push(format!(
+            "{GEO_LOCATION_PREFIX}is blocked: region {region} is not allowed"
+        ));
+    }
+    if !posture.geo_allowed_regions.is_empty()
+        && !posture
+            .geo_allowed_regions
+            .iter()
+            .any(|r| r.eq_ignore_ascii_case(&region))
+    {
+        failures.push(format!(
+            "{GEO_LOCATION_PREFIX}is not allowed: region {region} is not in the allowed regions list"
+        ));
+    }
 }
 
 /// The forbidden-process watchlist of one policy (desktop systems).

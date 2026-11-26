@@ -124,6 +124,21 @@ pub struct DevicePosture<I = NoId> {
     /// Continuous posture: what happens when a connected device stops complying.
     #[serde(default)]
     pub action: PostureAction,
+    /// Allowed ISO 3166-1 alpha-2 country codes (uppercase).
+    #[serde(default)]
+    pub geo_allowed_countries: Vec<String>,
+    /// Blocked ISO 3166-1 alpha-2 country codes (uppercase).
+    #[serde(default)]
+    pub geo_blocked_countries: Vec<String>,
+    /// Allowed ISO 3166-2 region codes (`<CC>-<SUB>`, uppercase).
+    #[serde(default)]
+    pub geo_allowed_regions: Vec<String>,
+    /// Blocked ISO 3166-2 region codes (`<CC>-<SUB>`, uppercase).
+    #[serde(default)]
+    pub geo_blocked_regions: Vec<String>,
+    /// Whether private, loopback, link-local, CGNAT, and ULA IPs bypass Geo-IP checks.
+    #[serde(default)]
+    pub geo_allow_private_ips: bool,
 }
 
 /// How `required_edr_agents` is evaluated on desktop systems.
@@ -449,7 +464,17 @@ macro_rules! posture_columns {
             $prefix,
             "grace_reports, ",
             $prefix,
-            "action"
+            "action, ",
+            $prefix,
+            "geo_allowed_countries, ",
+            $prefix,
+            "geo_blocked_countries, ",
+            $prefix,
+            "geo_allowed_regions, ",
+            $prefix,
+            "geo_blocked_regions, ",
+            $prefix,
+            "geo_allow_private_ips"
         )
     };
 }
@@ -709,7 +734,9 @@ impl DevicePosture<Id> {
              min_desktop_client_version = $4, min_mobile_client_version = $5, \
              allow_prerelease_client = $6, forbidden_processes = $7, \
              trusted_root_sha256 = $8, scan_interval = $9, grace_reports = $10, \
-             action = $11 WHERE id = $1",
+             action = $11, geo_allowed_countries = $12, geo_blocked_countries = $13, \
+             geo_allowed_regions = $14, geo_blocked_regions = $15, \
+             geo_allow_private_ips = $16 WHERE id = $1",
         )
         .bind(self.id)
         .bind(&self.name)
@@ -722,6 +749,11 @@ impl DevicePosture<Id> {
         .bind(self.scan_interval)
         .bind(self.grace_reports)
         .bind(self.action)
+        .bind(&self.geo_allowed_countries)
+        .bind(&self.geo_blocked_countries)
+        .bind(&self.geo_allowed_regions)
+        .bind(&self.geo_blocked_regions)
+        .bind(self.geo_allow_private_ips)
         .execute(conn)
         .await?;
         Ok(())
@@ -774,8 +806,10 @@ impl DevicePosture<NoId> {
         let id: Id = query_scalar(
             "INSERT INTO device_posture (name, description, min_desktop_client_version, \
              min_mobile_client_version, allow_prerelease_client, forbidden_processes, \
-             trusted_root_sha256, scan_interval, grace_reports, action) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id",
+             trusted_root_sha256, scan_interval, grace_reports, action, \
+             geo_allowed_countries, geo_blocked_countries, geo_allowed_regions, \
+             geo_blocked_regions, geo_allow_private_ips) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) RETURNING id",
         )
         .bind(&self.name)
         .bind(&self.description)
@@ -787,6 +821,11 @@ impl DevicePosture<NoId> {
         .bind(self.scan_interval)
         .bind(self.grace_reports)
         .bind(self.action)
+        .bind(&self.geo_allowed_countries)
+        .bind(&self.geo_blocked_countries)
+        .bind(&self.geo_allowed_regions)
+        .bind(&self.geo_blocked_regions)
+        .bind(self.geo_allow_private_ips)
         .fetch_one(conn)
         .await?;
         Ok(DevicePosture {
@@ -801,6 +840,11 @@ impl DevicePosture<NoId> {
             scan_interval: self.scan_interval,
             grace_reports: self.grace_reports,
             action: self.action,
+            geo_allowed_countries: self.geo_allowed_countries,
+            geo_blocked_countries: self.geo_blocked_countries,
+            geo_allowed_regions: self.geo_allowed_regions,
+            geo_blocked_regions: self.geo_blocked_regions,
+            geo_allow_private_ips: self.geo_allow_private_ips,
         })
     }
 }
@@ -844,11 +888,21 @@ impl LocationPostures {
         executor: E,
         locations: &[Id],
     ) -> sqlx::Result<Vec<Id>> {
-        query_scalar(
+        let locations = query_scalar(
             "SELECT DISTINCT location_id FROM device_posture_location \
              WHERE location_id = ANY($1) ORDER BY location_id",
         )
         .bind(locations)
+        .fetch_all(executor)
+        .await;
+        locations
+    }
+
+    /// All locations that have at least one posture policy.
+    pub async fn all_with_postures<'e, E: PgExecutor<'e>>(executor: E) -> sqlx::Result<Vec<Id>> {
+        query_scalar(
+            "SELECT DISTINCT location_id FROM device_posture_location ORDER BY location_id",
+        )
         .fetch_all(executor)
         .await
     }
@@ -935,6 +989,27 @@ impl PostureSnapshot {
              WHERE device_id = $1",
         )
         .bind(device_id)
+        .bind(compliant)
+        .bind(failed_checks)
+        .execute(executor)
+        .await?;
+        Ok(())
+    }
+
+    /// Updates both stored `facts` (e.g. refreshed Geo-IP enrichment) and evaluation result.
+    pub async fn set_facts_and_result<'e, E: PgExecutor<'e>>(
+        executor: E,
+        device_id: Id,
+        facts: &serde_json::Value,
+        compliant: bool,
+        failed_checks: &[String],
+    ) -> sqlx::Result<()> {
+        query(
+            "UPDATE device_posture_snapshot SET facts = $2, compliant = $3, failed_checks = $4 \
+             WHERE device_id = $1",
+        )
+        .bind(device_id)
+        .bind(facts)
         .bind(compliant)
         .bind(failed_checks)
         .execute(executor)
@@ -1151,5 +1226,113 @@ impl PostureQuarantine {
         .bind(device_id)
         .fetch_all(executor)
         .await
+    }
+}
+
+impl<I> DevicePosture<I> {
+    /// Whether this policy defines any country or region allow/block constraints.
+    #[must_use]
+    pub fn has_geo_constraints(&self) -> bool {
+        !self.geo_allowed_countries.is_empty()
+            || !self.geo_blocked_countries.is_empty()
+            || !self.geo_allowed_regions.is_empty()
+            || !self.geo_blocked_regions.is_empty()
+    }
+}
+
+/// Metadata for the uploaded MaxMind Geo-IP database stored in `geoip_database`.
+#[derive(Clone, Debug, Deserialize, FromRow, PartialEq, Eq, Serialize)]
+pub struct GeoIpDatabaseMeta {
+    pub filename: String,
+    pub database_type: String,
+    pub has_subdivisions: bool,
+    pub build_epoch: Option<i64>,
+    pub size_bytes: i64,
+    pub sha256: String,
+    pub uploaded_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// Uploaded MaxMind Geo-IP database singleton row (`id = 1`).
+#[derive(Clone, Debug, FromRow, PartialEq, Eq)]
+pub struct GeoIpDatabaseRecord {
+    pub filename: String,
+    pub database_type: String,
+    pub has_subdivisions: bool,
+    pub build_epoch: Option<i64>,
+    pub size_bytes: i64,
+    pub sha256: String,
+    pub mmdb_bytes: Vec<u8>,
+    pub uploaded_at: chrono::DateTime<chrono::Utc>,
+}
+
+impl GeoIpDatabaseRecord {
+    /// Fetches metadata of the active uploaded database without reading the MMDB blob.
+    pub async fn get_meta<'e, E: PgExecutor<'e>>(
+        executor: E,
+    ) -> sqlx::Result<Option<GeoIpDatabaseMeta>> {
+        query_as(
+            "SELECT filename, database_type, has_subdivisions, build_epoch, size_bytes, \
+             sha256, uploaded_at FROM geoip_database WHERE id = 1",
+        )
+        .fetch_optional(executor)
+        .await
+    }
+
+    /// Fetches the active uploaded database including raw MMDB bytes.
+    pub async fn get_active<'e, E: PgExecutor<'e>>(executor: E) -> sqlx::Result<Option<Self>> {
+        query_as(
+            "SELECT filename, database_type, has_subdivisions, build_epoch, size_bytes, \
+             sha256, mmdb_bytes, uploaded_at FROM geoip_database WHERE id = 1",
+        )
+        .fetch_optional(executor)
+        .await
+    }
+
+    /// Stores or replaces the uploaded Geo-IP database singleton row.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upsert<'e, E: PgExecutor<'e>>(
+        executor: E,
+        filename: &str,
+        database_type: &str,
+        has_subdivisions: bool,
+        build_epoch: Option<i64>,
+        size_bytes: i64,
+        sha256: &str,
+        mmdb_bytes: &[u8],
+    ) -> sqlx::Result<GeoIpDatabaseMeta> {
+        query_as(
+            "INSERT INTO geoip_database \
+             (id, filename, database_type, has_subdivisions, build_epoch, size_bytes, sha256, \
+              mmdb_bytes, uploaded_at) \
+             VALUES (1, $1, $2, $3, $4, $5, $6, $7, now()) \
+             ON CONFLICT (id) DO UPDATE SET \
+                 filename = EXCLUDED.filename, \
+                 database_type = EXCLUDED.database_type, \
+                 has_subdivisions = EXCLUDED.has_subdivisions, \
+                 build_epoch = EXCLUDED.build_epoch, \
+                 size_bytes = EXCLUDED.size_bytes, \
+                 sha256 = EXCLUDED.sha256, \
+                 mmdb_bytes = EXCLUDED.mmdb_bytes, \
+                 uploaded_at = now() \
+             RETURNING filename, database_type, has_subdivisions, build_epoch, size_bytes, \
+                 sha256, uploaded_at",
+        )
+        .bind(filename)
+        .bind(database_type)
+        .bind(has_subdivisions)
+        .bind(build_epoch)
+        .bind(size_bytes)
+        .bind(sha256)
+        .bind(mmdb_bytes)
+        .fetch_one(executor)
+        .await
+    }
+
+    /// Deletes the uploaded Geo-IP database row; returns whether a row was removed.
+    pub async fn delete<'e, E: PgExecutor<'e>>(executor: E) -> sqlx::Result<bool> {
+        let result = query("DELETE FROM geoip_database WHERE id = 1")
+            .execute(executor)
+            .await?;
+        Ok(result.rows_affected() > 0)
     }
 }

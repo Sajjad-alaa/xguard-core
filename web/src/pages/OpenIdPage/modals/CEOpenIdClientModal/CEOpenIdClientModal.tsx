@@ -12,7 +12,7 @@ import {
 } from '../../../../shared/hooks/modalControls/modalsSubjects';
 import { ModalName } from '../../../../shared/hooks/modalControls/modalTypes';
 import type { OpenCEOpenIdClientModal } from '../../../../shared/hooks/modalControls/types';
-import { Modal } from '../../../../shared/xguard-ui/components/Modal/Modal';
+import { DrawerModal } from '../../../../shared/xguard-ui/components/DrawerModal/DrawerModal';
 import { ModalControls } from '../../../../shared/xguard-ui/components/ModalControls/ModalControls';
 import { isPresent } from '../../../../shared/xguard-ui/utils/isPresent';
 import './style.scss';
@@ -51,8 +51,9 @@ export const CeOpenIdClientModal = () => {
   }, []);
 
   return (
-    <Modal
+    <DrawerModal
       id="ce-openid-client-modal"
+      contentClassName="ce-openid-drawer"
       title={modalData?.openIdClient ? m.openid_edit() : m.openid_add()}
       isOpen={isOpen}
       onClose={() => setOpen(false)}
@@ -61,7 +62,7 @@ export const CeOpenIdClientModal = () => {
       }}
     >
       {isPresent(modalData) && <ModalContent {...modalData} />}
-    </Modal>
+    </DrawerModal>
   );
 };
 

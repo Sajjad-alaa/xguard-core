@@ -328,8 +328,19 @@ async fn main() -> Result<(), anyhow::Error> {
     let (proxy_control_tx, proxy_control_rx) = channel::<ProxyControlMessage>(100);
     let (web_reload_tx, _web_reload_rx) = tokio::sync::broadcast::channel::<()>(8);
     let proxy_secret_key = settings.secret_key_required()?;
+    let geoip = Arc::new(
+        xguard_core::posture::geoip::GeoIpService::load(
+            &pool,
+            config.geoip_db_path.as_deref(),
+            config.geoip_overrides_path.as_deref(),
+        )
+        .await,
+    );
+
     // Continuous posture: shared by every Edge connection and its deadline task.
-    let continuous_posture = Arc::new(xguard_core::posture::continuous::ContinuousPosture::new());
+    let continuous_posture = Arc::new(
+        xguard_core::posture::continuous::ContinuousPosture::new().with_geoip(Arc::clone(&geoip)),
+    );
     let proxy_manager = ProxyManager::new(
         pool.clone(),
         ProxyTxSet::new(
@@ -419,10 +430,12 @@ async fn main() -> Result<(), anyhow::Error> {
             ldap_tx.clone(),
             gateway_tx.clone()
         ) => bail!("Directory sync worker returned early"),
-        () = xguard_core::posture::worker::run_worker(
+        () = xguard_core::posture::worker::run_worker_with_geoip(
             pool.clone(),
             gateway_tx.clone(),
-            bidi_event_tx.clone()
+            bidi_event_tx.clone(),
+            Arc::clone(&geoip),
+            Arc::clone(&continuous_posture),
         ) => bail!("Posture re-evaluation worker returned early"),
         () = continuous_posture.run(
             pool.clone(),

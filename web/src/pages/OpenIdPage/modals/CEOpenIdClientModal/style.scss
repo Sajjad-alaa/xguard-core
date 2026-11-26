@@ -1,4 +1,8 @@
 #ce-openid-client-modal form {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+
   .fields {
     display: flex;
     flex-flow: column;

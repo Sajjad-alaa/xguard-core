@@ -110,10 +110,12 @@ use crate::{
         component_setup::{adopt_gateway, setup_gateway_tls_stream},
         core_certs::{get_ca, get_certs, set_external_url_settings, set_internal_url_settings},
         device_posture::{
-            create_device_posture, delete_device_posture, device_posture_versions,
-            duplicate_device_posture, get_device_posture, get_device_posture_snapshot,
-            list_device_postures, list_user_device_postures, release_device_posture_quarantine,
+            create_device_posture, delete_device_posture, delete_geoip_database,
+            device_posture_versions, duplicate_device_posture, geoip_lookup, geoip_status,
+            get_device_posture, get_device_posture_snapshot, list_device_postures,
+            list_user_device_postures, release_device_posture_quarantine,
             revoke_device_hardware_key, set_device_posture_locations, update_device_posture,
+            upload_geoip_database,
         },
         directory::{preview_directory_sync, sync_directory, test_directory},
         dirsync::{
@@ -231,6 +233,9 @@ const REQUEST_BODY_LIMIT: usize = 256 * 1024; // 256 KB
 /// Raised body size limit for the WireGuard config import endpoint, which may
 /// carry configs with hundreds of peers.
 const NETWORK_IMPORT_BODY_LIMIT: usize = 4 * 1024 * 1024; // 4 MB
+
+/// Raised body size limit for Geo-IP MMDB upload (matches `MAX_GEOIP_UPLOAD_BYTES`).
+const GEOIP_UPLOAD_BODY_LIMIT: usize = crate::posture::geoip::MAX_GEOIP_UPLOAD_BYTES;
 
 /// Maximum time a single request may take before the server returns 408.
 /// Applies to all routes except long-lived SSE streams.
@@ -646,6 +651,15 @@ pub fn build_webapp_with_continuous_posture(
                 get(list_device_postures).post(create_device_posture),
             )
             .route("/device-posture/versions", get(device_posture_versions))
+            .route("/device-posture/geoip/status", get(geoip_status))
+            .route(
+                "/device-posture/geoip/database",
+                delete(delete_geoip_database).merge(
+                    put(upload_geoip_database)
+                        .layer(DefaultBodyLimit::max(GEOIP_UPLOAD_BODY_LIMIT)),
+                ),
+            )
+            .route("/device-posture/geoip/lookup", get(geoip_lookup))
             .route(
                 "/device-posture/{id}",
                 get(get_device_posture)
@@ -840,6 +854,15 @@ pub fn build_webapp_with_continuous_posture(
     } else {
         sse_routes
     };
+
+    if continuous_posture.geoip().status().source == "none"
+        && (server_config.geoip_db_path.is_some() || server_config.geoip_overrides_path.is_some())
+    {
+        continuous_posture.geoip().configure_paths(
+            server_config.geoip_db_path.as_deref(),
+            server_config.geoip_overrides_path.as_deref(),
+        );
+    }
 
     let app_state = AppState::new(
         pool.clone(),

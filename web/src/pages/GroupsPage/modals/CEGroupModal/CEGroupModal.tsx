@@ -22,9 +22,9 @@ import { ModalName } from '../../../../shared/hooks/modalControls/modalTypes';
 import type { OpenCEGroupModal } from '../../../../shared/hooks/modalControls/types';
 import { Checkbox } from '../../../../shared/xguard-ui/components/Checkbox/Checkbox';
 import { Divider } from '../../../../shared/xguard-ui/components/Divider/Divider';
+import { DrawerModal } from '../../../../shared/xguard-ui/components/DrawerModal/DrawerModal';
 import { EvenSplit } from '../../../../shared/xguard-ui/components/EvenSplit/EvenSplit';
 import { Input } from '../../../../shared/xguard-ui/components/Input/Input';
-import { Modal } from '../../../../shared/xguard-ui/components/Modal/Modal';
 import { ModalControls } from '../../../../shared/xguard-ui/components/ModalControls/ModalControls';
 import { SizedBox } from '../../../../shared/xguard-ui/components/SizedBox/SizedBox';
 import { ThemeSpacing } from '../../../../shared/xguard-ui/types';
@@ -68,8 +68,9 @@ export const CEGroupModal = () => {
   }, []);
 
   return (
-    <Modal
+    <DrawerModal
       id="ce-group-modal"
+      contentClassName="ce-group-drawer"
       title={isEdit ? m.modal_edit_group_title() : m.modal_add_group_title_start()}
       isOpen={isOpen}
       onClose={() => setOpen(false)}
@@ -83,7 +84,7 @@ export const CEGroupModal = () => {
       {modalState && modalState.step === 'users' && (
         <UsersStep {...modalState} setModalState={setModalState} isEdit={isEdit} />
       )}
-    </Modal>
+    </DrawerModal>
   );
 };
 

@@ -35,6 +35,8 @@ pub struct AppState {
     pub tls_active: Arc<AtomicBool>,
     /// Shared continuous-posture & hardware-key store (shared with ProxyManager).
     pub continuous_posture: Arc<crate::posture::continuous::ContinuousPosture>,
+    /// Shared Geo-IP lookup & hot-reload service.
+    pub geoip: Arc<crate::posture::geoip::GeoIpService>,
 }
 
 impl AppState {
@@ -139,6 +141,7 @@ impl AppState {
             proxy_control_tx,
             tls_active,
             continuous_posture: Arc::new(crate::posture::continuous::ContinuousPosture::new()),
+            geoip: Arc::new(crate::posture::geoip::GeoIpService::empty()),
         }
     }
 
@@ -148,6 +151,7 @@ impl AppState {
         mut self,
         continuous_posture: Arc<crate::posture::continuous::ContinuousPosture>,
     ) -> Self {
+        self.geoip = Arc::clone(continuous_posture.geoip());
         self.continuous_posture = continuous_posture;
         self
     }
