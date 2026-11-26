@@ -2961,7 +2961,10 @@ async fn test_complete_flow_refuses_unconfigured_or_revoked_device(
         )
         .await
         .expect_err("completion must reject an unconfigured device");
-    assert!(matches!(err, super::multi_step::StepFinishError::Unauthorized));
+    assert!(matches!(
+        err,
+        super::multi_step::StepFinishError::Unauthorized
+    ));
     assert_eq!(session_count(&pool, location.id, device.id).await, 0);
     assert!(gateway_rx.try_recv().is_err());
 
@@ -2971,11 +2974,25 @@ async fn test_complete_flow_refuses_unconfigured_or_revoked_device(
             .unwrap();
     assert!(vpn_sessions.is_empty());
 
-    // Also verify the revoked-hardware-key check independently of `configured = false`.
+    // Also verify the revoked-hardware-key check independently of `configured = false`
+    // using a separate user so the single-use TOTP replay cache from step 1 does not trigger.
+    let mut user2 = User::new(
+        "mfa-engine-revoked-key-user".to_owned(),
+        Some("pass123"),
+        "Tester".to_owned(),
+        "RevokedKey".to_owned(),
+        "mfa-engine-revoked@example.com".to_owned(),
+        None,
+    )
+    .save(&pool)
+    .await
+    .expect("failed to create second user");
+    setup_user_totp_and_email(&pool, &mut user2).await;
+
     let device_with_revoked_key = Device::new(
         "mfa-revoked-key-device".to_owned(),
         "mfa-revoked-key-pubkey".to_owned(),
-        user.id,
+        user2.id,
         DeviceType::User,
         None,
         true,
@@ -3001,18 +3018,19 @@ async fn test_complete_flow_refuses_unconfigured_or_revoked_device(
     xguard_common::db::models::device_hardware_key::DeviceHardwareKey::revoke(
         &pool,
         device_with_revoked_key.id,
-        user.id,
+        user2.id,
     )
     .await
     .unwrap();
 
+    let (flow_id2, step_methods2) = resolve_flow(&pool, location.id, user2.id).await;
     let StartResult::Accepted(outcome2) = engine
         .start_multi_step(
             &location,
             &device_with_revoked_key,
-            &user,
-            flow_id,
-            step_methods.clone(),
+            &user2,
+            flow_id2,
+            step_methods2,
             vec![VpnClientMfaMethod::Totp],
         )
         .await
@@ -3023,11 +3041,17 @@ async fn test_complete_flow_refuses_unconfigured_or_revoked_device(
     let err2 = engine
         .finish_step(
             outcome2.token,
-            code_proof(outcome2.step_attempt_id, totp_code(&user)),
+            code_proof(outcome2.step_attempt_id, totp_code(&user2)),
             test_ip(),
         )
         .await
         .expect_err("completion must reject a device with a revoked hardware key");
-    assert!(matches!(err2, super::multi_step::StepFinishError::Unauthorized));
-    assert_eq!(session_count(&pool, location.id, device_with_revoked_key.id).await, 0);
+    assert!(matches!(
+        err2,
+        super::multi_step::StepFinishError::Unauthorized
+    ));
+    assert_eq!(
+        session_count(&pool, location.id, device_with_revoked_key.id).await,
+        0
+    );
 }
