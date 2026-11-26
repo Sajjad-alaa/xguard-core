@@ -346,6 +346,7 @@ describe('Stage 2 DevicePostureModal facts display', () => {
     expect(byLabel['Defender signature age (days)']).toBe('2');
     expect(byLabel['Windows Security Center AV']).toContain('Microsoft Defender');
     expect(byLabel['Windows Security Center AV']).toContain('realtime on');
-    expect(byLabel['Custom checks']).toBe('cc_1234: true (epag.exe)');
+    expect(byLabel['Custom checks']).toBe('cc_1234: true');
+    expect(byLabel['Custom checks']).not.toContain('epag.exe');
   });
 });
