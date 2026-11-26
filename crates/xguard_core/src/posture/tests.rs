@@ -25,6 +25,11 @@ fn policy(name: &str, rules: Vec<DevicePostureOsRule>) -> DevicePostureWithRules
             scan_interval: 5,
             grace_reports: 2,
             action: PostureAction::Disconnect,
+            geo_allowed_countries: Vec::new(),
+            geo_blocked_countries: Vec::new(),
+            geo_allowed_regions: Vec::new(),
+            geo_blocked_regions: Vec::new(),
+            geo_allow_private_ips: false,
         },
         os_rules: rules,
         locations: vec![1],
@@ -1280,4 +1285,84 @@ fn custom_check_ids_always_bind_to_canonical_probe_id() {
         matched_detail: None,
     }];
     assert!(evaluate(&policies, Some(&facts), today()).is_pass());
+}
+
+#[test]
+fn geo_ip_evaluation_enforces_rules_fail_closed_and_without_os_rules() {
+    use super::evaluate::{failure_reason_code, reason};
+    use super::facts::GeoIpFact;
+
+    let mut geo_policy = policy("geo-only", Vec::new());
+    geo_policy.posture.geo_allowed_countries = vec!["US".into()];
+
+    // Facts present, but server has no client_ip / geo_ip (fails closed even with empty os_rules).
+    let mut facts = linux_facts();
+    let res = evaluate(&[geo_policy.clone()], Some(&facts), today());
+    assert!(!res.is_pass());
+    let first_msg = res.failures().first().expect("failure");
+    assert_eq!(failure_reason_code(first_msg), reason::GEO_LOCATION);
+
+    // Private IP fails unless geo_allow_private_ips is enabled.
+    facts.client_ip = Some("10.0.0.5".into());
+    facts.geo_ip = Some(GeoIpFact {
+        country_code: None,
+        country_name: None,
+        region_code: None,
+        region_name: None,
+        city: None,
+        is_private: true,
+    });
+    assert!(!evaluate(&[geo_policy.clone()], Some(&facts), today()).is_pass());
+
+    let mut allow_private_policy = geo_policy.clone();
+    allow_private_policy.posture.geo_allow_private_ips = true;
+    assert!(evaluate(&[allow_private_policy], Some(&facts), today()).is_pass());
+
+    // Public IP in US passes.
+    facts.client_ip = Some("198.51.100.10".into());
+    facts.geo_ip = Some(GeoIpFact {
+        country_code: Some("US".into()),
+        country_name: Some("United States".into()),
+        region_code: Some("US-CA".into()),
+        region_name: Some("California".into()),
+        city: Some("San Francisco".into()),
+        is_private: false,
+    });
+    assert!(evaluate(&[geo_policy.clone()], Some(&facts), today()).is_pass());
+
+    // Public IP in DE fails country allowlist.
+    facts.geo_ip.as_mut().unwrap().country_code = Some("DE".into());
+    facts.geo_ip.as_mut().unwrap().region_code = Some("DE-BE".into());
+    assert!(!evaluate(&[geo_policy.clone()], Some(&facts), today()).is_pass());
+
+    // Country-only DB (region_code = None) fails closed when region rules exist.
+    let mut region_policy = geo_policy.clone();
+    region_policy.posture.geo_allowed_regions = vec!["US-CA".into()];
+    facts.geo_ip = Some(GeoIpFact {
+        country_code: Some("US".into()),
+        country_name: Some("United States".into()),
+        region_code: None,
+        region_name: None,
+        city: None,
+        is_private: false,
+    });
+    let no_sub_res = evaluate(&[region_policy.clone()], Some(&facts), today());
+    assert!(!no_sub_res.is_pass());
+    assert_eq!(
+        failure_reason_code(&no_sub_res.failures()[0]),
+        reason::GEO_LOCATION
+    );
+
+    // Region allowlist + blocked region enforcement.
+    facts.geo_ip.as_mut().unwrap().region_code = Some("US-CA".into());
+    assert!(evaluate(&[region_policy.clone()], Some(&facts), today()).is_pass());
+
+    region_policy.posture.geo_blocked_regions = vec!["US-CA".into()];
+    assert!(!evaluate(&[region_policy], Some(&facts), today()).is_pass());
+
+    // Blocked countries fail.
+    let mut blocked_country_policy = policy("blocked-country", Vec::new());
+    blocked_country_policy.posture.geo_blocked_countries = vec!["DE".into()];
+    facts.geo_ip.as_mut().unwrap().country_code = Some("DE".into());
+    assert!(!evaluate(&[blocked_country_policy], Some(&facts), today()).is_pass());
 }

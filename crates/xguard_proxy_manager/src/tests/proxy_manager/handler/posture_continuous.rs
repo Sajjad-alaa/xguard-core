@@ -55,6 +55,11 @@ pub(super) async fn attach_policy(pool: &PgPool, location_id: Id, action: Postur
         scan_interval: 5,
         grace_reports: 2,
         action,
+        geo_allowed_countries: Vec::new(),
+        geo_blocked_countries: Vec::new(),
+        geo_allowed_regions: Vec::new(),
+        geo_blocked_regions: Vec::new(),
+        geo_allow_private_ips: false,
     }
     .save(&mut conn)
     .await
@@ -191,7 +196,8 @@ impl Connected {
             client_version: "2.4.0".into(),
             facts,
             digest: digest.to_owned(),
-            hardware_key_signature: None, hardware_key_fingerprint: None,
+            hardware_key_signature: None,
+            hardware_key_fingerprint: None,
         });
         self.send(payload).await
     }
@@ -762,12 +768,8 @@ async fn test_continuous_posture_hardware_key_signatures(
     let ok_digest = facts_digest(&ok_facts);
     let ts = 0;
     let conn_nonce = sign_ch.nonce.as_str();
-    let conn_msg = hwkey::connect_message(
-        network.id,
-        &device.wireguard_pubkey,
-        conn_nonce,
-        &ok_digest,
-    );
+    let conn_msg =
+        hwkey::connect_message(network.id, &device.wireguard_pubkey, conn_nonce, &ok_digest);
     let conn_sig: DerSignature = sk.sign(&conn_msg);
     context.mock_proxy().send_request(CoreRequest {
         id: 3,
@@ -833,7 +835,13 @@ async fn test_continuous_posture_hardware_key_signatures(
     // Same nonce still works when properly signed! First failing compliance disconnects with fp.
     let bad_facts = facts(false);
     let bad_digest = facts_digest(&bad_facts);
-    let rep_msg = hwkey::report_message(network.id, &device.wireguard_pubkey, &ch1.nonce, 1, &bad_digest);
+    let rep_msg = hwkey::report_message(
+        network.id,
+        &device.wireguard_pubkey,
+        &ch1.nonce,
+        1,
+        &bad_digest,
+    );
     let rep_sig: DerSignature = sk.sign(&rep_msg);
     context.mock_proxy().send_request(CoreRequest {
         id: 6,

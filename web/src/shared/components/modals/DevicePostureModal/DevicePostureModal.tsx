@@ -20,13 +20,13 @@ import { getDevicePostureSnapshotQueryOptions } from '../../../query';
 import { hardwareKeyBackingLabel } from '../../../utils/hardwareKey';
 import { Badge } from '../../../xguard-ui/components/Badge/Badge';
 import { Button } from '../../../xguard-ui/components/Button/Button';
+import { DrawerModal } from '../../../xguard-ui/components/DrawerModal/DrawerModal';
 import { EmptyStateFlexible } from '../../../xguard-ui/components/EmptyStateFlexible/EmptyStateFlexible';
-import { Modal } from '../../../xguard-ui/components/Modal/Modal';
 import { SizedBox } from '../../../xguard-ui/components/SizedBox/SizedBox';
 import { Snackbar } from '../../../xguard-ui/providers/snackbar/snackbar';
 import { ThemeSpacing } from '../../../xguard-ui/types';
 import { isPresent } from '../../../xguard-ui/utils/isPresent';
-import { factRows } from './facts';
+import { factRows, failedCheckDetails, formatGeoIpSummary } from './facts';
 
 const modalName = ModalName.DevicePosture;
 
@@ -47,15 +47,16 @@ export const DevicePostureModal = () => {
   }, []);
 
   return (
-    <Modal
+    <DrawerModal
       id="device-posture-modal"
+      contentClassName="device-posture-drawer"
       title={m.posture_device_modal_title()}
       isOpen={isOpen}
       onClose={() => setOpen(false)}
       afterClose={() => setModalData(null)}
     >
       {isPresent(modalData) && <ModalContent deviceId={modalData.deviceId} />}
-    </Modal>
+    </DrawerModal>
   );
 };
 
@@ -220,6 +221,7 @@ export const DevicePostureContent = ({ deviceId }: OpenDevicePostureModal) => {
   const snapshot = data?.snapshot;
   const hwkey = data?.hardware_key;
   const deviceName = data?.device_name ?? `#${deviceId}`;
+  const failedItems = snapshot?.failed_checks.map(failedCheckDetails) ?? [];
 
   return (
     <div className="device-posture">
@@ -254,21 +256,60 @@ export const DevicePostureContent = ({ deviceId }: OpenDevicePostureModal) => {
               })}
             </span>
           </div>
-          {snapshot.failed_checks.length > 0 && (
+
+          {(snapshot.facts.client_ip || snapshot.facts.geo_ip) && (
+            <>
+              <SizedBox height={ThemeSpacing.Lg} />
+              <div className="network-geoip-card" data-testid="device-geoip-summary">
+                <div className="network-geoip-badges">
+                  {snapshot.facts.client_ip && (
+                    <Badge
+                      variant="outlined"
+                      text={`${m.posture_device_fact_client_ip()}: ${snapshot.facts.client_ip}`}
+                    />
+                  )}
+                  {snapshot.facts.geo_ip && (
+                    <Badge
+                      variant={
+                        snapshot.facts.geo_ip.is_private ? 'additional' : 'neutral'
+                      }
+                      showIcon
+                      icon="globe"
+                      text={formatGeoIpSummary(snapshot.facts.geo_ip)}
+                    />
+                  )}
+                </div>
+              </div>
+            </>
+          )}
+
+          {failedItems.length > 0 && (
             <>
               <SizedBox height={ThemeSpacing.Lg} />
               <p className="title">{m.posture_device_modal_failed()}</p>
               <div className="failed-checks">
-                {snapshot.failed_checks.map((check) => (
+                {failedItems.map((item) => (
                   <Badge
-                    key={check}
+                    key={item.code}
                     variant="critical"
                     showIcon
                     icon="warning-filled"
-                    text={check}
+                    text={item.label}
+                    title={item.description}
                   />
                 ))}
               </div>
+              {failedItems.some((item) => item.description) && (
+                <div className="failed-check-notes">
+                  {failedItems
+                    .filter((item) => item.description)
+                    .map((item) => (
+                      <p key={item.code} className="failed-check-note">
+                        <strong>{item.label}:</strong> {item.description}
+                      </p>
+                    ))}
+                </div>
+              )}
             </>
           )}
           <SizedBox height={ThemeSpacing.Lg} />

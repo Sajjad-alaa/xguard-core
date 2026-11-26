@@ -29,6 +29,10 @@ pub const MAX_DESCRIPTION_LEN: usize = 512;
 pub const MAX_AGE_DAYS: i32 = 3650;
 /// Most locations a policy can be attached to in one request.
 pub const MAX_ASSIGNMENTS: usize = 1000;
+/// Most ISO 3166-1 alpha-2 country codes in one Geo-IP list.
+pub const MAX_GEO_COUNTRIES: usize = 250;
+/// Most ISO 3166-2 region codes in one Geo-IP list.
+pub const MAX_GEO_REGIONS: usize = 500;
 
 /// A version in a request: a dotted string, or a bare number as older web pages send it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -325,6 +329,16 @@ pub struct ApiDevicePosture {
     pub grace_reports: i32,
     /// Continuous checking: what happens when a connected device stops complying.
     pub action: PostureAction,
+    /// Allowed ISO 3166-1 alpha-2 country codes (uppercase).
+    pub geo_allowed_countries: Vec<String>,
+    /// Blocked ISO 3166-1 alpha-2 country codes (uppercase).
+    pub geo_blocked_countries: Vec<String>,
+    /// Allowed ISO 3166-2 region codes (`<CC>-<SUB>`, uppercase).
+    pub geo_allowed_regions: Vec<String>,
+    /// Blocked ISO 3166-2 region codes (`<CC>-<SUB>`, uppercase).
+    pub geo_blocked_regions: Vec<String>,
+    /// Whether private/loopback/link-local/CGNAT/ULA IPs bypass Geo-IP checks.
+    pub geo_allow_private_ips: bool,
 }
 
 /// Body for creating or updating a posture policy.
@@ -358,6 +372,21 @@ pub struct EditDevicePosture {
     /// Continuous checking: `alert`, `disconnect` (default) or `quarantine`.
     #[serde(default)]
     pub action: PostureAction,
+    /// Allowed ISO 3166-1 alpha-2 country codes (uppercase).
+    #[serde(default)]
+    pub geo_allowed_countries: Vec<String>,
+    /// Blocked ISO 3166-1 alpha-2 country codes (uppercase).
+    #[serde(default)]
+    pub geo_blocked_countries: Vec<String>,
+    /// Allowed ISO 3166-2 region codes (`<CC>-<SUB>`, uppercase).
+    #[serde(default)]
+    pub geo_allowed_regions: Vec<String>,
+    /// Blocked ISO 3166-2 region codes (`<CC>-<SUB>`, uppercase).
+    #[serde(default)]
+    pub geo_blocked_regions: Vec<String>,
+    /// Whether private/loopback/link-local/CGNAT/ULA IPs bypass Geo-IP checks.
+    #[serde(default)]
+    pub geo_allow_private_ips: bool,
 }
 
 const fn default_scan_interval() -> i32 {
@@ -930,6 +959,98 @@ pub struct ValidatedPolicy {
     pub os_rules: Vec<DevicePostureOsRule>,
 }
 
+fn validate_geo_countries(raw: &[String], what: &str) -> Result<Vec<String>, PolicyError> {
+    let mut out = Vec::with_capacity(raw.len());
+    for entry in raw {
+        let code = entry.trim().to_ascii_uppercase();
+        if code.len() != 2 || !code.bytes().all(|b| b.is_ascii_uppercase()) {
+            return Err(invalid(format!(
+                "Invalid country code \"{}\" in {what}: expected a 2-letter ISO 3166-1 alpha-2 code (e.g. US).",
+                entry.trim()
+            )));
+        }
+        out.push(code);
+    }
+    out.sort_unstable();
+    out.dedup();
+    if out.len() > MAX_GEO_COUNTRIES {
+        return Err(invalid(format!(
+            "{what} can contain at most {MAX_GEO_COUNTRIES} country codes."
+        )));
+    }
+    Ok(out)
+}
+
+fn validate_geo_regions(raw: &[String], what: &str) -> Result<Vec<String>, PolicyError> {
+    let mut out = Vec::with_capacity(raw.len());
+    for entry in raw {
+        let code = entry.trim().to_ascii_uppercase();
+        let valid = code.split_once('-').is_some_and(|(cc, sub)| {
+            cc.len() == 2
+                && cc.bytes().all(|b| b.is_ascii_uppercase())
+                && (1..=3).contains(&sub.len())
+                && sub
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        });
+        if !valid {
+            return Err(invalid(format!(
+                "Invalid region code \"{}\" in {what}: expected ISO 3166-2 format <CC>-<SUB> (e.g. US-CA).",
+                entry.trim()
+            )));
+        }
+        out.push(code);
+    }
+    out.sort_unstable();
+    out.dedup();
+    if out.len() > MAX_GEO_REGIONS {
+        return Err(invalid(format!(
+            "{what} can contain at most {MAX_GEO_REGIONS} region codes."
+        )));
+    }
+    Ok(out)
+}
+
+fn validate_geo_lists(
+    allowed_countries: &[String],
+    blocked_countries: &[String],
+    allowed_regions: &[String],
+    blocked_regions: &[String],
+) -> Result<(Vec<String>, Vec<String>, Vec<String>, Vec<String>), PolicyError> {
+    let allowed_countries = validate_geo_countries(allowed_countries, "allowed countries")?;
+    let blocked_countries = validate_geo_countries(blocked_countries, "blocked countries")?;
+    let allowed_regions = validate_geo_regions(allowed_regions, "allowed regions")?;
+    let blocked_regions = validate_geo_regions(blocked_regions, "blocked regions")?;
+
+    for cc in &allowed_countries {
+        if blocked_countries.binary_search(cc).is_ok() {
+            return Err(invalid(format!(
+                "Country {cc} cannot be both allowed and blocked."
+            )));
+        }
+    }
+    for region in &allowed_regions {
+        if blocked_regions.binary_search(region).is_ok() {
+            return Err(invalid(format!(
+                "Region {region} cannot be both allowed and blocked."
+            )));
+        }
+        if let Some((cc, _)) = region.split_once('-')
+            && blocked_countries.binary_search(&cc.to_owned()).is_ok()
+        {
+            return Err(invalid(format!(
+                "Region {region} cannot be allowed because its country {cc} is blocked."
+            )));
+        }
+    }
+    Ok((
+        allowed_countries,
+        blocked_countries,
+        allowed_regions,
+        blocked_regions,
+    ))
+}
+
 impl EditDevicePosture {
     pub fn validate(self) -> Result<ValidatedPolicy, PolicyError> {
         let mut seen = HashSet::new();
@@ -957,6 +1078,17 @@ impl EditDevicePosture {
                 "Add the SHA-256 thumbprint of at least one corporate root CA to require it.",
             ));
         }
+        let (
+            geo_allowed_countries,
+            geo_blocked_countries,
+            geo_allowed_regions,
+            geo_blocked_regions,
+        ) = validate_geo_lists(
+            &self.geo_allowed_countries,
+            &self.geo_blocked_countries,
+            &self.geo_allowed_regions,
+            &self.geo_blocked_regions,
+        )?;
         Ok(ValidatedPolicy {
             posture: DevicePosture {
                 id: NoId,
@@ -976,6 +1108,11 @@ impl EditDevicePosture {
                 scan_interval: validate_scan_interval(self.scan_interval)?,
                 grace_reports: validate_grace_reports(self.grace_reports)?,
                 action: self.action,
+                geo_allowed_countries,
+                geo_blocked_countries,
+                geo_allowed_regions,
+                geo_blocked_regions,
+                geo_allow_private_ips: self.geo_allow_private_ips,
             },
             os_rules,
         })
@@ -1003,6 +1140,11 @@ impl From<DevicePostureWithRules> for ApiDevicePosture {
             scan_interval: posture.scan_interval,
             grace_reports: posture.grace_reports,
             action: posture.action,
+            geo_allowed_countries: posture.geo_allowed_countries,
+            geo_blocked_countries: posture.geo_blocked_countries,
+            geo_allowed_regions: posture.geo_allowed_regions,
+            geo_blocked_regions: posture.geo_blocked_regions,
+            geo_allow_private_ips: posture.geo_allow_private_ips,
         }
     }
 }
@@ -1531,5 +1673,91 @@ mod tests {
                 *rule
             );
         }
+    }
+
+    #[test]
+    fn geo_ip_policy_validation_and_round_trip() {
+        let valid: EditDevicePosture = serde_json::from_value(json!({
+            "name": "GeoPolicy",
+            "geo_allowed_countries": ["us", " US ", "de"],
+            "geo_blocked_countries": ["ru"],
+            "geo_allowed_regions": ["us-ca", "DE-be", "US-CA"],
+            "geo_blocked_regions": ["us-tx"],
+            "geo_allow_private_ips": true
+        }))
+        .unwrap();
+        let validated = valid.validate().unwrap();
+        assert_eq!(validated.posture.geo_allowed_countries, ["DE", "US"]);
+        assert_eq!(validated.posture.geo_blocked_countries, ["RU"]);
+        assert_eq!(validated.posture.geo_allowed_regions, ["DE-BE", "US-CA"]);
+        assert_eq!(validated.posture.geo_blocked_regions, ["US-TX"]);
+        assert!(validated.posture.geo_allow_private_ips);
+
+        let db_posture = DevicePosture {
+            id: 1,
+            name: validated.posture.name.clone(),
+            description: validated.posture.description.clone(),
+            min_desktop_client_version: validated.posture.min_desktop_client_version.clone(),
+            min_mobile_client_version: validated.posture.min_mobile_client_version.clone(),
+            allow_prerelease_client: validated.posture.allow_prerelease_client,
+            forbidden_processes: validated.posture.forbidden_processes.clone(),
+            trusted_root_sha256: validated.posture.trusted_root_sha256.clone(),
+            scan_interval: validated.posture.scan_interval,
+            grace_reports: validated.posture.grace_reports,
+            action: validated.posture.action,
+            geo_allowed_countries: validated.posture.geo_allowed_countries.clone(),
+            geo_blocked_countries: validated.posture.geo_blocked_countries.clone(),
+            geo_allowed_regions: validated.posture.geo_allowed_regions.clone(),
+            geo_blocked_regions: validated.posture.geo_blocked_regions.clone(),
+            geo_allow_private_ips: validated.posture.geo_allow_private_ips,
+        };
+        let api = ApiDevicePosture::from(DevicePostureWithRules {
+            posture: db_posture,
+            os_rules: Vec::new(),
+            locations: vec![7],
+        });
+        assert_eq!(api.geo_allowed_countries, ["DE", "US"]);
+        assert_eq!(api.geo_blocked_countries, ["RU"]);
+        assert_eq!(api.geo_allowed_regions, ["DE-BE", "US-CA"]);
+        assert_eq!(api.geo_blocked_regions, ["US-TX"]);
+        assert!(api.geo_allow_private_ips);
+
+        let invalid_cases = [
+            json!({"name": "p", "geo_allowed_countries": ["USA"]}),
+            json!({"name": "p", "geo_blocked_countries": ["12"]}),
+            json!({"name": "p", "geo_allowed_regions": ["CA"]}),
+            json!({"name": "p", "geo_blocked_regions": ["US-CALIF"]}),
+            json!({"name": "p", "geo_allowed_countries": ["US"], "geo_blocked_countries": ["us"]}),
+            json!({"name": "p", "geo_allowed_regions": ["US-CA"], "geo_blocked_regions": ["us-ca"]}),
+            json!({"name": "p", "geo_blocked_countries": ["DE"], "geo_allowed_regions": ["DE-BE"]}),
+        ];
+        for case in invalid_cases {
+            let edit = serde_json::from_value::<EditDevicePosture>(case.clone()).unwrap();
+            assert!(edit.validate().is_err(), "{case} should be rejected");
+        }
+
+        let mut too_many_countries = Vec::with_capacity(251);
+        'outer: for a in b'A'..=b'Z' {
+            for b in b'A'..=b'Z' {
+                too_many_countries.push(format!("{}{}", a as char, b as char));
+                if too_many_countries.len() == 251 {
+                    break 'outer;
+                }
+            }
+        }
+        let edit_countries: EditDevicePosture = serde_json::from_value(json!({
+            "name": "too-many-countries",
+            "geo_allowed_countries": too_many_countries,
+        }))
+        .unwrap();
+        assert!(edit_countries.validate().is_err());
+
+        let too_many_regions: Vec<String> = (0..501).map(|i| format!("US-{i:03}")).collect();
+        let edit_regions: EditDevicePosture = serde_json::from_value(json!({
+            "name": "too-many-regions",
+            "geo_allowed_regions": too_many_regions,
+        }))
+        .unwrap();
+        assert!(edit_regions.validate().is_err());
     }
 }

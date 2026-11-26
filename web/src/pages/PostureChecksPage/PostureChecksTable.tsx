@@ -31,6 +31,7 @@ import { Snackbar } from '../../shared/xguard-ui/providers/snackbar/snackbar';
 import {
   ALL_OS_TYPES,
   clientItems,
+  geoIpItems,
   locationItems,
   osName,
   postureSearchText,
@@ -54,9 +55,18 @@ const matchesSelectedOs: FilterFn<ApiDevicePosture> = (
 type Props = {
   postures: ApiDevicePosture[];
   locationNames: Map<number, string>;
+  onAddPolicy?: () => void;
+  onEditPolicy?: (policy: ApiDevicePosture) => void;
+  onOpenGeoIpDb?: () => void;
 };
 
-export const PostureChecksTable = ({ postures, locationNames }: Props) => {
+export const PostureChecksTable = ({
+  postures,
+  locationNames,
+  onAddPolicy,
+  onEditPolicy,
+  onOpenGeoIpDb,
+}: Props) => {
   const [search, setSearch] = useState('');
   const [columnFilters, setColumnFilters] = useState<ColumnFiltersState>([]);
 
@@ -72,9 +82,10 @@ export const PostureChecksTable = ({ postures, locationNames }: Props) => {
       text: m.posture_checks_button_add(),
       iconLeft: 'add-rule',
       testId: 'add-posture-check',
-      onClick: () => openModal(ModalName.CEPostureCheck, {}),
+      onClick: () =>
+        onAddPolicy ? onAddPolicy() : openModal(ModalName.CEPostureCheck, {}),
     }),
-    [],
+    [onAddPolicy],
   );
 
   const filterMessages: TableFilterMessages = useMemo(
@@ -124,8 +135,8 @@ export const PostureChecksTable = ({ postures, locationNames }: Props) => {
       columnHelper.accessor((p) => p.os_rules.map((r) => r.os_type), {
         id: 'systems',
         header: m.posture_checks_col_systems(),
-        size: 260,
-        minSize: 200,
+        size: 240,
+        minSize: 180,
         enableColumnFilter: true,
         filterFn: matchesSelectedOs,
         meta: { filterOptions: osOptions },
@@ -136,10 +147,23 @@ export const PostureChecksTable = ({ postures, locationNames }: Props) => {
       columnHelper.display({
         id: 'client',
         header: m.posture_checks_col_client(),
-        size: 240,
-        minSize: 180,
+        size: 220,
+        minSize: 170,
         cell: (info) => (
           <TableBadgesCell items={clientItems(info.row.original)} limit={3} />
+        ),
+      }),
+      columnHelper.display({
+        id: 'geo_ip',
+        header: m.posture_checks_col_geo_ip(),
+        size: 220,
+        minSize: 170,
+        cell: (info) => (
+          <TableBadgesCell
+            items={geoIpItems(info.row.original)}
+            emptyText={m.posture_checks_geo_any_location()}
+            limit={3}
+          />
         ),
       }),
       columnHelper.display({
@@ -168,7 +192,10 @@ export const PostureChecksTable = ({ postures, locationNames }: Props) => {
                   text: m.controls_edit(),
                   icon: 'edit',
                   testId: 'edit',
-                  onClick: () => openModal(ModalName.CEPostureCheck, { posture }),
+                  onClick: () =>
+                    onEditPolicy
+                      ? onEditPolicy(posture)
+                      : openModal(ModalName.CEPostureCheck, { posture }),
                 },
                 {
                   text: m.posture_checks_menu_duplicate(),
@@ -207,7 +234,7 @@ export const PostureChecksTable = ({ postures, locationNames }: Props) => {
         },
       }),
     ],
-    [duplicate, locationNames, osOptions],
+    [duplicate, locationNames, onEditPolicy, osOptions],
   );
 
   const table = useReactTable({
@@ -246,6 +273,15 @@ export const PostureChecksTable = ({ postures, locationNames }: Props) => {
           value={search}
           onChange={setSearch}
         />
+        {onOpenGeoIpDb && (
+          <Button
+            variant="outlined"
+            iconLeft="globe"
+            testId="open-geoip-db-table"
+            text={m.posture_checks_geoip_manage_button()}
+            onClick={onOpenGeoIpDb}
+          />
+        )}
         <Button {...addButtonProps} />
       </TableTop>
       <TableBody table={table} />

@@ -7,6 +7,7 @@
 
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
+    net::IpAddr,
     time::{Duration, Instant},
 };
 
@@ -179,6 +180,8 @@ pub struct SessionState {
     pub quarantined: bool,
     bucket: TokenBucket,
     last_seen: Instant,
+    /// Last evaluated client IP address, used to detect IP roaming on heartbeats.
+    pub last_ip: Option<IpAddr>,
 }
 
 impl SessionState {
@@ -213,6 +216,7 @@ impl SessionState {
             quarantined,
             bucket: TokenBucket::new(now),
             last_seen: now,
+            last_ip: None,
         }
     }
 
@@ -470,6 +474,26 @@ impl Store {
         }
     }
 
+    /// Last evaluated client IP address for `key`.
+    #[must_use]
+    pub fn last_ip(&self, key: &Key) -> Option<IpAddr> {
+        self.sessions.get(key).and_then(|state| state.last_ip)
+    }
+
+    /// Updates `last_ip` for `key`.
+    pub fn set_last_ip(&mut self, key: &Key, ip: Option<IpAddr>) {
+        if let Some(state) = self.sessions.get_mut(key) {
+            state.last_ip = ip;
+        }
+    }
+
+    /// Forces the next challenge/report to carry full facts (e.g. after IP roaming on challenge).
+    pub fn invalidate_digest(&mut self, key: &Key) {
+        if let Some(state) = self.sessions.get_mut(key) {
+            state.digest = None;
+        }
+    }
+
     /// Removes all tracked sessions and identity mappings for `device_id`.
     pub fn remove_device(&mut self, device_id: Id) {
         let locations: Vec<Id> = self
@@ -548,6 +572,22 @@ impl Store {
         generation: u64,
         now: Instant,
     ) -> Result<ReportPlan, Rejection> {
+        self.begin_report_from_ip(key, nonce, sequence, digest, generation, None, now)
+    }
+
+    /// Like [`Self::begin_report`], also checking whether the client's IP changed since the last
+    /// full evaluation. On IP change, digest-only heartbeats return [`ReportPlan::FullRequired`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn begin_report_from_ip(
+        &mut self,
+        key: &Key,
+        nonce: &str,
+        sequence: u64,
+        digest: Option<&str>,
+        generation: u64,
+        incoming_ip: Option<IpAddr>,
+        now: Instant,
+    ) -> Result<ReportPlan, Rejection> {
         let state = self
             .sessions
             .get_mut(key)
@@ -569,7 +609,9 @@ impl Store {
         let Some(digest) = digest else {
             return Ok(ReportPlan::Evaluate);
         };
+        let ip_changed = incoming_ip.is_some_and(|ip| state.last_ip != Some(ip));
         let accepted = is_digest(digest)
+            && !ip_changed
             && !state.full_report_due(generation, now)
             && state
                 .digest

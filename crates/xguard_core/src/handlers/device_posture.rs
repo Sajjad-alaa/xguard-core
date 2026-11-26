@@ -6,10 +6,13 @@
 //!   requiring posture get a gateway update, because their peers are then authorized per
 //!   session.
 
+use std::net::IpAddr;
+
 use axum::{
     Json,
-    extract::{Path, State},
-    http::StatusCode,
+    body::Bytes,
+    extract::{Path, Query, State},
+    http::{HeaderMap, StatusCode},
 };
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -19,13 +22,18 @@ use xguard_common::db::{
     models::{
         Device, User, WireguardNetwork,
         device_hardware_key::{DeviceHardwareKey, DeviceHardwareKeyView},
-        device_posture::{DevicePosture, LocationPostures, PostureQuarantine, PostureSnapshot},
+        device_posture::{
+            DevicePosture, GeoIpDatabaseRecord, LocationPostures, PostureQuarantine,
+            PostureSnapshot,
+        },
     },
 };
 
 use super::{ApiResponse, ApiResult};
 #[cfg(feature = "openapi")]
 use crate::handlers::ApiErrorResponse;
+#[cfg(feature = "openapi")]
+use crate::posture::geoip::ApiGeoIpStatus;
 use crate::{
     appstate::AppState,
     auth::{AdminRole, SessionInfo},
@@ -34,6 +42,7 @@ use crate::{
     grpc::GatewayCommand,
     location_management::allowed_peers::get_location_allowed_peers,
     posture::{
+        geoip::{ApiGeoIpLookup, mmdb::MmdbError, validate_mmdb_upload},
         policy::{
             ApiDevicePosture, EditDevicePosture, MAX_NAME_LEN, PolicyError, VersionCatalog,
             normalize_ids,
@@ -44,6 +53,12 @@ use crate::{
 
 impl From<PolicyError> for WebError {
     fn from(err: PolicyError) -> Self {
+        Self::BadRequest(err.0)
+    }
+}
+
+impl From<MmdbError> for WebError {
+    fn from(err: MmdbError) -> Self {
         Self::BadRequest(err.0)
     }
 }
@@ -217,6 +232,11 @@ pub async fn update_device_posture(
         scan_interval: policy.posture.scan_interval,
         grace_reports: policy.posture.grace_reports,
         action: policy.posture.action,
+        geo_allowed_countries: policy.posture.geo_allowed_countries,
+        geo_blocked_countries: policy.posture.geo_blocked_countries,
+        geo_allowed_regions: policy.posture.geo_allowed_regions,
+        geo_blocked_regions: policy.posture.geo_blocked_regions,
+        geo_allow_private_ips: policy.posture.geo_allow_private_ips,
     };
     posture.update(&mut transaction).await?;
     posture
@@ -320,6 +340,11 @@ pub async fn duplicate_device_posture(
         scan_interval: original.posture.scan_interval,
         grace_reports: original.posture.grace_reports,
         action: original.posture.action,
+        geo_allowed_countries: original.posture.geo_allowed_countries.clone(),
+        geo_blocked_countries: original.posture.geo_blocked_countries.clone(),
+        geo_allowed_regions: original.posture.geo_allowed_regions.clone(),
+        geo_blocked_regions: original.posture.geo_blocked_regions.clone(),
+        geo_allow_private_ips: original.posture.geo_allow_private_ips,
     }
     .save(&mut transaction)
     .await?;
@@ -639,9 +664,157 @@ pub async fn list_user_device_postures(
     Ok(ApiResponse::json(snapshots, StatusCode::OK))
 }
 
+const DEFAULT_GEOIP_FILENAME: &str = "geoip.mmdb";
+const MAX_GEOIP_FILENAME_LEN: usize = 128;
+
+fn sanitize_geoip_filename(headers: &HeaderMap) -> String {
+    let raw = headers
+        .get("x-geoip-filename")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    let basename = raw.rsplit(['/', '\\']).next().unwrap_or_default().trim();
+    let cleaned: String = basename
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .collect();
+    let trimmed = cleaned.trim_start_matches('.');
+    if trimmed.is_empty() {
+        return DEFAULT_GEOIP_FILENAME.to_owned();
+    }
+    trimmed.chars().take(MAX_GEOIP_FILENAME_LEN).collect()
+}
+
+/// Return current Geo-IP database load status and metadata
+#[cfg_attr(feature = "openapi", utoipa::path(
+    get,
+    path = "/api/v1/device-posture/geoip/status",
+    tag = "device posture",
+    responses(
+        (status = 200, description = "Current Geo-IP database status.", body = ApiGeoIpStatus),
+    ),
+    security(("cookie" = []), ("api_token" = []))
+))]
+pub async fn geoip_status(_admin: AdminRole, State(appstate): State<AppState>) -> ApiResult {
+    Ok(ApiResponse::json(appstate.geoip.status(), StatusCode::OK))
+}
+
+/// Upload or replace the Geo-IP MaxMind DB v2 database and hot-reload active sessions
+#[cfg_attr(feature = "openapi", utoipa::path(
+    put,
+    path = "/api/v1/device-posture/geoip/database",
+    tag = "device posture",
+    request_body(
+        content = Vec<u8>,
+        content_type = "application/octet-stream",
+        description = "Raw MaxMind DB v2 (.mmdb) binary database"
+    ),
+    params(
+        ("X-GeoIP-Filename" = Option<String>, Header, description = "Optional filename metadata for the uploaded MMDB file"),
+    ),
+    responses(
+        (status = 200, description = "Geo-IP database validated, stored, and hot-reloaded.", body = ApiGeoIpStatus),
+        (status = 400, description = "Invalid MMDB database upload.", body = ApiErrorResponse),
+    ),
+    security(("cookie" = []), ("api_token" = []))
+))]
+pub async fn upload_geoip_database(
+    _admin: AdminRole,
+    State(appstate): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult {
+    let filename = sanitize_geoip_filename(&headers);
+    let validated = validate_mmdb_upload(body.to_vec())?;
+    let meta = GeoIpDatabaseRecord::upsert(
+        &appstate.pool,
+        &filename,
+        &validated.database_type,
+        validated.has_subdivisions,
+        validated.build_epoch,
+        validated.size_bytes,
+        &validated.sha256,
+        validated.reader.bytes(),
+    )
+    .await?;
+    appstate.geoip.install_validated(&meta, validated);
+    let locations = LocationPostures::all_with_postures(&appstate.pool).await?;
+    policies_changed(locations);
+    let status = appstate.geoip.status();
+    info!(
+        "Uploaded Geo-IP database {filename} ({}, {} bytes, subdivisions={})",
+        meta.database_type, meta.size_bytes, meta.has_subdivisions
+    );
+    Ok(ApiResponse::json(status, StatusCode::OK))
+}
+
+/// Delete the uploaded Geo-IP database (falling back to any configured local file)
+#[cfg_attr(feature = "openapi", utoipa::path(
+    delete,
+    path = "/api/v1/device-posture/geoip/database",
+    tag = "device posture",
+    responses(
+        (status = 200, description = "Uploaded Geo-IP database deleted and runtime reloaded.", body = ApiGeoIpStatus),
+    ),
+    security(("cookie" = []), ("api_token" = []))
+))]
+pub async fn delete_geoip_database(
+    _admin: AdminRole,
+    State(appstate): State<AppState>,
+) -> ApiResult {
+    let removed = GeoIpDatabaseRecord::delete(&appstate.pool).await?;
+    appstate.geoip.reload_fallback_only();
+    if removed {
+        let locations = LocationPostures::all_with_postures(&appstate.pool).await?;
+        policies_changed(locations);
+        info!("Deleted uploaded Geo-IP database; reloaded fallback configuration");
+    }
+    Ok(ApiResponse::json(appstate.geoip.status(), StatusCode::OK))
+}
+
+#[derive(Debug, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::IntoParams))]
+pub struct GeoIpLookupQuery {
+    /// IPv4 or IPv6 address to look up.
+    pub ip: String,
+}
+
+/// Look up an IPv4 or IPv6 address using the active Geo-IP database and overrides
+#[cfg_attr(feature = "openapi", utoipa::path(
+    get,
+    path = "/api/v1/device-posture/geoip/lookup",
+    tag = "device posture",
+    params(GeoIpLookupQuery),
+    responses(
+        (status = 200, description = "Geo-IP lookup result.", body = ApiGeoIpLookup),
+        (status = 400, description = "Invalid IP address query parameter.", body = ApiErrorResponse),
+    ),
+    security(("cookie" = []), ("api_token" = []))
+))]
+pub async fn geoip_lookup(
+    _admin: AdminRole,
+    State(appstate): State<AppState>,
+    Query(query): Query<GeoIpLookupQuery>,
+) -> ApiResult {
+    let trimmed = query.ip.trim();
+    let ip: IpAddr = trimmed
+        .parse()
+        .map_err(|_| WebError::BadRequest(format!("Invalid IP address: {trimmed}")))?;
+    let outcome = appstate.geoip.lookup(ip);
+    Ok(ApiResponse::json(
+        ApiGeoIpLookup {
+            ip: ip.to_string(),
+            loaded: outcome.loaded,
+            found: outcome.found,
+            geo_ip: outcome.geo_ip,
+        },
+        StatusCode::OK,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::copy_name;
+    use super::{copy_name, sanitize_geoip_filename};
+    use axum::http::{HeaderMap, HeaderValue};
 
     #[test]
     fn copy_names_fit() {
@@ -650,5 +823,18 @@ mod tests {
         let copy = copy_name(&long);
         assert_eq!(copy.chars().count(), 64);
         assert!(copy.ends_with(" (copy)"));
+    }
+
+    #[test]
+    fn sanitize_filename_strips_paths_and_unsafe_chars() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(sanitize_geoip_filename(&headers), "geoip.mmdb");
+        headers.insert(
+            "x-geoip-filename",
+            HeaderValue::from_static("../../etc/GeoLite2-City.mmdb"),
+        );
+        assert_eq!(sanitize_geoip_filename(&headers), "GeoLite2-City.mmdb");
+        headers.insert("x-geoip-filename", HeaderValue::from_static(".."));
+        assert_eq!(sanitize_geoip_filename(&headers), "geoip.mmdb");
     }
 }

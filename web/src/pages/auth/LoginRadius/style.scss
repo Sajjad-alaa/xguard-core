@@ -12,8 +12,8 @@
     gap: var(--spacing-sm);
     padding: var(--spacing-sm) var(--spacing-md);
     border-radius: var(--border-radius-md);
-    background: var(--bg-surface-secondary, rgba(59, 130, 246, 0.08));
-    border: 1px solid var(--border-subtle, rgba(59, 130, 246, 0.25));
+    background: var(--bg-surface-secondary);
+    border: 1px solid var(--border-subtle);
     font: var(--t-body-sm);
     color: var(--fg-secondary);
 
@@ -21,7 +21,7 @@
       width: 8px;
       height: 8px;
       border-radius: 50%;
-      background: var(--fg-primary, #3b82f6);
+      background: var(--fg-action);
       flex-shrink: 0;
       animation: radius-pulse 1.5s ease-in-out infinite;
     }
@@ -34,6 +34,7 @@
     opacity: 1;
     transform: scale(1);
   }
+
   50% {
     opacity: 0.4;
     transform: scale(0.85);

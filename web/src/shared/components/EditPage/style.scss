@@ -5,6 +5,12 @@
     & > .main-content {
       grid-column: 1 / 7;
       grid-row: 1;
+      max-width: var(--edit-page-max-width, none);
+      width: 100%;
+
+      @media (width <= 1100px) {
+        grid-column: 1 / -1;
+      }
 
       & > .edit-header {
         padding-bottom: var(--spacing-2xl);
@@ -17,5 +23,12 @@
         padding: var(--spacing-xl);
       }
     }
+  }
+}
+
+.edit-page.edit-page-wide .page-content {
+  & > .layout-grid > .main-content {
+    grid-column: 1 / 13;
+    max-width: var(--edit-page-max-width, 1380px);
   }
 }

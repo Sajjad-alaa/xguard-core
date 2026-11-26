@@ -800,3 +800,43 @@ fn db_challenge_ip_throttle_and_sig_failure_log_throttle_work() {
         Some(0)
     );
 }
+
+#[test]
+fn ip_roaming_forces_full_report_instead_of_heartbeat() {
+    use std::net::{IpAddr, Ipv4Addr};
+
+    let t0 = Instant::now();
+    let mut store = store(t0, PostureAction::Disconnect);
+    let initial_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10));
+    let roamed_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 25));
+
+    // Initial full report establishes digest and last_ip.
+    let nonce1 = store.challenge(&KEY, 0, t0).unwrap().nonce;
+    assert_eq!(
+        store.begin_report_from_ip(&KEY, &nonce1, 1, None, 0, Some(initial_ip), t0),
+        Ok(ReportPlan::Evaluate)
+    );
+    assert_eq!(
+        store.apply_evaluation(&KEY, &[], DIGEST.into(), 0, t0),
+        None
+    );
+    store.set_last_ip(&KEY, Some(initial_ip));
+    assert_eq!(store.last_ip(&KEY), Some(initial_ip));
+
+    // Same IP + matching digest can take fast heartbeat path.
+    let t1 = t0 + Duration::from_secs(60);
+    let c2 = store.challenge(&KEY, 0, t1).unwrap();
+    assert!(!c2.full_report_required);
+    assert_eq!(
+        store.begin_report_from_ip(&KEY, &c2.nonce, 2, Some(DIGEST), 0, Some(initial_ip), t1),
+        Ok(ReportPlan::Heartbeat)
+    );
+
+    // Different IP + matching digest must force full report so Geo-IP re-evaluates cleanly.
+    let t2 = t1 + Duration::from_secs(60);
+    let c3 = store.challenge(&KEY, 0, t2).unwrap();
+    assert_eq!(
+        store.begin_report_from_ip(&KEY, &c3.nonce, 3, Some(DIGEST), 0, Some(roamed_ip), t2),
+        Ok(ReportPlan::FullRequired)
+    );
+}

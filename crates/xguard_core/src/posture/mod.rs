@@ -26,6 +26,7 @@ pub mod continuous;
 pub mod custom_checks;
 pub mod evaluate;
 pub mod facts;
+pub mod geoip;
 pub mod hwkey;
 pub mod policy;
 pub mod probes;
@@ -34,6 +35,8 @@ pub mod worker;
 
 #[cfg(test)]
 mod tests;
+
+use std::net::IpAddr;
 
 use chrono::{NaiveDateTime, TimeDelta, Utc};
 use sqlx::PgConnection;
@@ -48,7 +51,8 @@ use xguard_proto::client_types::DevicePostureFacts;
 
 pub use self::{
     evaluate::{PostureResult, evaluate, evaluate_with_hwkey},
-    facts::PostureFacts,
+    facts::{GeoIpFact, PostureFacts},
+    geoip::GeoIpService,
 };
 
 /// Builds the wire `PostureProbeConfig` for `location_id`, `None` when nothing needs probing.
@@ -112,12 +116,36 @@ pub async fn evaluate_connection_with_hwkey(
     reported: Option<&DevicePostureFacts>,
     hardware_key: Option<&DeviceHardwareKey>,
 ) -> sqlx::Result<Option<PostureCheck>> {
+    evaluate_connection_with_geoip(conn, location_id, reported, hardware_key, None, None).await
+}
+
+/// Like [`evaluate_connection_with_hwkey`], stamping server-observed `client_ip` and Geo-IP facts.
+pub async fn evaluate_connection_with_geoip(
+    conn: &mut PgConnection,
+    location_id: Id,
+    reported: Option<&DevicePostureFacts>,
+    hardware_key: Option<&DeviceHardwareKey>,
+    client_ip: Option<IpAddr>,
+    geoip: Option<&GeoIpService>,
+) -> sqlx::Result<Option<PostureCheck>> {
     let policies = DevicePosture::find_for_location(&mut *conn, location_id).await?;
     if policies.is_empty() {
         return Ok(None);
     }
-    let facts = reported.map(PostureFacts::from_proto);
-    let result = evaluate_with_hwkey(&policies, facts.as_ref(), hardware_key, Utc::now().date_naive());
+    let facts = reported.map(|r| {
+        let mut f = PostureFacts::from_proto(r);
+        if let Some(ip) = client_ip {
+            let empty = GeoIpService::empty();
+            f.stamp_geoip(Some(ip), geoip.unwrap_or(&empty));
+        }
+        f
+    });
+    let result = evaluate_with_hwkey(
+        &policies,
+        facts.as_ref(),
+        hardware_key,
+        Utc::now().date_naive(),
+    );
     Ok(Some(PostureCheck { result, facts }))
 }
 
@@ -132,11 +160,46 @@ pub async fn commit_and_check_facts(
     facts_json: &serde_json::Value,
     reported_at: NaiveDateTime,
 ) -> sqlx::Result<Option<PostureCheck>> {
+    commit_and_check_facts_with_geoip(
+        conn,
+        location_id,
+        device_id,
+        facts_json,
+        reported_at,
+        None,
+        None,
+    )
+    .await
+}
+
+/// Like [`commit_and_check_facts`], refreshing `geo_ip` from the current `GeoIpService` against
+/// the desktop client's MFA-start IP (never the MFA-completing caller's IP).
+pub async fn commit_and_check_facts_with_geoip(
+    conn: &mut PgConnection,
+    location_id: Id,
+    device_id: Id,
+    facts_json: &serde_json::Value,
+    reported_at: NaiveDateTime,
+    fallback_ip: Option<IpAddr>,
+    geoip: Option<&GeoIpService>,
+) -> sqlx::Result<Option<PostureCheck>> {
     let policies = DevicePosture::find_for_location(&mut *conn, location_id).await?;
     if policies.is_empty() {
         return Ok(None);
     }
-    let facts = PostureFacts::from_json(facts_json);
+    let mut facts = PostureFacts::from_json(facts_json);
+    if let Some(ref mut f) = facts {
+        let effective_ip = f
+            .client_ip
+            .as_deref()
+            .and_then(|s| s.parse::<IpAddr>().ok())
+            .or(fallback_ip);
+        if let Some(ip) = effective_ip
+            && let Some(geoip) = geoip
+        {
+            f.stamp_geoip(Some(ip), geoip);
+        }
+    }
     if let Some(result) = continuous::quarantine_failure(&mut *conn, device_id, location_id).await?
     {
         return Ok(Some(PostureCheck { result, facts }));
@@ -173,11 +236,30 @@ pub async fn check_connection(
     device_id: Id,
     reported: Option<&DevicePostureFacts>,
 ) -> sqlx::Result<Option<PostureCheck>> {
+    check_connection_with_geoip(conn, location_id, device_id, reported, None, None).await
+}
+
+/// Like [`check_connection`], stamping server-observed `client_ip` and Geo-IP facts.
+pub async fn check_connection_with_geoip(
+    conn: &mut PgConnection,
+    location_id: Id,
+    device_id: Id,
+    reported: Option<&DevicePostureFacts>,
+    client_ip: Option<IpAddr>,
+    geoip: Option<&GeoIpService>,
+) -> sqlx::Result<Option<PostureCheck>> {
     let policies = DevicePosture::find_for_location(&mut *conn, location_id).await?;
     if policies.is_empty() {
         return Ok(None);
     }
-    let facts = reported.map(PostureFacts::from_proto);
+    let facts = reported.map(|r| {
+        let mut f = PostureFacts::from_proto(r);
+        if let Some(ip) = client_ip {
+            let empty = GeoIpService::empty();
+            f.stamp_geoip(Some(ip), geoip.unwrap_or(&empty));
+        }
+        f
+    });
     if let Some(result) = continuous::quarantine_failure(&mut *conn, device_id, location_id).await?
     {
         // Quarantined: refused whatever the facts say, and the stored snapshot (the last
@@ -208,6 +290,17 @@ pub async fn check_stored_snapshot(
     location_id: Id,
     device_id: Id,
 ) -> sqlx::Result<PostureResult> {
+    check_stored_snapshot_with_geoip(conn, location_id, device_id, None, None).await
+}
+
+/// Like [`check_stored_snapshot`], refreshing `geo_ip` against `GeoIpService` when available.
+pub async fn check_stored_snapshot_with_geoip(
+    conn: &mut PgConnection,
+    location_id: Id,
+    device_id: Id,
+    fallback_ip: Option<IpAddr>,
+    geoip: Option<&GeoIpService>,
+) -> sqlx::Result<PostureResult> {
     let policies = DevicePosture::find_for_location(&mut *conn, location_id).await?;
     if policies.is_empty() {
         return Ok(PostureResult::Pass);
@@ -227,7 +320,17 @@ pub async fn check_stored_snapshot(
             "the device posture report is too old; connect again".into(),
         ]));
     }
-    let facts = PostureFacts::from_json(&snapshot.facts);
+    let mut facts = PostureFacts::from_json(&snapshot.facts);
+    if let (Some(f), Some(geoip)) = (&mut facts, geoip) {
+        let effective_ip = f
+            .client_ip
+            .as_deref()
+            .and_then(|s| s.parse::<IpAddr>().ok())
+            .or(fallback_ip);
+        if let Some(ip) = effective_ip {
+            f.stamp_geoip(Some(ip), geoip);
+        }
+    }
     let hwkey = DeviceHardwareKey::find_by_device(&mut *conn, device_id).await?;
     let result = evaluate_with_hwkey(&policies, facts.as_ref(), hwkey.as_ref(), now.date_naive());
     if result.is_pass() != snapshot.compliant {

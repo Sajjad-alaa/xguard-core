@@ -911,11 +911,12 @@ async fn test_device_hardware_key_view_and_admin_revoke(
     assert_eq!(body["fingerprint"], fingerprint);
     assert!(!body["revoked_at"].is_null());
 
-    let tokens_left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pollingtoken WHERE device_id = $1")
-        .bind(device.id)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+    let tokens_left: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM pollingtoken WHERE device_id = $1")
+            .bind(device.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     assert_eq!(tokens_left, 0);
     let mfa_sessions_left: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM vpn_client_mfa_session WHERE device_id = $1")
@@ -1012,7 +1013,11 @@ async fn custom_checks_and_av_catalog_api_roundtrip(_: PgPoolOptions, options: P
             }
         ]
     });
-    let resp = client.post("/api/v1/device-posture").json(&body).send().await;
+    let resp = client
+        .post("/api/v1/device-posture")
+        .json(&body)
+        .send()
+        .await;
     assert_eq!(resp.status(), StatusCode::CREATED);
     let created: Value = resp.json().await;
     let win = &created["os_rules"][0];
@@ -1022,11 +1027,13 @@ async fn custom_checks_and_av_catalog_api_roundtrip(_: PgPoolOptions, options: P
     assert_eq!(win["defender_signature_max_age_days"], 3);
     let groups = win["custom_check_groups"].as_array().unwrap();
     assert_eq!(groups.len(), 1);
-    assert_eq!(
-        groups[0]["conditions"][1]["path"],
-        "HKLM\\SOFTWARE\\Corp"
+    assert_eq!(groups[0]["conditions"][1]["path"], "HKLM\\SOFTWARE\\Corp");
+    assert!(
+        groups[0]["conditions"][0]["id"]
+            .as_str()
+            .unwrap()
+            .starts_with("cc_")
     );
-    assert!(groups[0]["conditions"][0]["id"].as_str().unwrap().starts_with("cc_"));
 
     // Invalid custom checks are refused with 400.
     for invalid in [
@@ -1041,4 +1048,313 @@ async fn custom_checks_and_av_catalog_api_roundtrip(_: PgPoolOptions, options: P
             .await;
         assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST, "{invalid}");
     }
+}
+
+/// Builds a compact, valid MaxMind DB v2 binary mapping `198.51.100.0/24` to US / US-CA /
+/// San Francisco with `GeoLite2-City` metadata (24-bit IPv4 search tree).
+fn synthetic_city_mmdb_for_test_net() -> Vec<u8> {
+    fn write_ctrl_len(type_num: u8, len: usize, out: &mut Vec<u8>) {
+        if len < 29 {
+            out.push((type_num << 5) | (len as u8));
+        } else {
+            out.push((type_num << 5) | 29);
+            out.push((len - 29) as u8);
+        }
+    }
+    fn write_utf8(s: &str, out: &mut Vec<u8>) {
+        write_ctrl_len(2, s.len(), out);
+        out.extend_from_slice(s.as_bytes());
+    }
+    fn write_u16(v: u16, out: &mut Vec<u8>) {
+        let bytes = v.to_be_bytes();
+        let start = bytes.iter().position(|&b| b != 0).unwrap_or(bytes.len());
+        write_ctrl_len(5, bytes.len() - start, out);
+        out.extend_from_slice(&bytes[start..]);
+    }
+    fn write_u32(v: u32, out: &mut Vec<u8>) {
+        let bytes = v.to_be_bytes();
+        let start = bytes.iter().position(|&b| b != 0).unwrap_or(bytes.len());
+        write_ctrl_len(6, bytes.len() - start, out);
+        out.extend_from_slice(&bytes[start..]);
+    }
+    fn write_u64(v: u64, out: &mut Vec<u8>) {
+        let bytes = v.to_be_bytes();
+        let start = bytes.iter().position(|&b| b != 0).unwrap_or(bytes.len());
+        out.push((bytes.len() - start) as u8);
+        out.push(2); // ext 2 -> type 9 (uint64)
+        out.extend_from_slice(&bytes[start..]);
+    }
+
+    // 24 nodes for 198.51.100.0/24 -> record (24 + 16 + 0 = 40) points to data section offset 0.
+    let prefix_octets: [u8; 3] = [198, 51, 100];
+    let node_count: u32 = 24;
+    let empty_rec: u32 = node_count;
+    let leaf_rec: u32 = node_count + 16;
+
+    let mut out = Vec::new();
+    for bit_idx in 0..24u32 {
+        let bit = ((prefix_octets[(bit_idx / 8) as usize] >> (7 - (bit_idx % 8))) & 1) == 1;
+        let match_target = if bit_idx == 23 { leaf_rec } else { bit_idx + 1 };
+        let (left, right) = if bit {
+            (empty_rec, match_target)
+        } else {
+            (match_target, empty_rec)
+        };
+        let lb = left.to_be_bytes();
+        let rb = right.to_be_bytes();
+        out.extend_from_slice(&lb[1..4]);
+        out.extend_from_slice(&rb[1..4]);
+    }
+    // 16-byte separator
+    out.extend_from_slice(&[0u8; 16]);
+
+    // Record data map: country, subdivisions (ext array type 11 -> ext 4), city.
+    write_ctrl_len(7, 3, &mut out);
+    write_utf8("country", &mut out);
+    write_ctrl_len(7, 2, &mut out);
+    write_utf8("iso_code", &mut out);
+    write_utf8("US", &mut out);
+    write_utf8("names", &mut out);
+    write_ctrl_len(7, 1, &mut out);
+    write_utf8("en", &mut out);
+    write_utf8("United States", &mut out);
+
+    write_utf8("subdivisions", &mut out);
+    out.push(1); // type 0 (ext) + array len 1
+    out.push(4); // ext 4 -> type 11 (array)
+    write_ctrl_len(7, 2, &mut out);
+    write_utf8("iso_code", &mut out);
+    write_utf8("CA", &mut out);
+    write_utf8("names", &mut out);
+    write_ctrl_len(7, 1, &mut out);
+    write_utf8("en", &mut out);
+    write_utf8("California", &mut out);
+
+    write_utf8("city", &mut out);
+    write_ctrl_len(7, 1, &mut out);
+    write_utf8("names", &mut out);
+    write_ctrl_len(7, 1, &mut out);
+    write_utf8("en", &mut out);
+    write_utf8("San Francisco", &mut out);
+
+    out.extend_from_slice(b"\xab\xcd\xefMaxMind.com");
+    write_ctrl_len(7, 7, &mut out);
+    write_utf8("node_count", &mut out);
+    write_u32(node_count, &mut out);
+    write_utf8("record_size", &mut out);
+    write_u16(24, &mut out);
+    write_utf8("ip_version", &mut out);
+    write_u16(4, &mut out);
+    write_utf8("database_type", &mut out);
+    write_utf8("GeoLite2-City", &mut out);
+    write_utf8("binary_format_major_version", &mut out);
+    write_u16(2, &mut out);
+    write_utf8("binary_format_minor_version", &mut out);
+    write_u16(0, &mut out);
+    write_utf8("build_epoch", &mut out);
+    write_u64(1_760_000_000, &mut out);
+
+    out
+}
+
+#[sqlx::test]
+async fn test_device_posture_geoip_api(_: PgPoolOptions, options: PgConnectOptions) {
+    use reqwest::header::{CONTENT_TYPE, HeaderName};
+
+    let pool = setup_pool(options).await;
+    let (mut client, _state) = make_test_client(pool.clone()).await;
+
+    // Non-admin user receives 403 on all Geo-IP endpoints.
+    client.login_user("hpotter", "pass123").await;
+    assert_eq!(
+        client
+            .get("/api/v1/device-posture/geoip/status")
+            .send()
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        client
+            .get("/api/v1/device-posture/geoip/lookup?ip=198.51.100.10")
+            .send()
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        client
+            .put("/api/v1/device-posture/geoip/database")
+            .body(b"ignored".to_vec())
+            .send()
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        client
+            .delete("/api/v1/device-posture/geoip/database")
+            .send()
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    authenticate_admin(&mut client).await;
+
+    // Policy CRUD preserves & normalizes Geo-IP fields and validates invalid inputs.
+    let geo_policy = json!({
+        "name": "Geo Posture",
+        "geo_allowed_countries": ["us", "gb"],
+        "geo_blocked_countries": ["kp"],
+        "geo_allowed_regions": ["us-ca", "GB-LND"],
+        "geo_blocked_regions": ["us-tx"],
+        "geo_allow_private_ips": true
+    });
+    let created_resp = client
+        .post("/api/v1/device-posture")
+        .json(&geo_policy)
+        .send()
+        .await;
+    assert_eq!(created_resp.status(), StatusCode::CREATED);
+    let created: Value = created_resp.json().await;
+    let policy_id = created["id"].as_i64().unwrap();
+    assert_eq!(created["geo_allowed_countries"], json!(["GB", "US"]));
+    assert_eq!(created["geo_blocked_countries"], json!(["KP"]));
+    assert_eq!(created["geo_allowed_regions"], json!(["GB-LND", "US-CA"]));
+    assert_eq!(created["geo_blocked_regions"], json!(["US-TX"]));
+    assert_eq!(created["geo_allow_private_ips"], true);
+
+    let fetched: Value = client
+        .get(format!("/api/v1/device-posture/{policy_id}"))
+        .send()
+        .await
+        .json()
+        .await;
+    assert_eq!(fetched["geo_allowed_countries"], json!(["GB", "US"]));
+    assert_eq!(fetched["geo_allow_private_ips"], true);
+
+    for bad_geo in [
+        json!({"name": "bad1", "geo_allowed_countries": ["USA"]}),
+        json!({"name": "bad2", "geo_allowed_countries": ["US"], "geo_blocked_countries": ["US"]}),
+        json!({"name": "bad3", "geo_blocked_countries": ["DE"], "geo_allowed_regions": ["DE-BE"]}),
+    ] {
+        assert_eq!(
+            client
+                .post("/api/v1/device-posture")
+                .json(&bad_geo)
+                .send()
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST,
+            "{bad_geo}"
+        );
+    }
+
+    // Initially unloaded.
+    let initial_status: Value = client
+        .get("/api/v1/device-posture/geoip/status")
+        .send()
+        .await
+        .json()
+        .await;
+    assert_eq!(initial_status["loaded"], false);
+    assert_eq!(initial_status["source"], "none");
+
+    // Corrupt MMDB upload is refused.
+    let bad_upload = client
+        .put("/api/v1/device-posture/geoip/database")
+        .header(CONTENT_TYPE, "application/octet-stream")
+        .body(b"corrupt-bytes".to_vec())
+        .send()
+        .await;
+    assert_eq!(bad_upload.status(), StatusCode::BAD_REQUEST);
+
+    // Valid synthetic MMDB upload is validated, sanitized, stored, and hot-reloaded.
+    let mmdb_bytes = synthetic_city_mmdb_for_test_net();
+    let expected_len = mmdb_bytes.len() as i64;
+    let upload_resp = client
+        .put("/api/v1/device-posture/geoip/database")
+        .header(CONTENT_TYPE, "application/octet-stream")
+        .header(
+            HeaderName::from_static("x-geoip-filename"),
+            "../../evil/GeoLite2-City.mmdb",
+        )
+        .body(mmdb_bytes)
+        .send()
+        .await;
+    assert_eq!(upload_resp.status(), StatusCode::OK);
+    let uploaded: Value = upload_resp.json().await;
+    assert_eq!(uploaded["loaded"], true);
+    assert_eq!(uploaded["source"], "uploaded");
+    assert_eq!(uploaded["filename"], "GeoLite2-City.mmdb");
+    assert_eq!(uploaded["database_type"], "GeoLite2-City");
+    assert_eq!(uploaded["has_subdivisions"], true);
+    assert_eq!(uploaded["build_epoch"], 1_760_000_000);
+    assert_eq!(uploaded["size_bytes"], expected_len);
+    assert_eq!(uploaded["sha256"].as_str().unwrap().len(), 64);
+
+    // Lookup mapped public IP, private IP, unmapped public IP, and invalid IP.
+    let found_resp: Value = client
+        .get("/api/v1/device-posture/geoip/lookup?ip=198.51.100.10")
+        .send()
+        .await
+        .json()
+        .await;
+    assert_eq!(found_resp["ip"], "198.51.100.10");
+    assert_eq!(found_resp["loaded"], true);
+    assert_eq!(found_resp["found"], true);
+    assert_eq!(found_resp["geo_ip"]["country_code"], "US");
+    assert_eq!(found_resp["geo_ip"]["region_code"], "US-CA");
+    assert_eq!(found_resp["geo_ip"]["city"], "San Francisco");
+    assert_eq!(found_resp["geo_ip"]["is_private"], false);
+
+    let private_resp: Value = client
+        .get("/api/v1/device-posture/geoip/lookup?ip=10.20.30.40")
+        .send()
+        .await
+        .json()
+        .await;
+    assert_eq!(private_resp["loaded"], true);
+    assert_eq!(private_resp["found"], false);
+    assert_eq!(private_resp["geo_ip"]["is_private"], true);
+
+    let missing_resp: Value = client
+        .get("/api/v1/device-posture/geoip/lookup?ip=8.8.8.8")
+        .send()
+        .await
+        .json()
+        .await;
+    assert_eq!(missing_resp["loaded"], true);
+    assert_eq!(missing_resp["found"], false);
+    assert!(missing_resp["geo_ip"].is_null());
+
+    assert_eq!(
+        client
+            .get("/api/v1/device-posture/geoip/lookup?ip=not-an-ip")
+            .send()
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // Delete reverts to unloaded state.
+    let deleted: Value = client
+        .delete("/api/v1/device-posture/geoip/database")
+        .send()
+        .await
+        .json()
+        .await;
+    assert_eq!(deleted["loaded"], false);
+    assert_eq!(deleted["source"], "none");
+
+    let after_delete: Value = client
+        .get("/api/v1/device-posture/geoip/lookup?ip=198.51.100.10")
+        .send()
+        .await
+        .json()
+        .await;
+    assert_eq!(after_delete["loaded"], false);
+    assert_eq!(after_delete["found"], false);
+    assert!(after_delete["geo_ip"].is_null());
 }

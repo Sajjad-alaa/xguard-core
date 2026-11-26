@@ -1,4 +1,4 @@
-import type { HTMLProps, PropsWithChildren } from 'react';
+import type { CSSProperties, HTMLProps, PropsWithChildren } from 'react';
 import { LayoutGrid } from '../LayoutGrid/LayoutGrid';
 import { Page } from '../Page/Page';
 import './style.scss';
@@ -14,6 +14,8 @@ type Props = {
   headerProps: EditHeaderProps;
   links?: BreadcrumbsProps['links'];
   onBack?: BreadcrumbsProps['onBack'];
+  wide?: boolean;
+  maxWidth?: string | number;
 } & PropsWithChildren &
   HTMLProps<HTMLDivElement>;
 
@@ -24,10 +26,27 @@ export const EditPage = ({
   links,
   onBack,
   headerProps,
+  wide = false,
+  maxWidth,
+  style,
   ...containerProps
 }: Props) => {
+  const pageStyle: CSSProperties | undefined =
+    maxWidth !== undefined
+      ? ({
+          ...style,
+          '--edit-page-max-width':
+            typeof maxWidth === 'number' ? `${maxWidth}px` : maxWidth,
+        } as CSSProperties)
+      : style;
+
   return (
-    <Page title={pageTitle} className={clsx('edit-page', className)} {...containerProps}>
+    <Page
+      title={pageTitle}
+      className={clsx('edit-page', { 'edit-page-wide': wide }, className)}
+      style={pageStyle}
+      {...containerProps}
+    >
       {isPresent(links) && <Breadcrumbs links={links} onBack={onBack} />}
       <LayoutGrid>
         <div className="main-content">

@@ -36,7 +36,7 @@
       width: 100%;
       height: 8px;
       border-radius: 999px;
-      background: var(--bg-surface-tertiary, rgba(128, 128, 128, 0.16));
+      background: var(--bg-surface-tertiary);
       overflow: hidden;
       margin-top: var(--spacing-md);
 
@@ -46,15 +46,15 @@
         transition: width 240ms ease;
 
         &.status-healthy {
-          background: var(--fg-success, #22c55e);
+          background: var(--fg-success);
         }
 
         &.status-warning {
-          background: var(--fg-warning, #f59e0b);
+          background: var(--fg-warning);
         }
 
         &.status-exceeded {
-          background: var(--fg-critical, #ef4444);
+          background: var(--fg-critical);
         }
       }
     }

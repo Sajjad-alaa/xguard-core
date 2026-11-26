@@ -1,7 +1,38 @@
 import { m } from '../../../../paraglide/messages';
-import type { DevicePostureFacts } from '../../../api/types';
+import type { DevicePostureFacts, GeoIpFact } from '../../../api/types';
 
 export type FactRow = { label: string; value: string };
+
+export type FailedCheckInfo = {
+  code: string;
+  label: string;
+  description?: string;
+};
+
+export const failedCheckDetails = (check: string): FailedCheckInfo => {
+  switch (check) {
+    case 'geo_location':
+      return {
+        code: check,
+        label: m.posture_check_failed_geo_location_label(),
+        description: m.posture_check_failed_geo_location_description(),
+      };
+    default:
+      return { code: check, label: check };
+  }
+};
+
+export const formatGeoIpSummary = (geoIp: GeoIpFact): string => {
+  if (geoIp.is_private) {
+    return m.posture_device_fact_geo_private_network();
+  }
+  const parts = [
+    geoIp.city,
+    geoIp.region_name || geoIp.region_code,
+    geoIp.country_name || geoIp.country_code,
+  ].filter((part): part is string => Boolean(part && part.trim().length > 0));
+  return parts.length > 0 ? parts.join(', ') : m.posture_device_fact_unknown();
+};
 
 const flag = (value: boolean | null | undefined) =>
   value === true
@@ -176,6 +207,65 @@ export const factRows = (facts: Partial<DevicePostureFacts>): FactRow[] => [
           value: text(facts.security_patch_date),
         },
       ]
+    : []),
+  ...(facts.client_ip
+    ? [{ label: m.posture_device_fact_client_ip(), value: facts.client_ip }]
+    : []),
+  ...(facts.geo_ip
+    ? facts.geo_ip.is_private
+      ? [
+          {
+            label: m.posture_device_fact_geo_location(),
+            value: m.posture_device_fact_geo_private_network(),
+          },
+        ]
+      : [
+          ...(facts.geo_ip.country_name || facts.geo_ip.country_code
+            ? [
+                {
+                  label: m.posture_device_fact_geo_country(),
+                  value: [
+                    facts.geo_ip.country_name,
+                    facts.geo_ip.country_code
+                      ? `(${facts.geo_ip.country_code})`
+                      : undefined,
+                  ]
+                    .filter(Boolean)
+                    .join(' '),
+                },
+              ]
+            : []),
+          ...(facts.geo_ip.region_name || facts.geo_ip.region_code
+            ? [
+                {
+                  label: m.posture_device_fact_geo_region(),
+                  value: [
+                    facts.geo_ip.region_name,
+                    facts.geo_ip.region_code
+                      ? `(${facts.geo_ip.region_code})`
+                      : undefined,
+                  ]
+                    .filter(Boolean)
+                    .join(' '),
+                },
+              ]
+            : []),
+          ...(facts.geo_ip.city
+            ? [{ label: m.posture_device_fact_geo_city(), value: facts.geo_ip.city }]
+            : []),
+          ...(!facts.geo_ip.country_name &&
+          !facts.geo_ip.country_code &&
+          !facts.geo_ip.region_name &&
+          !facts.geo_ip.region_code &&
+          !facts.geo_ip.city
+            ? [
+                {
+                  label: m.posture_device_fact_geo_location(),
+                  value: m.posture_device_fact_unknown(),
+                },
+              ]
+            : []),
+        ]
     : []),
   ...probeRows(facts),
 ];

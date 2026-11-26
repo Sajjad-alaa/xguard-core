@@ -1370,6 +1370,16 @@ export interface ApiDevicePosture {
   grace_reports: number;
   /** Continuous checking: what happens when a connected device stops complying. */
   action: DevicePostureAction;
+  /** Geo-IP allowed ISO 3166-1 alpha-2 country codes. */
+  geo_allowed_countries?: string[];
+  /** Geo-IP blocked ISO 3166-1 alpha-2 country codes. */
+  geo_blocked_countries?: string[];
+  /** Geo-IP allowed ISO 3166-2 `<CC>-<SUB>` region codes. */
+  geo_allowed_regions?: string[];
+  /** Geo-IP blocked ISO 3166-2 `<CC>-<SUB>` region codes. */
+  geo_blocked_regions?: string[];
+  /** Whether private/corporate RFC1918/ULA client IPs bypass Geo-IP checks. */
+  geo_allow_private_ips?: boolean;
 }
 
 export type DevicePostureAction = 'alert' | 'disconnect' | 'quarantine';
@@ -1386,6 +1396,41 @@ export interface EditDevicePostureRequest {
   scan_interval: number;
   grace_reports: number;
   action: DevicePostureAction;
+  geo_allowed_countries: string[];
+  geo_blocked_countries: string[];
+  geo_allowed_regions: string[];
+  geo_blocked_regions: string[];
+  geo_allow_private_ips: boolean;
+}
+
+export type GeoIpDatabaseSource = 'uploaded' | 'file' | 'none';
+
+export interface GeoIpFact {
+  country_code?: string;
+  country_name?: string;
+  region_code?: string;
+  region_name?: string;
+  city?: string;
+  is_private: boolean;
+}
+
+export interface ApiGeoIpStatus {
+  loaded: boolean;
+  source: GeoIpDatabaseSource;
+  filename: string | null;
+  database_type: string | null;
+  has_subdivisions: boolean;
+  build_epoch: number | null;
+  size_bytes: number | null;
+  sha256: string | null;
+  uploaded_at: string | null;
+}
+
+export interface ApiGeoIpLookup {
+  ip: string;
+  loaded: boolean;
+  found: boolean;
+  geo_ip: GeoIpFact | null;
 }
 
 export interface DevicePostureVersionOption {
@@ -1483,6 +1528,9 @@ export interface DevicePostureFacts {
   windows_av_products?: WindowsAvStatusFact[];
   catalog_version?: string | null;
   av_signature_age_days?: number | null;
+  // Network & Geo-IP facts.
+  client_ip?: string;
+  geo_ip?: GeoIpFact;
 }
 
 export interface DevicePostureSnapshot {

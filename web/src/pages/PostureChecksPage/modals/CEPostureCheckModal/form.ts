@@ -27,6 +27,18 @@ import {
   continuousSchema,
 } from './continuous';
 import { sanitizeCustomCheckGroups, validateCustomCheckGroups } from './customChecks';
+import {
+  geoIpDefaults,
+  geoIpFromPosture,
+  geoIpSchema,
+  MAX_GEO_COUNTRIES,
+  MAX_GEO_REGIONS,
+  normalizeCountryList,
+  normalizeRegionList,
+  validateGeoIpFields,
+} from './geoip';
+
+export { MAX_GEO_COUNTRIES, MAX_GEO_REGIONS };
 
 /** A dotted version: 1 to 4 numbers, e.g. `14.5` or `10.0.22631`. */
 export const DOTTED_VERSION = /^\d{1,5}(\.\d{1,5}){0,3}$/;
@@ -219,6 +231,8 @@ export const formSchema = z
     trusted_roots: z.string().max(4096).nullable(),
     // Continuous checking (see ./continuous.ts).
     ...continuousSchema,
+    // Geo-IP location policy (see ./geoip.ts).
+    ...geoIpSchema,
   })
   .superRefine((values, ctx) => {
     if (values.watchlist_enabled) {
@@ -336,6 +350,7 @@ export const formSchema = z
         });
       }
     }
+    validateGeoIpFields(values, ctx);
   });
 
 export type FormFields = z.infer<typeof formSchema>;
@@ -446,6 +461,7 @@ export const emptyForm = (): FormFields => ({
   block_remote_tools: false,
   trusted_roots: null,
   ...continuousDefaults(),
+  ...geoIpDefaults(),
 });
 
 /** The enterprise probe settings of a stored desktop rule. */
@@ -537,6 +553,7 @@ export const postureToForm = (
   const roots = posture.trusted_root_sha256 ?? [];
   form.trusted_roots = roots.length > 0 ? roots.join('\n') : null;
   Object.assign(form, continuousFromPosture(posture));
+  Object.assign(form, geoIpFromPosture(posture));
   for (const rule of posture.os_rules) {
     switch (rule.os_type) {
       case 'windows':
@@ -778,5 +795,10 @@ export const formToRequest = (values: FormFields): EditDevicePostureRequest => {
     scan_interval: values.scan_interval,
     grace_reports: values.grace_reports,
     action: values.action,
+    geo_allowed_countries: normalizeCountryList(values.geo_allowed_countries),
+    geo_blocked_countries: normalizeCountryList(values.geo_blocked_countries),
+    geo_allowed_regions: normalizeRegionList(values.geo_allowed_regions),
+    geo_blocked_regions: normalizeRegionList(values.geo_blocked_regions),
+    geo_allow_private_ips: values.geo_allow_private_ips,
   };
 };

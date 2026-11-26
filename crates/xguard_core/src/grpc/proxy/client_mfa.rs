@@ -504,6 +504,7 @@ impl ClientMfaServer {
     /// Shares the continuous posture state of the process (one for all Edge connections).
     #[must_use]
     pub fn with_continuous_posture(mut self, continuous: Arc<ContinuousPosture>) -> Self {
+        self.engine = self.engine.with_geoip(Arc::clone(continuous.geoip()));
         self.continuous = continuous;
         self
     }
@@ -844,7 +845,7 @@ impl ClientMfaServer {
         // Fail fast, before the user is asked for a code, without mutating posture snapshots or
         // revoking existing sessions before MFA proves identity.
         let posture_facts = self
-            .evaluate_start_posture(&location, &device, posture, hwkey.as_ref())
+            .evaluate_start_posture(&location, &device, ip, posture, hwkey.as_ref())
             .await?;
 
         user.verify_mfa_state(&self.pool).await.map_err(|err| {
@@ -868,17 +869,24 @@ impl ClientMfaServer {
         &self,
         location: &WireguardNetwork<Id>,
         device: &Device<Id>,
+        ip: IpAddr,
         posture: Option<&DevicePostureFacts>,
         hwkey: Option<&DeviceHardwareKey>,
     ) -> Result<Option<serde_json::Value>, Status> {
         let mut conn = self.acquire_conn().await?;
-        let Some(check) =
-            posture::evaluate_connection_with_hwkey(&mut conn, location.id, posture, hwkey)
-                .await
-                .map_err(|err| {
-                    error!("Failed to evaluate posture for {location}: {err}");
-                    Status::internal("unexpected error")
-                })?
+        let Some(check) = posture::evaluate_connection_with_geoip(
+            &mut conn,
+            location.id,
+            posture,
+            hwkey,
+            Some(ip),
+            Some(self.continuous.geoip()),
+        )
+        .await
+        .map_err(|err| {
+            error!("Failed to evaluate posture for {location}: {err}");
+            Status::internal("unexpected error")
+        })?
         else {
             return Ok(None);
         };
@@ -913,12 +921,19 @@ impl ClientMfaServer {
         hardware_key_fingerprint: Option<String>,
     ) -> Result<(), Status> {
         let mut conn = self.acquire_conn().await?;
-        let Some(check) = posture::check_connection(&mut conn, location.id, device.id, posture)
-            .await
-            .map_err(|err| {
-                error!("Failed to evaluate posture of device {device} for {location}: {err}");
-                Status::internal("unexpected error")
-            })?
+        let Some(check) = posture::check_connection_with_geoip(
+            &mut conn,
+            location.id,
+            device.id,
+            posture,
+            Some(ip),
+            Some(self.continuous.geoip()),
+        )
+        .await
+        .map_err(|err| {
+            error!("Failed to evaluate posture of device {device} for {location}: {err}");
+            Status::internal("unexpected error")
+        })?
         else {
             return Ok(());
         };

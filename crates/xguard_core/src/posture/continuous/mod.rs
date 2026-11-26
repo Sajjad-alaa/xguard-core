@@ -38,7 +38,7 @@ use std::{
     collections::{HashMap, HashSet},
     net::IpAddr,
     sync::{
-        Mutex, MutexGuard,
+        Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -76,7 +76,7 @@ use self::{
         ReportPlan, Settings, Store, Transition,
     },
 };
-use super::{PostureFacts, PostureResult, evaluate_with_hwkey, hwkey};
+use super::{PostureFacts, PostureResult, evaluate_with_hwkey, geoip::GeoIpService, hwkey};
 use crate::{
     events::{BidiRequestContext, BidiStreamEvent, BidiStreamEventType, DesktopClientMfaEvent},
     mfa_engine::authorize::EventChannels,
@@ -170,6 +170,7 @@ pub struct ContinuousPosture {
     started: Instant,
     rate_limit: AtomicBool,
     hwkey_store: hwkey::HwKeyChallengeStore,
+    geoip: Arc<GeoIpService>,
     /// Throttles challenges before their database lookup.
     db_challenges: Mutex<(
         throttle::KeyedThrottle<String>,
@@ -191,6 +192,7 @@ impl ContinuousPosture {
             started: Instant::now(),
             rate_limit: AtomicBool::new(true),
             hwkey_store: hwkey::HwKeyChallengeStore::new(),
+            geoip: Arc::new(GeoIpService::empty()),
             db_challenges: Mutex::new((
                 throttle::KeyedThrottle::new(
                     DB_CHALLENGE_BURST,
@@ -204,6 +206,25 @@ impl ContinuousPosture {
                 ),
             )),
         }
+    }
+
+    /// Attaches a shared [`GeoIpService`] used for IP enrichment and Geo-IP evaluation.
+    #[must_use]
+    pub fn with_geoip(mut self, geoip: Arc<GeoIpService>) -> Self {
+        self.geoip = geoip;
+        self
+    }
+
+    /// Shared [`GeoIpService`].
+    #[must_use]
+    pub fn geoip(&self) -> &Arc<GeoIpService> {
+        &self.geoip
+    }
+
+    /// Last evaluated client IP for `(device_id, location_id)` if tracked.
+    #[must_use]
+    pub fn last_ip(&self, device_id: Id, location_id: Id) -> Option<IpAddr> {
+        self.store().last_ip(&(device_id, location_id))
     }
 
     /// Challenge and connect replay store for hardware-bound device keys.
@@ -405,6 +426,13 @@ impl ContinuousPosture {
             }
             store.set_credentials(key, &request.pubkey, tokens);
             store.set_hardware_key(&key, active_hwkey);
+            if let Some(addr) = ip {
+                match store.last_ip(&key) {
+                    None => store.set_last_ip(&key, Some(addr)),
+                    Some(prev) if prev != addr => store.invalidate_digest(&key),
+                    Some(_) => {}
+                }
+            }
             if !cached {
                 self.take_rate(&mut store, &key, now)?;
             }
@@ -528,12 +556,13 @@ impl ContinuousPosture {
         }
         let plan = self
             .store()
-            .begin_report(
+            .begin_report_from_ip(
                 &key,
                 &request.nonce,
                 request.sequence,
                 digest,
                 generation,
+                ip,
                 now,
             )
             .map_err(|rejection| {
@@ -609,7 +638,8 @@ impl ContinuousPosture {
     ) -> Result<PostureReportResponse, Status> {
         let (device_id, location_id) = key;
         let digest = facts_digest(raw);
-        let facts = PostureFacts::from_proto(raw);
+        let mut facts = PostureFacts::from_proto(raw);
+        facts.stamp_geoip(ip, &self.geoip);
         let mut conn = pool.acquire().await.map_err(|err| internal(&err))?;
         // The tokens may have changed since the challenge (device removed or re-enrolled).
         let tokens: Vec<String> =
@@ -726,6 +756,7 @@ impl ContinuousPosture {
             }
             store.set_tokens(&key, tokens);
             store.set_hardware_key(&key, active_hwkey_pair);
+            store.set_last_ip(&key, ip);
             let transition =
                 store.apply_evaluation(&key, result.failures(), digest.clone(), generation(), now);
             let Some(state) = store.get(&key) else {
@@ -933,10 +964,14 @@ impl ContinuousPosture {
                     continue;
                 }
             }
-            let hardware_key_fingerprint = self
-                .store()
-                .get(&entry.key)
-                .and_then(|s| s.hardware_key.as_ref().map(|(_, fp)| fp.clone()));
+            let (hardware_key_fingerprint, last_ip) = {
+                let store = self.store();
+                let state = store.get(&entry.key);
+                (
+                    state.and_then(|s| s.hardware_key.as_ref().map(|(_, fp)| fp.clone())),
+                    state.and_then(|s| s.last_ip),
+                )
+            };
             match enforce::failed(
                 pool,
                 channels,
@@ -948,7 +983,7 @@ impl ContinuousPosture {
                     reports_stopped: entry.reports_stopped,
                     log: entry.transition,
                     facts: None,
-                    ip: None,
+                    ip: last_ip,
                     hardware_key_fingerprint,
                 },
             )

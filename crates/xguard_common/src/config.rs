@@ -252,6 +252,16 @@ pub struct XGuardConfig {
     /// When empty, only loopback proxy peers (`127.0.0.1` / `::1`) are trusted.
     #[arg(long, env = "XGUARD_TRUSTED_PROXIES", value_delimiter = ',')]
     pub trusted_proxies: Vec<IpNetwork>,
+
+    /// Path to a MaxMind `.mmdb` database file used when no uploaded database is stored in Postgres.
+    #[arg(long, env = "XGUARD_GEOIP_DB_PATH")]
+    #[serde(default)]
+    pub geoip_db_path: Option<String>,
+
+    /// Path to a JSON file of CIDR-to-GeoIP overrides evaluated before MMDB lookup.
+    #[arg(long, env = "XGUARD_GEOIP_OVERRIDES_PATH")]
+    #[serde(default)]
+    pub geoip_overrides_path: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, ValueEnum)]
@@ -444,6 +454,8 @@ impl XGuardConfig {
             rate_limit_burst: 0,
             android_attestation_status_url: String::new(),
             trusted_proxies: Vec::new(),
+            geoip_db_path: None,
+            geoip_overrides_path: None,
         };
 
         config

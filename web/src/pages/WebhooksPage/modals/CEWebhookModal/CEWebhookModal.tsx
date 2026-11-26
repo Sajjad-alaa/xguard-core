@@ -7,7 +7,7 @@ import {
 } from '../../../../shared/hooks/modalControls/modalsSubjects';
 import { ModalName } from '../../../../shared/hooks/modalControls/modalTypes';
 import type { OpenCEWebhookModal } from '../../../../shared/hooks/modalControls/types';
-import { Modal } from '../../../../shared/xguard-ui/components/Modal/Modal';
+import { DrawerModal } from '../../../../shared/xguard-ui/components/DrawerModal/DrawerModal';
 import { isPresent } from '../../../../shared/xguard-ui/utils/isPresent';
 import './style.scss';
 import { useStore } from '@tanstack/react-form';
@@ -44,8 +44,9 @@ export const CeWebhookModal = () => {
   }, []);
 
   return (
-    <Modal
+    <DrawerModal
       id="ce-webhook-modal"
+      contentClassName="ce-webhook-drawer"
       title={isEdit ? m.modal_ce_webhook_edit_title() : m.modal_ce_webhook_create_title()}
       isOpen={isOpen}
       onClose={() => setOpen(false)}
@@ -54,7 +55,7 @@ export const CeWebhookModal = () => {
       }}
     >
       {isPresent(modalData) && <ModalContent {...modalData} />}
-    </Modal>
+    </DrawerModal>
   );
 };
 

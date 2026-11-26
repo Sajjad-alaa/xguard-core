@@ -4,12 +4,15 @@
 //! well formed: a value that is malformed or too long is dropped (treated as unknown), so it can
 //! never pass a rule, and the stored snapshot stays small.
 
+use std::net::IpAddr;
+
 use chrono::{DateTime, NaiveDate};
 use serde::{Deserialize, Serialize};
 use xguard_common::db::models::device_posture::OsType;
 use xguard_proto::client_types::{DevicePostureFacts, PostureCheckOutcome, PostureOs};
 
 use super::{
+    geoip::GeoIpService,
     probes::{self, MAX_PROCESS_NAME_LEN, MAX_TRUSTED_ROOTS},
     version::{DottedVersion, MAX_VERSION_LEN, parse_client_version},
 };
@@ -102,6 +105,24 @@ pub struct ProcessMatchFact {
     pub signer: Option<String>,
 }
 
+/// Server-resolved Geo-IP details for the device's connecting IP address.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct GeoIpFact {
+    #[serde(default)]
+    pub country_code: Option<String>,
+    #[serde(default)]
+    pub country_name: Option<String>,
+    #[serde(default)]
+    pub region_code: Option<String>,
+    #[serde(default)]
+    pub region_name: Option<String>,
+    #[serde(default)]
+    pub city: Option<String>,
+    #[serde(default)]
+    pub is_private: bool,
+}
+
 /// Validated posture facts, also the JSON stored in `device_posture_snapshot.facts`.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -165,6 +186,12 @@ pub struct PostureFacts {
     pub av_signature_age_days: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub catalog_digest: Option<String>,
+    /// Server-stamped connecting IP address (client-supplied values are never accepted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_ip: Option<String>,
+    /// Server-stamped Geo-IP lookup result for `client_ip`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geo_ip: Option<GeoIpFact>,
 }
 
 /// Keeps a version-like string only when it is short, printable ASCII and starts with a number.
@@ -359,8 +386,25 @@ impl PostureFacts {
                 .catalog_digest
                 .as_deref()
                 .and_then(probes::canonical_thumbprint),
+            client_ip: None,
+            geo_ip: None,
         }
         .shrink()
+    }
+
+    /// Stamps server-observed `client_ip` and resolves `geo_ip` via `geoip`.
+    /// Always overwrites any prior values so client input cannot spoof location.
+    pub fn stamp_geoip(&mut self, ip: Option<IpAddr>, geoip: &GeoIpService) {
+        match ip {
+            Some(addr) => {
+                self.client_ip = Some(addr.to_string());
+                self.geo_ip = geoip.lookup_fact(addr);
+            }
+            None => {
+                self.client_ip = None;
+                self.geo_ip = None;
+            }
+        }
     }
 
     /// Drops optional details when the facts would not fit in a snapshot.

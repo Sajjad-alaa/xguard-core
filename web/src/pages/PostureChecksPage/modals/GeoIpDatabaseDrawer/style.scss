@@ -1,0 +1,157 @@
+#modals-root > .modal-root .drawer-modal.geoip-database-drawer {
+  --max-width: min(600px, 100dvw);
+}
+
+.geoip-drawer-content {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+
+  .geoip-drawer-section {
+    display: flex;
+    flex-direction: column;
+    gap: var(--spacing-md);
+  }
+
+  .geoip-drawer-section-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: var(--spacing-sm);
+  }
+
+  .section-title {
+    margin: 0;
+    font: var(--t-body-md-500);
+    color: var(--fg-primary);
+  }
+
+  .section-subtitle {
+    margin: 0;
+    font: var(--t-body-sm-400);
+    color: var(--fg-secondary);
+    line-height: 1.45;
+  }
+
+  .status-badges {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--spacing-xs);
+  }
+
+  .geoip-meta-card,
+  .geoip-lookup-result {
+    display: flex;
+    flex-direction: column;
+    gap: var(--spacing-sm);
+    padding: var(--spacing-md);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--border-radius-md);
+    background-color: var(--bg-surface-secondary);
+  }
+
+  .meta-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--spacing-md);
+    font: var(--t-body-sm-400);
+  }
+
+  .meta-label {
+    color: var(--fg-secondary);
+  }
+
+  .meta-value {
+    color: var(--fg-primary);
+    font-weight: 500;
+    text-align: right;
+  }
+
+  .meta-sha {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--spacing-xs);
+
+    code {
+      font-family: var(--font-family-jetbrains);
+      font-size: var(--font-size-xs);
+      color: var(--fg-primary);
+    }
+  }
+
+  .meta-actions {
+    display: flex;
+    justify-content: flex-end;
+    padding-top: var(--spacing-sm);
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .geoip-dropzone {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: var(--spacing-md);
+    padding: var(--spacing-xl);
+    border: 1px dashed var(--border-primary);
+    border-radius: var(--border-radius-lg);
+    background-color: var(--bg-surface-secondary);
+    transition:
+      border-color 160ms ease,
+      background-color 160ms ease;
+
+    &.active {
+      border-color: var(--border-action);
+      background-color: var(--bg-action-muted);
+    }
+  }
+
+  .geoip-hidden-input {
+    display: none;
+  }
+
+  .geoip-error {
+    margin: 0;
+    font: var(--t-body-xs-500);
+    color: var(--fg-critical);
+  }
+
+  .geoip-lookup-form {
+    display: grid;
+    grid-template-columns: 1fr auto;
+    align-items: start;
+    gap: var(--spacing-sm);
+  }
+
+  .lookup-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--spacing-sm);
+
+    code {
+      font-family: var(--font-family-jetbrains);
+      font-size: var(--font-size-sm);
+      color: var(--fg-primary);
+    }
+  }
+
+  .lookup-grid {
+    display: flex;
+    flex-direction: column;
+    gap: var(--spacing-xs);
+    padding-top: var(--spacing-xs);
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .geoip-drawer-footer {
+    margin-top: auto;
+    padding-top: var(--spacing-xl);
+    border-top: 1px solid var(--border-subtle);
+    display: flex;
+    justify-content: flex-end;
+  }
+}

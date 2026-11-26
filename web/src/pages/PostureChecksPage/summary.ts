@@ -96,6 +96,30 @@ export const locationItems = (
     icon: 'location',
   }));
 
+export const geoIpItems = (posture: ApiDevicePosture): TableBadgeItem[] => {
+  const items: TableBadgeItem[] = [];
+  for (const code of posture.geo_allowed_countries ?? []) {
+    items.push({ key: `ac-${code}`, label: `+${code}`, variant: 'success' });
+  }
+  for (const code of posture.geo_blocked_countries ?? []) {
+    items.push({ key: `bc-${code}`, label: `-${code}`, variant: 'critical' });
+  }
+  for (const code of posture.geo_allowed_regions ?? []) {
+    items.push({ key: `ar-${code}`, label: `+${code}`, variant: 'additional' });
+  }
+  for (const code of posture.geo_blocked_regions ?? []) {
+    items.push({ key: `br-${code}`, label: `-${code}`, variant: 'warning' });
+  }
+  if (posture.geo_allow_private_ips) {
+    items.push({
+      key: 'private',
+      label: m.posture_checks_geo_private_badge(),
+      variant: 'outlined',
+    });
+  }
+  return items;
+};
+
 export const postureSearchText = (
   posture: ApiDevicePosture,
   locationNames: Map<number, string>,
@@ -107,6 +131,11 @@ export const postureSearchText = (
     posture.min_desktop_client_version ?? '',
     posture.min_mobile_client_version ?? '',
     ...posture.locations.map((id) => locationNames.get(id) ?? `#${id}`),
+    ...(posture.geo_allowed_countries ?? []),
+    ...(posture.geo_blocked_countries ?? []),
+    ...(posture.geo_allowed_regions ?? []),
+    ...(posture.geo_blocked_regions ?? []),
+    posture.geo_allow_private_ips ? 'private lan' : '',
   ]
     .join('\n')
     .toLowerCase();
