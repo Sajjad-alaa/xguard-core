@@ -21,9 +21,7 @@ fn check_printable(value: &str, field: &str) -> Result<String, String> {
         return Err(format!("{field} is required."));
     }
     if trimmed.len() > MAX_FIELD_BYTES {
-        return Err(format!(
-            "{field} must be at most {MAX_FIELD_BYTES} bytes."
-        ));
+        return Err(format!("{field} must be at most {MAX_FIELD_BYTES} bytes."));
     }
     if trimmed.chars().any(char::is_control) {
         return Err(format!("{field} contains control characters."));
@@ -45,6 +43,9 @@ fn has_parent_traversal(path: &str) -> bool {
 fn is_valid_abs_path(path: &str, os: OsType) -> bool {
     match os {
         OsType::Windows => {
+            if path.starts_with("\\\\") || path.starts_with("//") || path.starts_with("\\??\\") {
+                return false;
+            }
             let upper = path.to_ascii_uppercase();
             let env_prefixes = [
                 "%PROGRAMFILES%\\",
@@ -59,7 +60,7 @@ fn is_valid_abs_path(path: &str, os: OsType) -> bool {
             if env_prefixes.iter().any(|p| upper.starts_with(p)) {
                 return true;
             }
-            if path.starts_with("~/") || path.starts_with("~\\") || path.starts_with("\\\\") {
+            if path.starts_with("~/") || path.starts_with("~\\") {
                 return true;
             }
             let bytes = path.as_bytes();
@@ -137,7 +138,10 @@ fn supports_kind(os: OsType, kind: CustomCheckKind) -> bool {
 }
 
 /// Validates and canonicalizes custom check groups for one OS rule.
-pub fn validate_groups(groups: Vec<CustomCheckGroup>, os: OsType) -> Result<Vec<CustomCheckGroup>, String> {
+pub fn validate_groups(
+    groups: Vec<CustomCheckGroup>,
+    os: OsType,
+) -> Result<Vec<CustomCheckGroup>, String> {
     if os == OsType::Ios {
         if !groups.is_empty() {
             return Err(
@@ -187,7 +191,10 @@ pub fn validate_groups(groups: Vec<CustomCheckGroup>, os: OsType) -> Result<Vec<
     Ok(out)
 }
 
-fn validate_condition(cond: CustomCheckCondition, os: OsType) -> Result<CustomCheckCondition, String> {
+fn validate_condition(
+    cond: CustomCheckCondition,
+    os: OsType,
+) -> Result<CustomCheckCondition, String> {
     if !supports_kind(os, cond.kind) {
         return Err(format!(
             "{}: custom check kind {:?} is not supported on this platform.",
@@ -218,10 +225,18 @@ fn validate_condition(cond: CustomCheckCondition, os: OsType) -> Result<CustomCh
         CustomCheckKind::Process => {
             let name = check_printable(cond.name.as_deref().unwrap_or_default(), "Process name")?;
             if name.contains('/') || name.contains('\\') {
-                return Err("Process name must be a binary name (put folders in the optional path field).".into());
+                return Err(
+                    "Process name must be a binary name (put folders in the optional path field)."
+                        .into(),
+                );
             }
             cleaned.name = Some(name);
-            if let Some(raw_path) = cond.path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(raw_path) = cond
+                .path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 cleaned.path = Some(validate_file_path(Some(raw_path), os, "Process path")?);
             }
             cleaned.signer = opt_printable(cond.signer.as_deref(), "Process signer / Team ID")?;
@@ -231,21 +246,29 @@ fn validate_condition(cond: CustomCheckCondition, os: OsType) -> Result<CustomCh
         }
         CustomCheckKind::FileHash => {
             cleaned.path = Some(validate_file_path(cond.path.as_deref(), os, "File path")?);
-            let raw_hash = check_printable(cond.sha256.as_deref().unwrap_or_default(), "File SHA-256")?;
-            cleaned.sha256 = Some(canonical_thumbprint(&raw_hash).ok_or_else(|| {
-                "File SHA-256 must be 64 hexadecimal digits.".to_string()
-            })?);
+            let raw_hash =
+                check_printable(cond.sha256.as_deref().unwrap_or_default(), "File SHA-256")?;
+            cleaned.sha256 = Some(
+                canonical_thumbprint(&raw_hash)
+                    .ok_or_else(|| "File SHA-256 must be 64 hexadecimal digits.".to_string())?,
+            );
         }
         CustomCheckKind::FileVersion => {
             cleaned.path = Some(validate_file_path(cond.path.as_deref(), os, "File path")?);
-            let raw_ver = check_printable(cond.min_version.as_deref().unwrap_or_default(), "Minimum file version")?;
+            let raw_ver = check_printable(
+                cond.min_version.as_deref().unwrap_or_default(),
+                "Minimum file version",
+            )?;
             let ver = DottedVersion::parse_strict(&raw_ver).ok_or_else(|| {
-                "Minimum file version must be a dotted numeric version (e.g. 4.18.24090).".to_string()
+                "Minimum file version must be a dotted numeric version (e.g. 4.18.24090)."
+                    .to_string()
             })?;
             cleaned.min_version = Some(ver.canonical());
         }
         CustomCheckKind::Registry => {
-            cleaned.path = Some(canonicalize_registry_path(cond.path.as_deref().unwrap_or_default())?);
+            cleaned.path = Some(canonicalize_registry_path(
+                cond.path.as_deref().unwrap_or_default(),
+            )?);
             cleaned.registry_value_name =
                 opt_printable(cond.registry_value_name.as_deref(), "Registry value name")?;
             let op = cond.registry_op.unwrap_or(RegistryOperator::Exists);
@@ -255,7 +278,9 @@ fn validate_condition(cond: CustomCheckCondition, os: OsType) -> Result<CustomCh
                     cond.registry_expected.as_deref().unwrap_or_default(),
                     "Expected registry value",
                 )?;
-                if op == RegistryOperator::AtLeast && DottedVersion::parse_strict(&expected).is_none() {
+                if op == RegistryOperator::AtLeast
+                    && DottedVersion::parse_strict(&expected).is_none()
+                {
                     return Err("Registry 'at least' value must be numeric or dotted numeric (e.g. 1 or 10.0.1).".into());
                 }
                 cleaned.registry_expected = Some(expected);
@@ -273,9 +298,15 @@ fn validate_condition(cond: CustomCheckCondition, os: OsType) -> Result<CustomCh
                 cond.name.as_deref().unwrap_or_default(),
                 "Application name or identifier",
             )?);
-            if let Some(raw_ver) = cond.min_version.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(raw_ver) = cond
+                .min_version
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 let ver = DottedVersion::parse_strict(raw_ver).ok_or_else(|| {
-                    "Minimum application version must be a dotted numeric version (e.g. 1.2.3).".to_string()
+                    "Minimum application version must be a dotted numeric version (e.g. 1.2.3)."
+                        .to_string()
                 })?;
                 cleaned.min_version = Some(ver.canonical());
             }
@@ -324,10 +355,7 @@ pub fn describe_condition(cond: &CustomCheckCondition) -> String {
         }
         CustomCheckKind::Registry => {
             let val = cond.registry_value_name.as_deref().unwrap_or("(Default)");
-            format!(
-                "registry {}\\{val}",
-                cond.path.as_deref().unwrap_or("HKLM")
-            )
+            format!("registry {}\\{val}", cond.path.as_deref().unwrap_or("HKLM"))
         }
         CustomCheckKind::Service => {
             format!("service {}", cond.name.as_deref().unwrap_or("unknown"))
@@ -348,11 +376,8 @@ pub fn describe_condition(cond: &CustomCheckCondition) -> String {
 /// Windows AV flag) into the wire `PostureProbeConfig`, or `None` if nothing needs probing.
 #[must_use]
 pub fn build_probe_config(lists: &PostureProbeLists) -> Option<PostureProbeConfig> {
-    let custom_checks: Vec<PostureCustomCheck> = lists
-        .custom_checks
-        .iter()
-        .map(condition_to_proto)
-        .collect();
+    let custom_checks: Vec<PostureCustomCheck> =
+        lists.custom_checks.iter().map(condition_to_proto).collect();
     let catalog_products =
         catalog::proto_products_for(&lists.catalog_product_ids, lists.all_catalog_products);
     let any = !lists.forbidden_processes.is_empty()
@@ -371,11 +396,7 @@ pub fn build_probe_config(lists: &PostureProbeLists) -> Option<PostureProbeConfi
 
 fn condition_to_proto(cond: &CustomCheckCondition) -> PostureCustomCheck {
     PostureCustomCheck {
-        id: if cond.id.is_empty() {
-            cond.canonical_probe_id()
-        } else {
-            cond.id.clone()
-        },
+        id: cond.canonical_probe_id(),
         kind: match cond.kind {
             CustomCheckKind::Process => PostureCustomCheckKind::Process,
             CustomCheckKind::FileExists => PostureCustomCheckKind::FileExists,
@@ -478,7 +499,10 @@ mod tests {
         )
         .unwrap();
         assert!(win[0].conditions[0].id.starts_with("cc_"));
-        assert_eq!(win[0].conditions[2].path.as_deref(), Some("HKLM\\SOFTWARE\\Corp\\Agent"));
+        assert_eq!(
+            win[0].conditions[2].path.as_deref(),
+            Some("HKLM\\SOFTWARE\\Corp\\Agent")
+        );
 
         let mac = validate_groups(
             vec![CustomCheckGroup {
@@ -506,37 +530,86 @@ mod tests {
         );
 
         // Bad: iOS custom check
-        assert!(validate_groups(vec![CustomCheckGroup {
-            id: String::new(),
-            logic: GroupLogic::All,
-            conditions: vec![proc.clone()],
-        }], OsType::Ios).is_err());
+        assert!(
+            validate_groups(
+                vec![CustomCheckGroup {
+                    id: String::new(),
+                    logic: GroupLogic::All,
+                    conditions: vec![proc.clone()],
+                }],
+                OsType::Ios
+            )
+            .is_err()
+        );
 
         // Bad: .. traversal
         let mut bad_path = cond(CustomCheckKind::FileExists);
         bad_path.path = Some("/etc/../shadow".into());
-        assert!(validate_groups(vec![CustomCheckGroup {
-            id: String::new(),
-            logic: GroupLogic::All,
-            conditions: vec![bad_path],
-        }], OsType::Linux).is_err());
+        assert!(
+            validate_groups(
+                vec![CustomCheckGroup {
+                    id: String::new(),
+                    logic: GroupLogic::All,
+                    conditions: vec![bad_path],
+                }],
+                OsType::Linux
+            )
+            .is_err()
+        );
 
         // Bad: HKCU vs HKCR
         let mut bad_reg = cond(CustomCheckKind::Registry);
         bad_reg.path = Some("HKCR\\CLSID\\foo".into());
-        assert!(validate_groups(vec![CustomCheckGroup {
-            id: String::new(),
-            logic: GroupLogic::All,
-            conditions: vec![bad_reg],
-        }], OsType::Windows).is_err());
+        assert!(
+            validate_groups(
+                vec![CustomCheckGroup {
+                    id: String::new(),
+                    logic: GroupLogic::All,
+                    conditions: vec![bad_reg],
+                }],
+                OsType::Windows
+            )
+            .is_err()
+        );
 
         // Bad: non-printable
         let mut bad_ctrl = cond(CustomCheckKind::Service);
         bad_ctrl.name = Some("bad\nservice".into());
-        assert!(validate_groups(vec![CustomCheckGroup {
-            id: String::new(),
-            logic: GroupLogic::All,
-            conditions: vec![bad_ctrl],
-        }], OsType::Linux).is_err());
+        assert!(
+            validate_groups(
+                vec![CustomCheckGroup {
+                    id: String::new(),
+                    logic: GroupLogic::All,
+                    conditions: vec![bad_ctrl],
+                }],
+                OsType::Linux
+            )
+            .is_err()
+        );
+
+        // Bad: UNC, WebDAV, Win32 device namespace, and NT object paths on Windows
+        for bad in [
+            r"\\attacker\share\payload.exe",
+            r"\\attacker@80\DavWWWRoot\payload.dll",
+            r"\\?\C:\Windows\System32\cmd.exe",
+            r"\\.\pipe\xguard",
+            r"\??\C:\Windows\System32\cmd.exe",
+            "//attacker/share/file",
+        ] {
+            let mut bad_win = cond(CustomCheckKind::FileExists);
+            bad_win.path = Some(bad.into());
+            assert!(
+                validate_groups(
+                    vec![CustomCheckGroup {
+                        id: String::new(),
+                        logic: GroupLogic::All,
+                        conditions: vec![bad_win],
+                    }],
+                    OsType::Windows
+                )
+                .is_err(),
+                "path {bad:?} must be rejected on Windows"
+            );
+        }
     }
 }

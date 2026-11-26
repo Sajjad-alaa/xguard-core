@@ -775,8 +775,7 @@ async fn test_legacy_mfa_remote_timeout_sends_terminal_error(
 ) {
     let (server, _location_id, _pubkey, token, _event_rx, _gateway_rx) =
         setup_totp_mfa_server(options).await;
-    let (response_tx, mut response_rx) =
-        EdgeResponseTx::channel(EDGE_RESPONSE_QUEUE_CAPACITY);
+    let (response_tx, mut response_rx) = EdgeResponseTx::channel(EDGE_RESPONSE_QUEUE_CAPACITY);
     server
         .legacy_mfa_remote_with_timeout(
             AwaitRemoteMfaFinishRequest {
@@ -815,8 +814,7 @@ async fn test_legacy_mfa_start_supersedes_parked_waiter_with_defined_result(
 ) {
     let (server, location_id, pubkey, token, _event_rx, _gateway_rx) =
         setup_totp_mfa_server(options).await;
-    let (response_tx, mut response_rx) =
-        EdgeResponseTx::channel(EDGE_RESPONSE_QUEUE_CAPACITY);
+    let (response_tx, mut response_rx) = EdgeResponseTx::channel(EDGE_RESPONSE_QUEUE_CAPACITY);
     server
         .legacy_mfa_remote(
             AwaitRemoteMfaFinishRequest {
@@ -870,8 +868,10 @@ async fn test_legacy_mfa_finish_totp_authorizes_session(
     let location = create_mfa_location(&pool).await;
     create_and_assign_mfa_flow(&pool, location.id).await;
     let mut user = create_user(&pool).await;
-    let secret = vec![1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10];
-    user.totp_secret = Some(secret.clone());
+    user.new_totp_secret(&pool)
+        .await
+        .expect("failed to configure TOTP");
+    let secret = user.totp_secret.clone().unwrap();
     user.totp_enabled = true;
     user.save(&pool).await.expect("failed to configure TOTP");
     let device = create_device(&pool, user.id).await;
@@ -975,8 +975,9 @@ async fn test_legacy_mfa_finish_failure_cap_deletes_session(
     let location = create_mfa_location(&pool).await;
     create_and_assign_mfa_flow(&pool, location.id).await;
     let mut user = create_user(&pool).await;
-    let secret = vec![1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10];
-    user.totp_secret = Some(secret);
+    user.new_totp_secret(&pool)
+        .await
+        .expect("failed to configure TOTP");
     user.totp_enabled = true;
     user.save(&pool).await.expect("failed to configure TOTP");
     let device = create_device(&pool, user.id).await;
@@ -1127,8 +1128,7 @@ async fn test_mfa_flow_remote_wakes_matching_attempt_and_delivers_psk(
     };
     let token = accepted.token;
     let step_attempt_id = first_step.step_attempt_id;
-    let (response_tx, mut response_rx) =
-        EdgeResponseTx::channel(EDGE_RESPONSE_QUEUE_CAPACITY);
+    let (response_tx, mut response_rx) = EdgeResponseTx::channel(EDGE_RESPONSE_QUEUE_CAPACITY);
     server
         .mfa_flow_remote(
             MfaFlowRemoteRequest {
@@ -1309,8 +1309,7 @@ async fn test_mfa_flow_remote_observes_approval_before_registration(
         .is_empty()
     );
 
-    let (response_tx, mut response_rx) =
-        EdgeResponseTx::channel(EDGE_RESPONSE_QUEUE_CAPACITY);
+    let (response_tx, mut response_rx) = EdgeResponseTx::channel(EDGE_RESPONSE_QUEUE_CAPACITY);
     server
         .mfa_flow_remote(
             MfaFlowRemoteRequest {
@@ -1374,8 +1373,7 @@ async fn test_mfa_flow_remote_timeout_cleans_its_waiter(
         .expect("flow start must include an attempt")
         .step_attempt_id;
     let token = accepted.token;
-    let (response_tx, mut response_rx) =
-        EdgeResponseTx::channel(EDGE_RESPONSE_QUEUE_CAPACITY);
+    let (response_tx, mut response_rx) = EdgeResponseTx::channel(EDGE_RESPONSE_QUEUE_CAPACITY);
     server
         .mfa_flow_remote_with_timeout(
             MfaFlowRemoteRequest {
@@ -1415,8 +1413,7 @@ async fn test_mfa_flow_remote_timeout_cleans_its_waiter(
         "remote MFA wait timed out",
     );
 
-    let (response_tx, mut response_rx) =
-        EdgeResponseTx::channel(EDGE_RESPONSE_QUEUE_CAPACITY);
+    let (response_tx, mut response_rx) = EdgeResponseTx::channel(EDGE_RESPONSE_QUEUE_CAPACITY);
     server
         .mfa_flow_remote_with_timeout(
             MfaFlowRemoteRequest {
@@ -1727,8 +1724,7 @@ async fn test_mfa_flow_remote_rejects_non_mobile_step(_: PgPoolOptions, options:
         .first_step
         .expect("flow start must include an attempt")
         .step_attempt_id;
-    let (response_tx, _response_rx) =
-        EdgeResponseTx::channel(EDGE_RESPONSE_QUEUE_CAPACITY);
+    let (response_tx, _response_rx) = EdgeResponseTx::channel(EDGE_RESPONSE_QUEUE_CAPACITY);
     let error = server
         .mfa_flow_remote(
             MfaFlowRemoteRequest {
@@ -1892,8 +1888,10 @@ async fn test_finish_survives_server_restart(_: PgPoolOptions, options: PgConnec
     let location = create_mfa_location(&pool).await;
     create_and_assign_mfa_flow(&pool, location.id).await;
     let mut user = create_user(&pool).await;
-    let secret = vec![1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10];
-    user.totp_secret = Some(secret.clone());
+    user.new_totp_secret(&pool)
+        .await
+        .expect("failed to configure TOTP");
+    let secret = user.totp_secret.clone().unwrap();
     user.totp_enabled = true;
     user.save(&pool).await.expect("failed to configure TOTP");
     let device = create_device(&pool, user.id).await;
@@ -2050,8 +2048,8 @@ mod posture {
         let location = create_mfa_location(&pool).await;
         create_and_assign_mfa_flow(&pool, location.id).await;
         let mut user = create_user(&pool).await;
-        let secret = vec![7u8; 10];
-        user.totp_secret = Some(secret.clone());
+        user.new_totp_secret(&pool).await.unwrap();
+        let secret = user.totp_secret.clone().unwrap();
         user.totp_enabled = true;
         user.save(&pool).await.unwrap();
         let device = create_device(&pool, user.id).await;
@@ -2172,8 +2170,7 @@ mod posture {
         let location = create_mfa_location(&pool).await;
         create_and_assign_mfa_flow(&pool, location.id).await;
         let mut user = create_user(&pool).await;
-        let secret = vec![7u8; 10];
-        user.totp_secret = Some(secret.clone());
+        user.new_totp_secret(&pool).await.unwrap();
         user.totp_enabled = true;
         user.save(&pool).await.unwrap();
         let device = create_device(&pool, user.id).await;
@@ -2181,12 +2178,12 @@ mod posture {
         let posture_id = attach_policy(&pool, location.id, false).await;
         let (server, _event_rx, mut gateway_rx) = make_server(pool.clone());
 
-        let code = || {
+        let code = |secret: &[u8]| {
             let now = SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)
                 .unwrap()
                 .as_secs();
-            totp_custom::<Sha1>(TOTP_CODE_VALIDITY_PERIOD, TOTP_CODE_DIGITS, &secret, now)
+            totp_custom::<Sha1>(TOTP_CODE_VALIDITY_PERIOD, TOTP_CODE_DIGITS, secret, now)
         };
         let start = || async {
             server
@@ -2212,11 +2209,12 @@ mod posture {
             .unwrap()
             .unwrap();
         set_rules(&pool, &posture, true).await;
+        let first_code = code(user.totp_secret.as_ref().unwrap());
         let status = server
             .legacy_mfa_finish(
                 ClientMfaFinishRequest {
                     token: token.clone(),
-                    code: Some(code()),
+                    code: Some(first_code),
                     auth_pub_key: None,
                 },
                 device_info(),
@@ -2257,8 +2255,10 @@ mod posture {
             stored_snapshot.failed_checks
         );
 
-        // A stale report is not accepted either.
+        // A stale report is not accepted either; rotate TOTP secret so the second attempt
+        // uses a fresh single-use code.
         set_rules(&pool, &posture, false).await;
+        user.new_totp_secret(&pool).await.unwrap();
         let token = start().await;
         sqlx::query(
             "UPDATE vpn_client_mfa_session SET created_at = created_at - interval '1 hour'",
@@ -2266,11 +2266,12 @@ mod posture {
         .execute(&pool)
         .await
         .unwrap();
+        let second_code = code(user.totp_secret.as_ref().unwrap());
         let status = server
             .legacy_mfa_finish(
                 ClientMfaFinishRequest {
                     token,
-                    code: Some(code()),
+                    code: Some(second_code),
                     auth_pub_key: None,
                 },
                 device_info(),
@@ -2511,7 +2512,7 @@ mod posture {
         location.mfa_enabled = false;
         location.save(&pool).await.unwrap();
         let mut user = create_user(&pool).await;
-        user.totp_secret = Some(vec![7u8; 10]);
+        user.new_totp_secret(&pool).await.unwrap();
         user.totp_enabled = true;
         user.save(&pool).await.unwrap();
         let device = create_device(&pool, user.id).await;
@@ -2707,15 +2708,15 @@ mod posture {
             .await
             .unwrap();
 
-        // 5. Revoked key returns DeviceRevoked.
+        // 5. Revoked key returns DeviceRevoked for challenges and posture_connect.
         DeviceHardwareKey::revoke(&pool, device.id, user.id)
             .await
             .unwrap()
             .unwrap();
         let revoked_err = server
             .device_key_challenge(DeviceKeyChallengeRequest {
-                pubkey: device.wireguard_pubkey,
-                token,
+                pubkey: device.wireguard_pubkey.clone(),
+                token: token.clone(),
             })
             .await
             .unwrap_err();
@@ -2723,6 +2724,51 @@ mod posture {
             CoreError::from(revoked_err).code(),
             CoreErrorCode::DeviceRevoked
         );
+        location.mfa_enabled = false;
+        location.save(&pool).await.unwrap();
+        let revoked_connect_err = server
+            .posture_connect(
+                PostureConnectRequest {
+                    location_id: location.id,
+                    pubkey: device.wireguard_pubkey.clone(),
+                    token: token.clone(),
+                    posture: Some(facts(true)),
+                    hardware_signature: None,
+                },
+                device_info(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            CoreError::from(revoked_connect_err).code(),
+            CoreErrorCode::DeviceRevoked
+        );
+
+        // Unconfigured devices are also refused by posture_connect.
+        sqlx::query("DELETE FROM device_hardware_key WHERE device_id = $1")
+            .bind(device.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE device SET configured = false WHERE id = $1")
+            .bind(device.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let unconfigured_err = server
+            .posture_connect(
+                PostureConnectRequest {
+                    location_id: location.id,
+                    pubkey: device.wireguard_pubkey,
+                    token,
+                    posture: Some(facts(true)),
+                    hardware_signature: None,
+                },
+                device_info(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(unconfigured_err.code(), Code::Unauthenticated);
     }
 
     /// Registers a fresh P-256 key for `device` and returns it with its fingerprint.
@@ -2738,8 +2784,7 @@ mod posture {
         };
         use xguard_common::db::models::device_hardware_key::HardwareKeyBacking as DbBacking;
         use xguard_proto::client_types::{
-            DeviceKeyChallengeRequest, DeviceKeyRegisterRequest,
-            HardwareKeyBacking as ProtoBacking,
+            DeviceKeyChallengeRequest, DeviceKeyRegisterRequest, HardwareKeyBacking as ProtoBacking,
         };
         let ch = server
             .device_key_challenge(DeviceKeyChallengeRequest {
@@ -2791,8 +2836,8 @@ mod posture {
             device_hardware_key::{DeviceHardwareKey, HardwareKeyBacking as DbBacking},
         };
         use xguard_proto::client_types::{
-            DeviceKeyRotateRequest, DeviceSignChallengeRequest,
-            HardwareKeyBacking as ProtoBacking, HardwareKeySignature, HardwareKeySignaturePurpose,
+            DeviceKeyRotateRequest, DeviceSignChallengeRequest, HardwareKeyBacking as ProtoBacking,
+            HardwareKeySignature, HardwareKeySignaturePurpose,
         };
 
         let pool = setup_pool(options).await;
@@ -2829,10 +2874,26 @@ mod posture {
         };
         // Input validation and authentication.
         for (location_id, purpose, code) in [
-            (location.id, HardwareKeySignaturePurpose::Unspecified, Code::InvalidArgument),
-            (location.id, HardwareKeySignaturePurpose::KeyRotate, Code::InvalidArgument),
-            (0, HardwareKeySignaturePurpose::PostureConnect, Code::InvalidArgument),
-            (-1, HardwareKeySignaturePurpose::MfaStart, Code::InvalidArgument),
+            (
+                location.id,
+                HardwareKeySignaturePurpose::Unspecified,
+                Code::InvalidArgument,
+            ),
+            (
+                location.id,
+                HardwareKeySignaturePurpose::KeyRotate,
+                Code::InvalidArgument,
+            ),
+            (
+                0,
+                HardwareKeySignaturePurpose::PostureConnect,
+                Code::InvalidArgument,
+            ),
+            (
+                -1,
+                HardwareKeySignaturePurpose::MfaStart,
+                Code::InvalidArgument,
+            ),
         ] {
             let err = challenge(&device.wireguard_pubkey, &token, location_id, purpose)
                 .await
@@ -2933,7 +2994,10 @@ mod posture {
         let mut failures = 0;
         while let Ok(event) = event_rx.try_recv() {
             if let BidiStreamEventType::DesktopClientMfa(event) = event.event
-                && matches!(*event, DesktopClientMfaEvent::HardwareKeySignatureFailed { .. })
+                && matches!(
+                    *event,
+                    DesktopClientMfaEvent::HardwareKeySignatureFailed { .. }
+                )
             {
                 failures += 1;
             }
@@ -3020,9 +3084,8 @@ mod posture {
                     pubkey: device.wireguard_pubkey.clone(),
                     token: token.clone(),
                     nonce,
-                    public_key_spki_b64: BASE64.encode(
-                        sk.verifying_key().to_public_key_der().unwrap().as_bytes(),
-                    ),
+                    public_key_spki_b64: BASE64
+                        .encode(sk.verifying_key().to_public_key_der().unwrap().as_bytes()),
                     backing: ProtoBacking::Tpm as i32,
                     proof_signature: BASE64.encode(new_sig.as_bytes()),
                     old_key_signature: BASE64.encode(old_sig.as_bytes()),

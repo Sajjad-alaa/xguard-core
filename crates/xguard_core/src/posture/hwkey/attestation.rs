@@ -50,6 +50,9 @@ const MAX_ATTEST_OBJ_LEN: usize = 32 * 1024;
 /// OID `1.3.6.1.4.1.11129.2.1.17` (Android Key Attestation extension).
 const ANDROID_KEY_ATTESTATION_OID: &[u64] = &[1, 3, 6, 1, 4, 1, 11129, 2, 1, 17];
 
+/// Package IDs permitted in Android Key Attestation `attestationApplicationId`.
+pub const DEFAULT_ANDROID_ATTESTATION_APP_IDS: &[&str] = &["local.xguard.mobile"];
+
 /// SHA-256 digests of Google's active Hardware Attestation Root SPKIs
 /// (retrieved from https://android.googleapis.com/attestation/root).
 pub const GOOGLE_HARDWARE_ATTESTATION_ROOT_SPKI_SHA256: &[&str] = &[
@@ -113,6 +116,28 @@ pub fn verify_attestation_with_status(
     trusted_android_roots: &[&str],
     status_list: Option<&revocation::StatusEntries>,
 ) -> Result<AttestationOutcome, HwKeyError> {
+    verify_attestation_with_app_ids(
+        spki_der,
+        nonce,
+        backing,
+        attestation,
+        trusted_android_roots,
+        status_list,
+        DEFAULT_ANDROID_ATTESTATION_APP_IDS,
+    )
+}
+
+/// Same as [`verify_attestation_with_status`] with an explicit list of permitted Android
+/// attestation package IDs.
+pub fn verify_attestation_with_app_ids(
+    spki_der: &[u8],
+    nonce: &str,
+    backing: HardwareKeyBacking,
+    attestation: Option<&HardwareKeyAttestation>,
+    trusted_android_roots: &[&str],
+    status_list: Option<&revocation::StatusEntries>,
+    expected_app_ids: &[&str],
+) -> Result<AttestationOutcome, HwKeyError> {
     let Some(att) = attestation else {
         return Ok(AttestationOutcome {
             status: HardwareKeyAttestationStatus::Reported,
@@ -129,6 +154,7 @@ pub fn verify_attestation_with_status(
             &att.certificate_chain_b64,
             trusted_android_roots,
             status_list,
+            expected_app_ids,
         ),
         "tpm_ek_cert" => parse_tpm_ek_cert(&att.certificate_chain_b64),
         "apple_app_attest" => parse_apple_app_attest(att.attestation_object_b64.as_deref()),
@@ -233,6 +259,7 @@ fn verify_android_attestation(
     certs_b64: &[String],
     trusted_roots: &[&str],
     status_list: Option<&revocation::StatusEntries>,
+    expected_app_ids: &[&str],
 ) -> Result<AttestationOutcome, HwKeyError> {
     let expected_level = match backing {
         HardwareKeyBacking::Tee => SECURITY_LEVEL_TEE,
@@ -336,6 +363,43 @@ fn verify_android_attestation(
         return Err(invalid("the attested key is not a signing key"));
     }
 
+    // Bootloader lock & verified boot state must be hardware-enforced.
+    let Some(rot) = &key_desc.hardware_enforced.root_of_trust else {
+        return Err(invalid("missing hardware-enforced RootOfTrust"));
+    };
+    if !rot.device_locked {
+        return Err(invalid("device bootloader is unlocked"));
+    }
+    if rot.verified_boot_state != VERIFIED_BOOT_STATE_VERIFIED {
+        return Err(invalid(format!(
+            "Android verified boot state {} is not Verified",
+            rot.verified_boot_state
+        )));
+    }
+
+    // Bind the attested key to our Android app package ID (Android puts this tag in
+    // softwareEnforced on most implementations, or hardwareEnforced on some KeyMint devices).
+    let app_id = key_desc
+        .hardware_enforced
+        .attestation_application_id
+        .as_ref()
+        .or(key_desc
+            .software_enforced
+            .attestation_application_id
+            .as_ref())
+        .ok_or_else(|| invalid("missing Android attestationApplicationId"))?;
+    if app_id.package_names.is_empty()
+        || !app_id.package_names.iter().any(|pkg| {
+            expected_app_ids
+                .iter()
+                .any(|allowed| constant_time_eq(pkg.as_bytes(), allowed.as_bytes()))
+        })
+    {
+        return Err(invalid(
+            "attested key does not belong to an allowed XGuard Android app",
+        ));
+    }
+
     let root = parsed.last().expect("non-empty chain");
     root.verify_signature(Some(root.public_key()))
         .map_err(|_| invalid("root self-signature verification failed"))?;
@@ -362,6 +426,12 @@ fn verify_android_attestation(
         )));
     }
 
+    let sig_digests: Vec<String> = app_id
+        .signature_digests
+        .iter()
+        .map(|d| hex_lower(d))
+        .collect();
+
     Ok(AttestationOutcome {
         status: HardwareKeyAttestationStatus::Verified,
         format: Some("android_key_attestation".into()),
@@ -373,6 +443,10 @@ fn verify_android_attestation(
             "chain_length": parsed.len(),
             "cert_serials": serials,
             "revocation_list_checked": status_list.is_some(),
+            "device_locked": rot.device_locked,
+            "verified_boot_state": rot.verified_boot_state,
+            "package_names": app_id.package_names,
+            "signature_digests_sha256": sig_digests,
         })),
     })
 }
@@ -391,6 +465,8 @@ fn parse_tpm_ek_cert(certs_b64: &[String]) -> Result<AttestationOutcome, HwKeyEr
             "serial_hex": leaf.raw_serial_as_string(),
             "cert_sha256": cert_sha256,
             "chain_length": ders.len(),
+            "verified": false,
+            "unverified_reason": "platform attestation verification not yet implemented; backing is self-reported",
         })),
     })
 }
@@ -446,8 +522,22 @@ fn parse_apple_app_attest(obj_b64: Option<&str>) -> Result<AttestationOutcome, H
         details: Some(json!({
             "fmt": fmt,
             "object_sha256": hex_lower(&Sha256::digest(&raw)),
+            "verified": false,
+            "unverified_reason": "platform attestation verification not yet implemented; backing is self-reported",
         })),
     })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AndroidRootOfTrust {
+    device_locked: bool,
+    verified_boot_state: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AndroidAttestationAppId {
+    package_names: Vec<String>,
+    signature_digests: Vec<Vec<u8>>,
 }
 
 /// The parts of an `AuthorizationList` Core checks.
@@ -457,6 +547,10 @@ struct AuthorizationList {
     purposes: Vec<i64>,
     /// `origin [702] EXPLICIT INTEGER`.
     origin: Option<i64>,
+    /// `rootOfTrust [704] EXPLICIT RootOfTrust`.
+    root_of_trust: Option<AndroidRootOfTrust>,
+    /// `attestationApplicationId [709] EXPLICIT OCTET STRING`.
+    attestation_application_id: Option<AndroidAttestationAppId>,
 }
 
 #[derive(Debug)]
@@ -465,6 +559,7 @@ struct AndroidKeyDescription {
     attestation_security_level: i64,
     keymaster_security_level: i64,
     challenge: Vec<u8>,
+    software_enforced: AuthorizationList,
     hardware_enforced: AuthorizationList,
 }
 
@@ -555,10 +650,76 @@ fn read_der_int(bytes: &[u8]) -> Result<i64, HwKeyError> {
     Ok(val)
 }
 
+fn read_der_bool(bytes: &[u8]) -> Result<bool, HwKeyError> {
+    match bytes {
+        [0x00] => Ok(false),
+        [0xff] => Ok(true),
+        _ => Err(invalid("invalid DER boolean")),
+    }
+}
+
+fn parse_root_of_trust(bytes: &[u8]) -> Result<AndroidRootOfTrust, HwKeyError> {
+    let (rot_seq, rest) = read_universal(bytes, 0x30, "RootOfTrust SEQUENCE")?;
+    if !rest.is_empty() {
+        return Err(invalid("trailing data after RootOfTrust"));
+    }
+    let (_verified_boot_key, rot_seq) = read_universal(rot_seq, 0x04, "verifiedBootKey")?;
+    let (device_locked_bytes, rot_seq) = read_universal(rot_seq, 0x01, "deviceLocked")?;
+    let device_locked = read_der_bool(device_locked_bytes)?;
+    let (boot_state_bytes, _rot_seq) = read_universal(rot_seq, 0x0a, "verifiedBootState")?;
+    let verified_boot_state = read_der_int(boot_state_bytes)?;
+    Ok(AndroidRootOfTrust {
+        device_locked,
+        verified_boot_state,
+    })
+}
+
+fn parse_attestation_application_id(bytes: &[u8]) -> Result<AndroidAttestationAppId, HwKeyError> {
+    let (inner, rest) = read_universal(bytes, 0x04, "attestationApplicationId OCTET STRING")?;
+    if !rest.is_empty() {
+        return Err(invalid("trailing data after attestationApplicationId"));
+    }
+    let (seq, seq_rest) = read_universal(inner, 0x30, "AttestationApplicationId SEQUENCE")?;
+    if !seq_rest.is_empty() {
+        return Err(invalid("trailing data in AttestationApplicationId"));
+    }
+    let (mut pkg_set, seq) = read_universal(seq, 0x31, "packageInfos SET")?;
+    let (mut sig_set, tail) = read_universal(seq, 0x31, "signatureDigests SET")?;
+    if !tail.is_empty() {
+        return Err(invalid("trailing fields in AttestationApplicationId"));
+    }
+    let mut package_names = Vec::new();
+    while !pkg_set.is_empty() {
+        let (pkg_seq, next) = read_universal(pkg_set, 0x30, "AttestationPackageInfo SEQUENCE")?;
+        pkg_set = next;
+        let (name_bytes, pkg_seq) = read_universal(pkg_seq, 0x04, "packageName")?;
+        let (_, pkg_tail) = read_universal(pkg_seq, 0x02, "package version")?;
+        if !pkg_tail.is_empty() {
+            return Err(invalid("trailing data in AttestationPackageInfo"));
+        }
+        let name = std::str::from_utf8(name_bytes)
+            .map_err(|_| invalid("invalid UTF-8 in attestation packageName"))?;
+        package_names.push(name.to_owned());
+    }
+    let mut signature_digests = Vec::new();
+    while !sig_set.is_empty() {
+        let (sig_bytes, next) = read_universal(sig_set, 0x04, "signatureDigest")?;
+        sig_set = next;
+        signature_digests.push(sig_bytes.to_vec());
+    }
+    Ok(AndroidAttestationAppId {
+        package_names,
+        signature_digests,
+    })
+}
+
 /// Context-specific, constructed (`[n] EXPLICIT`).
 const CONTEXT_CONSTRUCTED: u8 = 0xa0;
 const TAG_PURPOSE: u32 = 1;
 const TAG_ORIGIN: u32 = 702;
+const TAG_ROOT_OF_TRUST: u32 = 704;
+const TAG_ATTESTATION_APPLICATION_ID: u32 = 709;
+const VERIFIED_BOOT_STATE_VERIFIED: i64 = 0;
 
 /// Parses the fields Core checks from an `AuthorizationList` (a SEQUENCE of explicitly tagged,
 /// optional fields; unknown fields are skipped).
@@ -589,6 +750,19 @@ fn parse_authorization_list(mut list: &[u8]) -> Result<AuthorizationList, HwKeyE
                 }
                 parsed.origin = Some(read_der_int(value)?);
             }
+            TAG_ROOT_OF_TRUST => {
+                if parsed.root_of_trust.is_some() {
+                    return Err(invalid("duplicate RootOfTrust"));
+                }
+                parsed.root_of_trust = Some(parse_root_of_trust(element.value)?);
+            }
+            TAG_ATTESTATION_APPLICATION_ID => {
+                if parsed.attestation_application_id.is_some() {
+                    return Err(invalid("duplicate attestationApplicationId"));
+                }
+                parsed.attestation_application_id =
+                    Some(parse_attestation_application_id(element.value)?);
+            }
             _ => {}
         }
     }
@@ -615,13 +789,14 @@ fn parse_android_key_description(ext_bytes: &[u8]) -> Result<AndroidKeyDescripti
     let keymaster_security_level = read_der_int(value)?;
     let (challenge, seq) = read_universal(seq, 0x04, "attestationChallenge")?;
     let (_, seq) = read_universal(seq, 0x04, "uniqueId")?;
-    let (_, seq) = read_universal(seq, 0x30, "softwareEnforced")?;
+    let (software, seq) = read_universal(seq, 0x30, "softwareEnforced")?;
     let (hardware, _) = read_universal(seq, 0x30, "hardwareEnforced")?;
     Ok(AndroidKeyDescription {
         attestation_version,
         attestation_security_level,
         keymaster_security_level,
         challenge: challenge.to_vec(),
+        software_enforced: parse_authorization_list(software)?,
         hardware_enforced: parse_authorization_list(hardware)?,
     })
 }

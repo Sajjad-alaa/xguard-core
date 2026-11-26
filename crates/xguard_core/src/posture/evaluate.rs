@@ -161,8 +161,8 @@ pub fn evaluate_with_hwkey(
             "the client did not report device posture (update the XGuard client)".into(),
         ]);
     };
-    // The client compares with the merged watchlist of all the location's policies, as sent in
-    // its device configuration.
+    // The client compares with the merged watchlist and catalog entries of all the location's
+    // policies, as sent in its device configuration and PostureChallenge.
     let mut watchlist: Vec<String> = policies
         .iter()
         .flat_map(|policy| policy.posture.forbidden_processes.iter().cloned())
@@ -170,6 +170,26 @@ pub fn evaluate_with_hwkey(
     watchlist.sort_unstable();
     watchlist.dedup();
     let expected_digest = (!watchlist.is_empty()).then(|| watchlist_digest(&watchlist));
+
+    let all_catalog = policies
+        .iter()
+        .flat_map(|p| &p.os_rules)
+        .any(|r| r.edr_match_mode == EdrMatchMode::AnyCatalog);
+    let mut catalog_ids: Vec<String> = policies
+        .iter()
+        .flat_map(|p| &p.os_rules)
+        .flat_map(|r| r.required_edr_agents.iter().cloned())
+        .collect();
+    catalog_ids.sort_unstable();
+    catalog_ids.dedup();
+    let catalog_products = if all_catalog || !catalog_ids.is_empty() {
+        super::catalog::proto_products_for(&catalog_ids, all_catalog)
+    } else {
+        Vec::new()
+    };
+    let expected_catalog_digest =
+        (!catalog_products.is_empty()).then(|| super::catalog::catalog_digest(&catalog_products));
+
     let mut failures = Vec::new();
     for policy in policies {
         evaluate_policy(
@@ -178,6 +198,7 @@ pub fn evaluate_with_hwkey(
             hardware_key,
             today,
             expected_digest.as_deref(),
+            expected_catalog_digest.as_deref(),
             &mut failures,
         );
     }
@@ -208,6 +229,7 @@ fn evaluate_policy(
     hardware_key: Option<&DeviceHardwareKey>,
     today: NaiveDate,
     expected_digest: Option<&str>,
+    expected_catalog_digest: Option<&str>,
     failures: &mut Vec<String>,
 ) {
     let posture = &policy.posture;
@@ -269,7 +291,13 @@ fn evaluate_policy(
         return;
     };
     evaluate_rule(rule, facts, hardware_key, today, failures);
-    evaluate_probes(rule, &posture.trusted_root_sha256, facts, failures);
+    evaluate_probes(
+        rule,
+        &posture.trusted_root_sha256,
+        facts,
+        expected_catalog_digest,
+        failures,
+    );
     evaluate_windows_av(rule, facts, failures);
     evaluate_custom_checks(rule, facts, failures);
 }
@@ -356,6 +384,7 @@ fn evaluate_edr_agents(
     rule: &DevicePostureOsRule,
     facts: &PostureFacts,
     missing: Missing,
+    expected_catalog_digest: Option<&str>,
     failures: &mut Vec<String>,
 ) {
     let any_non_legacy = rule
@@ -385,6 +414,19 @@ fn evaluate_edr_agents(
         return;
     }
 
+    let needs_edr_check =
+        rule.edr_match_mode == EdrMatchMode::AnyCatalog || !rule.required_edr_agents.is_empty();
+    if needs_edr_check
+        && let Some(expected_digest) = expected_catalog_digest
+        && (needs_custom_rev || !facts.predates(FACTS_REVISION_CUSTOM_CHECKS))
+        && facts.catalog_digest.as_deref() != Some(expected_digest)
+    {
+        failures.push(
+            "the AV/EDR catalog on this device is out of date; connect again in a minute".into(),
+        );
+        return;
+    }
+
     match rule.edr_match_mode {
         EdrMatchMode::All => {
             for id in &rule.required_edr_agents {
@@ -394,7 +436,9 @@ fn evaluate_edr_agents(
                         failures.push(format!("the {label} agent status could not be determined"));
                     }
                     None => failures.push(format!("{label} is not running")),
-                    Some(agent) if !agent.running => failures.push(format!("{label} is not running")),
+                    Some(agent) if !agent.running => {
+                        failures.push(format!("{label} is not running"))
+                    }
                     Some(agent) => match agent.vendor_signed {
                         Some(true) => {}
                         Some(false) => {
@@ -432,14 +476,11 @@ fn evaluate_edr_agents(
         }
         EdrMatchMode::AnyCatalog => {
             let passed = facts.edr_agents.iter().any(|agent| {
-                edr_agent(&agent.id).is_some()
-                    && agent.running
-                    && agent.vendor_signed == Some(true)
+                edr_agent(&agent.id).is_some() && agent.running && agent.vendor_signed == Some(true)
             });
             if !passed {
-                failures.push(
-                    "no catalog AV/EDR agent is running and verified by its vendor".into(),
-                );
+                failures
+                    .push("no catalog AV/EDR agent is running and verified by its vendor".into());
             }
         }
     }
@@ -507,11 +548,7 @@ fn evaluate_windows_av(
 fn condition_passes(cond: &CustomCheckCondition, facts: &PostureFacts) -> Result<(), String> {
     let desc = describe_condition(cond);
     let expected_present = cond.expect == CustomCheckExpect::Present;
-    let id = if cond.id.is_empty() {
-        cond.canonical_probe_id()
-    } else {
-        cond.id.clone()
-    };
+    let id = cond.canonical_probe_id();
     let result = facts.custom_check_results.iter().find(|r| r.id == id);
     match result.map(|r| r.outcome) {
         None | Some(CustomCheckOutcomeFact::Unknown) => {
@@ -572,10 +609,11 @@ fn evaluate_probes(
     rule: &DevicePostureOsRule,
     trusted_roots: &[String],
     facts: &PostureFacts,
+    expected_catalog_digest: Option<&str>,
     failures: &mut Vec<String>,
 ) {
     let missing = probes_missing(facts);
-    evaluate_edr_agents(rule, facts, missing, failures);
+    evaluate_edr_agents(rule, facts, missing, expected_catalog_digest, failures);
 
     if required(rule.trust_anchor_required) {
         if missing == Missing::ClientTooOld {
