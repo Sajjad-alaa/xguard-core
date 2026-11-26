@@ -2405,6 +2405,33 @@ export interface FirewallLocationPolicy {
   snat_bindings: number;
 }
 
+/** What one gateway's firewall is doing, worst first. */
+export type FirewallGatewayState =
+  | 'failed'
+  | 'disabled'
+  | 'pending'
+  | 'unknown'
+  | 'enforced';
+
+export interface FirewallGatewayStatus {
+  gateway_id: number;
+  gateway_name: string;
+  connected: boolean;
+  state: FirewallGatewayState;
+  applied_revision: string | null;
+  requested_revision: string | null;
+  error: string | null;
+  management_disabled: boolean;
+  peers_withheld: boolean;
+  reported_at: string | null;
+}
+
+export interface FirewallLocationStatus {
+  /** Revision of the location's compiled policy; `null` when the firewall is off. */
+  expected_revision: string | null;
+  gateways: FirewallGatewayStatus[];
+}
+
 export interface SnatBinding {
   id: number;
   user_id: number;

@@ -26,3 +26,4 @@ include!("handler/stats.rs");
 include!("handler/network_events.rs");
 include!("handler/device_events.rs");
 include!("handler/mfa.rs");
+include!("handler/firewall.rs");

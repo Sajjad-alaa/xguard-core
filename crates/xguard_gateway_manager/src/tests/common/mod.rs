@@ -42,7 +42,8 @@ use xguard_common::{
 };
 use xguard_core::events::GatewayConnectionEvent;
 use xguard_proto::gateway::{
-    CoreRequest, CoreResponse, PeerStats, core_request, core_response, gateway_server,
+    CoreRequest, CoreResponse, FirewallStatus, PeerStats, core_request, core_response,
+    gateway_server,
 };
 
 use crate::{
@@ -327,6 +328,13 @@ impl MockGatewayHarness {
         self.send_request(CoreRequest {
             id: self.next_message_id.fetch_add(1, Ordering::Relaxed),
             payload: Some(core_request::Payload::PeerStats(peer_stats)),
+        });
+    }
+
+    pub(crate) fn send_firewall_status(&self, status: FirewallStatus) {
+        self.send_request(CoreRequest {
+            id: self.next_message_id.fetch_add(1, Ordering::Relaxed),
+            payload: Some(core_request::Payload::FirewallStatus(status)),
         });
     }
 

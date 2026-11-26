@@ -1,5 +1,7 @@
 use std::net::IpAddr;
 
+use chrono::{NaiveDateTime, Utc};
+
 use sqlx::PgPool;
 use tokio::sync::mpsc::UnboundedSender;
 use tonic::{Code, Status};
@@ -28,6 +30,8 @@ pub(crate) struct GatewayUpdatesHandler<'a> {
     firewall_policy: Option<FirewallPolicy>,
     /// Something changed that may change the firewall policy.
     firewall_dirty: bool,
+    /// When the next rule that applies here expires; the policy is recompiled then.
+    next_rule_expiry: Option<NaiveDateTime>,
 }
 
 impl<'a> GatewayUpdatesHandler<'a> {
@@ -48,6 +52,7 @@ impl<'a> GatewayUpdatesHandler<'a> {
             tx,
             firewall_policy: None,
             firewall_dirty: false,
+            next_rule_expiry: None,
         }
     }
 
@@ -83,9 +88,19 @@ impl<'a> GatewayUpdatesHandler<'a> {
         self.firewall_dirty = true;
     }
 
+    /// When the next rule that applies to this location expires, as of the last compile.
+    pub(crate) fn next_rule_expiry(&self) -> Option<NaiveDateTime> {
+        self.next_rule_expiry
+    }
+
+    pub(crate) fn take_next_rule_expiry(&mut self) -> Option<NaiveDateTime> {
+        self.next_rule_expiry.take()
+    }
+
     /// Compiles the firewall policy for `network`. Without a database (tests) there is none.
+    /// Also notes when the next of its rules expires.
     async fn compile_firewall(
-        &self,
+        &mut self,
         network: &WireguardNetwork<Id>,
     ) -> Result<Option<firewall::CompiledPolicy>, Status> {
         let Some(pool) = self.pool else {
@@ -94,17 +109,37 @@ impl<'a> GatewayUpdatesHandler<'a> {
         let mut conn = pool.acquire().await.map_err(|err| {
             Status::internal(format!("Failed to get a database connection: {err}"))
         })?;
-        firewall::compile(&mut conn, network).await.map_err(|err| {
+        let policy = firewall::compile(&mut conn, network).await.map_err(|err| {
             let msg = format!("Failed to compile the firewall for {network}: {err}");
             error!(msg);
             Status::internal(msg)
-        })
+        })?;
+        self.refresh_next_rule_expiry(&mut conn, network.id).await;
+        Ok(policy)
+    }
+
+    async fn refresh_next_rule_expiry(&mut self, conn: &mut sqlx::PgConnection, location_id: Id) {
+        self.next_rule_expiry = match firewall::FirewallRule::next_expiry_for_location(
+            conn,
+            location_id,
+            Utc::now().naive_utc(),
+        )
+        .await
+        {
+            Ok(expiry) => expiry,
+            Err(err) => {
+                // The periodic check still catches the expiry.
+                warn!("Failed to look up the next firewall rule expiry for {location_id}: {err}");
+                None
+            }
+        };
     }
 
     /// Recompiles the firewall policy and sends it if its revision changed.
     pub(crate) async fn refresh_firewall(&mut self) -> Result<(), Status> {
         self.firewall_dirty = false;
-        let policy = self.compile_firewall(&self.network).await?;
+        let network = self.network.clone();
+        let policy = self.compile_firewall(&network).await?;
         let revision = policy.as_ref().map(|p| p.revision.clone());
         if revision.as_deref() == self.firewall_revision() {
             debug!("Firewall policy for {} is unchanged", self.network);
@@ -261,6 +296,16 @@ impl<'a> GatewayUpdatesHandler<'a> {
             self.gateway_name, self.network
         );
         self.refresh_session_authorization_required().await;
+        // The configuration's policy was compiled without this handler; note its next expiry.
+        if let Some(pool) = self.pool {
+            match pool.acquire().await {
+                Ok(mut conn) => {
+                    let location_id = self.network.id;
+                    self.refresh_next_rule_expiry(&mut conn, location_id).await;
+                }
+                Err(err) => warn!("Failed to get a database connection: {err}"),
+            }
+        }
     }
 
     /// Process incoming Gateway event

@@ -2,7 +2,6 @@ use std::sync::{Arc, RwLock, atomic::AtomicBool};
 
 use axum::extract::FromRef;
 use axum_extra::extract::cookie::Key;
-use reqwest::Client;
 use serde_json::json;
 use sqlx::PgPool;
 use tokio::{
@@ -17,9 +16,8 @@ use crate::{
     events::{ApiEvent, DirectorySyncEvent, LdapSyncEventType},
     grpc::{GatewayCommand, send_gateway_command, send_multiple_gateway_commands},
     version::IncompatibleComponents,
+    webhook_delivery::{Deliverer, Delivery},
 };
-
-const X_XGUARD_EVENT: &str = "x-xguard-event";
 
 #[derive(Clone)]
 pub struct AppState {
@@ -48,39 +46,37 @@ impl AppState {
         }
     }
 
-    /// Handle webhook events
+    /// Handle webhook events: look up the webhooks for each event and queue one delivery per
+    /// webhook. Sending happens in [`Deliverer`], bounded in queue size, concurrency and time,
+    /// so a slow receiver never holds up this loop.
     async fn handle_triggers(pool: PgPool, mut rx: mpsc::UnboundedReceiver<AppEvent>) {
-        let reqwest_client = Client::builder().user_agent("reqwest").build().unwrap();
+        let deliverer = Deliverer::spawn_default();
         while let Some(msg) = rx.recv().await {
             debug!("WebHook triggered");
-            debug!("Retrieving webhooks");
-            if let Ok(webhooks) = WebHook::all_enabled(&pool, &msg).await {
-                debug!("Found webhooks: {webhooks:?}");
-                let (payload, event) = match msg {
-                    AppEvent::UserCreated(user) => (json!(user), "user_created"),
-                    AppEvent::UserModified(user) => (json!(user), "user_modified"),
-                    AppEvent::UserDeleted(username) => {
-                        (json!({"username": username}), "user_deleted")
-                    }
-                    AppEvent::HWKeyProvision(data) => (json!(data), "user_keys"),
-                };
-                for webhook in webhooks {
-                    match reqwest_client
-                        .post(&webhook.url)
-                        .bearer_auth(&webhook.token)
-                        .header(X_XGUARD_EVENT, event)
-                        .json(&payload)
-                        .send()
-                        .await
-                    {
-                        Ok(res) => {
-                            info!("Trigger sent to {}, status {}", webhook.url, res.status());
-                        }
-                        Err(err) => {
-                            error!("Error sending trigger to {}: {err}", webhook.url);
-                        }
-                    }
+            let webhooks = match WebHook::all_enabled(&pool, &msg).await {
+                Ok(webhooks) => webhooks,
+                Err(err) => {
+                    error!("Failed to look up webhooks for {}: {err}", msg.name());
+                    continue;
                 }
+            };
+            if webhooks.is_empty() {
+                continue;
+            }
+            let (payload, event) = match msg {
+                AppEvent::UserCreated(user) => (json!(user), "user_created"),
+                AppEvent::UserModified(user) => (json!(user), "user_modified"),
+                AppEvent::UserDeleted(username) => (json!({"username": username}), "user_deleted"),
+                AppEvent::HWKeyProvision(data) => (json!(data), "user_keys"),
+            };
+            let payload = Arc::new(payload);
+            for webhook in webhooks {
+                deliverer.enqueue(Delivery {
+                    url: webhook.url,
+                    token: webhook.token,
+                    event,
+                    payload: Arc::clone(&payload),
+                });
             }
         }
     }

@@ -21,6 +21,8 @@ type StoreValues = {
   common_name: string;
   ip_or_domain: string;
   grpc_port: number;
+  /** Kept in memory only, never in session storage. */
+  adoption_token: string;
   network_id: number | null;
   gatewayAdoptionState: GatewayAdoptionState;
 };
@@ -50,6 +52,7 @@ const defaults: StoreValues = {
   common_name: '',
   ip_or_domain: '',
   grpc_port: gatewayDefaultGrpcPort,
+  adoption_token: '',
   network_id: null,
   gatewayAdoptionState: gatewayAdoptionStateDefaults,
 };
@@ -81,6 +84,7 @@ export const useGatewayWizardStore = create<StoreMethods & StoreValues>()(
       storage: createJSONStorage(() => sessionStorage),
       partialize: (state) =>
         omit(state, [
+          'adoption_token',
           'reset',
           'start',
           'setActiveStep',

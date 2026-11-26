@@ -327,14 +327,26 @@ impl SyslogSender {
         })
     }
 
+    /// Resolves the host and keeps the first address a log stream may connect to, so a name
+    /// that resolves to a refused address (link-local, metadata) is not used.
     async fn resolve(&self) -> Result<SocketAddr, String> {
-        let mut addrs = timeout(IO_TIMEOUT, lookup_host((self.host.as_str(), self.port)))
+        if super::destination::is_metadata_name(&self.host) {
+            return Err(super::destination::BlockedDestination.to_string());
+        }
+        // A numeric host in any form (decimal, octal, hex) is decoded the way resolvers do.
+        if let Some(ip) = super::destination::numeric_host(&self.host) {
+            let addr = SocketAddr::new(ip, self.port);
+            return super::destination::allowed([addr])
+                .map(|_| addr)
+                .map_err(|err| err.to_string());
+        }
+        let addrs = timeout(IO_TIMEOUT, lookup_host((self.host.as_str(), self.port)))
             .await
             .map_err(|_| "timed out resolving syslog host".to_owned())?
             .map_err(|err| format!("failed to resolve syslog host: {err}"))?;
-        addrs
-            .next()
-            .ok_or_else(|| "syslog host resolved to no addresses".to_owned())
+        super::destination::allowed(addrs)
+            .map(|addrs| addrs[0])
+            .map_err(|err| err.to_string())
     }
 
     pub async fn send_batch(&mut self, lines: &[Bytes]) -> Result<(), String> {

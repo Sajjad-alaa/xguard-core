@@ -65,6 +65,9 @@ fn validation() {
         "http://[::ffff:169.254.169.254]/ingest",
         "http://0.0.0.0:8080/ingest",
         "http://metadata.google.internal/computeMetadata/v1/",
+        "http://2852039166/latest/meta-data/",
+        "http://0251.0376.0251.0376/latest/meta-data/",
+        "http://[2002:a9fe:a9fe::1]/ingest",
     ] {
         assert!(input(bad).into_config(None).is_err(), "{bad}");
     }
@@ -73,6 +76,12 @@ fn validation() {
         "tcp://0.0.0.0:514",
         "tls://[fe80::1]:6514",
         "udp://metadata.google.internal:514",
+        // Numeric forms resolvers accept for 169.254.169.254.
+        "udp://2852039166:514",
+        "tcp://0251.0376.0251.0376:514",
+        "tls://0xa9fea9fe:6514",
+        "udp://[::169.254.169.254]:514",
+        "udp://[64:ff9b::a9fe:a9fe]:514",
     ] {
         assert!(
             StreamInput {
@@ -667,4 +676,63 @@ async fn test_delivery_with_retry(_: PgPoolOptions, options: PgConnectOptions) {
     assert!(status.last_delivery.is_some());
     assert!(status.last_error.is_some());
     assert_eq!(status.pending_bytes, 0);
+}
+
+/// Stored destinations are checked again when connecting: a config that slipped past
+/// validation (saved before the check existed, or a name that now resolves elsewhere) can't
+/// reach a refused address.
+#[tokio::test]
+async fn refused_destinations_are_checked_at_connect_time() {
+    let entry = Bytes::from_static(b"{\"event\":\"x\"}\n");
+    for url in [
+        "udp://2852039166:514",
+        "tcp://169.254.169.254:514",
+        "tls://0xa9fea9fe:6514",
+        "udp://metadata.google.internal:514",
+    ] {
+        let mut output = Output::from_target(
+            StreamType::Syslog,
+            StoredConfig {
+                url: url.into(),
+                ..StoredConfig::default()
+            },
+        )
+        .unwrap();
+        let err = output
+            .send_batch(std::slice::from_ref(&entry))
+            .await
+            .unwrap_err();
+        assert!(err.contains("may not use"), "{url}: {err}");
+    }
+    for url in [
+        "http://169.254.169.254/ingest",
+        "http://[::ffff:169.254.169.254]/ingest",
+    ] {
+        assert!(
+            Output::from_target(
+                StreamType::Http,
+                StoredConfig {
+                    url: url.into(),
+                    ..StoredConfig::default()
+                },
+            )
+            .is_err(),
+            "{url}"
+        );
+    }
+    // Host names go through the checking resolver.
+    let mut output = Output::from_target(
+        StreamType::Http,
+        StoredConfig {
+            url: "http://metadata.google.internal/ingest".into(),
+            ..StoredConfig::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        output
+            .send_batch(std::slice::from_ref(&entry))
+            .await
+            .is_err()
+    );
 }

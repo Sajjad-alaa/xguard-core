@@ -10,7 +10,10 @@ use axum::{
 };
 use serde_json::json;
 use xguard_common::{
-    db::{Id, models::WireguardNetwork},
+    db::{
+        Id,
+        models::{WireguardNetwork, gateway_firewall_status::GatewayFirewallStatus},
+    },
     firewall::{self, FirewallRule, FirewallRuleInput, SnatBinding, SnatBindingInput},
     gateway_event::GatewayCommand,
 };
@@ -232,6 +235,75 @@ pub async fn location_firewall_policy(
         }),
         StatusCode::OK,
     ))
+}
+
+/// Show what each gateway of a location enforces
+///
+/// Compares the revision of the location's compiled policy with what every gateway last
+/// reported: whether it applied that revision, the error if it could not, and whether it has
+/// firewall management turned off or withholds its peers because of a failure.
+#[cfg_attr(feature = "openapi", utoipa::path(
+    get,
+    path = "/api/v1/firewall/location/{id}/status",
+    tag = "firewall",
+    params(("id" = Id, Path, description = "Location ID")),
+    responses(
+        (status = 200, description = "Expected revision and each gateway's report."),
+        (status = 404, description = "No such location.", body = ApiErrorResponse),
+    ),
+    security(("cookie" = []))
+))]
+pub async fn location_firewall_status(
+    _admin: AdminRole,
+    State(appstate): State<AppState>,
+    Path(id): Path<Id>,
+) -> ApiResult {
+    let mut conn = appstate.pool.acquire().await?;
+    let location = WireguardNetwork::find_by_id(&mut *conn, id)
+        .await?
+        .ok_or_else(|| WebError::ObjectNotFound(format!("Location {id} not found")))?;
+    let expected = firewall::compile(&mut conn, &location)
+        .await?
+        .map(|policy| policy.revision);
+    let gateways = GatewayFirewallStatus::for_location(&mut *conn, id).await?;
+    let gateways: Vec<_> = gateways
+        .into_iter()
+        .map(|gateway| {
+            let state = firewall_state(&gateway, expected.as_deref());
+            json!({
+                "gateway_id": gateway.gateway_id,
+                "gateway_name": gateway.gateway_name,
+                "connected": gateway.connected,
+                "state": state,
+                "applied_revision": gateway.applied_revision,
+                "requested_revision": gateway.requested_revision,
+                "error": gateway.error,
+                "management_disabled": gateway.management_disabled,
+                "peers_withheld": gateway.peers_withheld,
+                "reported_at": gateway.reported_at,
+            })
+        })
+        .collect();
+    Ok(ApiResponse::json(
+        json!({ "expected_revision": expected, "gateways": gateways }),
+        StatusCode::OK,
+    ))
+}
+
+/// One word for what a gateway's firewall is doing, worst first.
+fn firewall_state(gateway: &GatewayFirewallStatus, expected: Option<&str>) -> &'static str {
+    if gateway.reported_at.is_none() {
+        "unknown"
+    } else if gateway.management_disabled {
+        "disabled"
+    } else if gateway.error.is_some() {
+        "failed"
+    } else if gateway.applied_revision.as_deref() == expected {
+        "enforced"
+    } else {
+        // The gateway has not caught up with the latest change yet.
+        "pending"
+    }
 }
 
 /// Body of a SNAT binding update.

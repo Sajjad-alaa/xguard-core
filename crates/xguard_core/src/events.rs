@@ -652,6 +652,21 @@ pub enum GatewayConnectionEvent {
         gateway_id: Id,
         gateway_name: String,
     },
+    /// The gateway could not apply the firewall policy Core sent; the location runs on its
+    /// previous ruleset (or, with a default-drop policy, without peers).
+    FirewallFailed {
+        gateway_id: Id,
+        gateway_name: String,
+        requested_revision: Option<String>,
+        error: String,
+        peers_withheld: bool,
+    },
+    /// A gateway whose firewall had failed applies it again.
+    FirewallRestored {
+        gateway_id: Id,
+        gateway_name: String,
+        applied_revision: Option<String>,
+    },
 }
 
 #[derive(Debug, PartialEq)]

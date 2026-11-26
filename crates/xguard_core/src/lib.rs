@@ -123,7 +123,7 @@ use crate::{
         firewall::{
             create_firewall_rule, create_snat_binding, delete_firewall_rule, delete_snat_binding,
             get_firewall_rule, list_firewall_rules, list_snat_bindings, location_firewall_policy,
-            update_firewall_rule, update_snat_binding,
+            location_firewall_status, update_firewall_rule, update_snat_binding,
         },
         forward_auth::forward_auth,
         gateway::{delete_gateway, gateway_details, gateway_list, update_gateway},
@@ -216,6 +216,7 @@ pub mod updates;
 pub mod user_management;
 pub mod utility_thread;
 pub mod version;
+pub mod webhook_delivery;
 pub mod wg_config;
 
 #[macro_use]
@@ -560,6 +561,10 @@ pub fn build_webapp_with_continuous_posture(
             .route(
                 "/firewall/location/{id}/policy",
                 get(location_firewall_policy),
+            )
+            .route(
+                "/firewall/location/{id}/status",
+                get(location_firewall_status),
             )
             .route(
                 "/firewall/snat",

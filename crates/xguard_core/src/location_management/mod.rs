@@ -42,6 +42,8 @@ impl LocationManager {
             sync_location_allowed_devices(&network, &mut *conn, None, &mut gateway_commands)
                 .await?;
         }
+        // Callers changed group membership, which firewall rules may select on.
+        gateway_commands.push(GatewayCommand::FirewallRulesChanged);
 
         Ok(Self { gateway_commands })
     }

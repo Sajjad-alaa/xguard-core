@@ -216,12 +216,24 @@ pub(crate) async fn test_stream(
     };
     match result {
         Ok(()) => Ok(ApiResponse::default()),
-        Err(err) => Ok(ApiResponse::new(
-            json!({ "msg": format!("The test entry was not delivered: {err}") }),
-            StatusCode::BAD_REQUEST,
-        )),
+        Err(err) => {
+            // The details (refused connection, TLS error, HTTP status) would tell the caller
+            // what listens where; they go to the log, the response stays generic.
+            warn!(
+                "Activity log stream test by {} was not delivered: {err}",
+                session.user.username
+            );
+            Ok(ApiResponse::new(
+                json!({ "msg": TEST_NOT_DELIVERED }),
+                StatusCode::BAD_REQUEST,
+            ))
+        }
     }
 }
+
+/// The only failure message the test endpoint gives.
+pub(crate) const TEST_NOT_DELIVERED: &str = "The test entry was not delivered. Check the URL, \
+    port, TLS and credential settings; the XGuard Core log has the details.";
 
 #[derive(serde::Deserialize)]
 pub(crate) struct TestQuery {

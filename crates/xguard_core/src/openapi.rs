@@ -211,6 +211,7 @@ Errors are returned as a JSON object with a `msg` field and, for some of them, a
         firewall::update_firewall_rule,
         firewall::delete_firewall_rule,
         firewall::location_firewall_policy,
+        firewall::location_firewall_status,
         firewall::list_snat_bindings,
         firewall::create_snat_binding,
         firewall::update_snat_binding,

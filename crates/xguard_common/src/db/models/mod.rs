@@ -12,6 +12,7 @@ pub mod device_login;
 pub mod device_posture;
 pub mod error;
 pub mod gateway;
+pub mod gateway_firewall_status;
 pub mod group;
 pub mod initial_setup_wizard;
 pub mod mfa_flow;

@@ -174,6 +174,93 @@ pub async fn get_radius_settings(_admin: AdminRole, State(appstate): State<AppSt
     Ok(ApiResponse::json(settings.to_view(), StatusCode::OK))
 }
 
+/// Whether two RADIUS server addresses name the same server.
+fn same_server(host: &str, port: u16, other_host: &str, other_port: u16) -> bool {
+    port == other_port && host.trim().eq_ignore_ascii_case(other_host.trim())
+}
+
+const REENTER_PRIMARY_SECRET: &str = "Enter the primary shared secret again: a saved secret is \
+    only used with the server it was saved for";
+const REENTER_SECONDARY_SECRET: &str = "Enter the secondary shared secret (or the primary one) \
+    again: a saved secret is only used with the server it was saved for";
+
+/// Picks the secrets for an update. A secret left empty keeps the saved one, but only for the
+/// server it was saved for: moving a server to another host or port needs the secret again, so
+/// a changed address can't make Core use the saved secret with a host of the caller's choosing.
+/// Returns the primary and the secondary secret (`None`: the secondary uses the primary one).
+fn secrets_for_update(
+    req: &UpdateRadiusSettingsRequest,
+    existing: &RadiusSettings,
+    primary_host: &str,
+    secondary_host: Option<&str>,
+) -> Result<(SecretStringWrapper, Option<SecretStringWrapper>), WebError> {
+    let entered = |secret: Option<&str>| {
+        secret
+            .filter(|s| !s.is_empty())
+            .map(SecretStringWrapper::from)
+    };
+    let entered_primary = entered(req.primary_secret.as_deref());
+    let primary_secret = match &entered_primary {
+        Some(secret) => secret.clone(),
+        None => {
+            let saved = !existing.primary_secret.expose_secret().is_empty();
+            if saved
+                && !primary_host.is_empty()
+                && !same_server(
+                    primary_host,
+                    req.primary_port,
+                    &existing.primary_host,
+                    existing.primary_port,
+                )
+            {
+                return Err(WebError::BadRequest(REENTER_PRIMARY_SECRET.into()));
+            }
+            existing.primary_secret.clone()
+        }
+    };
+
+    let Some(secondary_host) = secondary_host else {
+        return Ok((primary_secret, None));
+    };
+    if req.clear_secondary_secret {
+        // The secondary will use the primary secret.
+        let same = existing.secondary_host.as_deref().is_some_and(|host| {
+            same_server(
+                secondary_host,
+                req.secondary_port,
+                host,
+                existing.secondary_port,
+            )
+        });
+        if entered_primary.is_none() && !primary_secret.expose_secret().is_empty() && !same {
+            return Err(WebError::BadRequest(REENTER_SECONDARY_SECRET.into()));
+        }
+        return Ok((primary_secret, None));
+    }
+    let secondary_secret = match entered(req.secondary_secret.as_deref()) {
+        Some(secret) => Some(secret),
+        None => {
+            let same = existing.secondary_host.as_deref().is_some_and(|host| {
+                same_server(
+                    secondary_host,
+                    req.secondary_port,
+                    host,
+                    existing.secondary_port,
+                )
+            });
+            // Whatever is saved (its own secret, or the primary one it falls back to) was
+            // saved for another server.
+            let reuses_saved = existing.secondary_secret.is_some()
+                || (entered_primary.is_none() && !primary_secret.expose_secret().is_empty());
+            if !same && reuses_saved {
+                return Err(WebError::BadRequest(REENTER_SECONDARY_SECRET.into()));
+            }
+            existing.secondary_secret.clone()
+        }
+    };
+    Ok((primary_secret, secondary_secret))
+}
+
 /// Update RADIUS MFA settings.
 #[cfg_attr(feature = "openapi", utoipa::path(
     put,
@@ -253,11 +340,6 @@ pub async fn update_radius_settings(
         None => None,
     };
 
-    let primary_secret = match req.primary_secret.as_deref() {
-        Some(s) if !s.is_empty() => SecretStringWrapper::from(s),
-        _ => existing.primary_secret,
-    };
-
     let secondary_host = req
         .secondary_host
         .as_deref()
@@ -268,14 +350,8 @@ pub async fn update_radius_settings(
         validate_radius_host(host, "Secondary RADIUS host")?;
     }
 
-    let secondary_secret = if req.clear_secondary_secret || secondary_host.is_none() {
-        None
-    } else {
-        match req.secondary_secret.as_deref() {
-            Some(s) if !s.is_empty() => Some(SecretStringWrapper::from(s)),
-            _ => existing.secondary_secret,
-        }
-    };
+    let (primary_secret, secondary_secret) =
+        secrets_for_update(&req, &existing, &primary_host, secondary_host.as_deref())?;
 
     if req.enabled && (primary_host.is_empty() || primary_secret.expose_secret().is_empty()) {
         return Err(WebError::BadRequest(
@@ -353,14 +429,27 @@ pub async fn test_radius_settings(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map_or_else(|| stored.primary_host.clone(), str::to_owned);
-    let primary_secret = req
+    let primary_port = req.primary_port.unwrap_or(stored.primary_port);
+    // A saved secret is only sent to the server it was saved for; testing another server needs
+    // its secret in the request.
+    let entered_primary = req
         .primary_secret
         .as_deref()
         .filter(|s| !s.is_empty())
-        .map_or_else(
-            || stored.primary_secret.expose_secret().to_owned(),
-            str::to_owned,
-        );
+        .map(str::to_owned);
+    let primary_secret = match &entered_primary {
+        Some(secret) => secret.clone(),
+        None if same_server(
+            &primary_host,
+            primary_port,
+            &stored.primary_host,
+            stored.primary_port,
+        ) =>
+        {
+            stored.primary_secret.expose_secret().to_owned()
+        }
+        None => return Err(WebError::BadRequest(REENTER_PRIMARY_SECRET.into())),
+    };
 
     if primary_host.is_empty() || primary_secret.is_empty() {
         return Err(WebError::BadRequest(
@@ -376,20 +465,33 @@ pub async fn test_radius_settings(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
-        .or(stored.secondary_host);
+        .or_else(|| stored.secondary_host.clone());
     if let Some(host) = secondary_host.as_deref() {
         validate_radius_host(host, "Secondary RADIUS host")?;
     }
-    let secondary_secret = req
-        .secondary_secret
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .or_else(|| {
-            stored
-                .secondary_secret
-                .map(|s| s.expose_secret().to_owned())
-        });
+    let secondary_port = req.secondary_port.unwrap_or(stored.secondary_port);
+    let secondary_is_stored = secondary_host.as_deref().is_some_and(|host| {
+        stored.secondary_host.as_deref().is_some_and(|stored_host| {
+            same_server(host, secondary_port, stored_host, stored.secondary_port)
+        })
+    });
+    let secondary_secret = match req.secondary_secret.as_deref().filter(|s| !s.is_empty()) {
+        Some(secret) => Some(secret.to_owned()),
+        None if secondary_is_stored => stored
+            .secondary_secret
+            .as_ref()
+            .map(|s| s.expose_secret().to_owned()),
+        None => None,
+    };
+    // Without its own secret the secondary uses the primary one, which must then be entered
+    // here unless this is the saved secondary server.
+    if secondary_host.is_some()
+        && secondary_secret.is_none()
+        && entered_primary.is_none()
+        && !secondary_is_stored
+    {
+        return Err(WebError::BadRequest(REENTER_SECONDARY_SECRET.into()));
+    }
 
     let nas_ip_address = match req.nas_ip_address.as_deref().map(str::trim) {
         Some("") => None,
@@ -403,12 +505,12 @@ pub async fn test_radius_settings(
     let cfg = RadiusClientConfig {
         primary: RadiusServerConfig {
             host: primary_host,
-            port: req.primary_port.unwrap_or(stored.primary_port),
+            port: primary_port,
             secret: SecretString::from(primary_secret.clone()),
         },
         secondary: secondary_host.map(|host| RadiusServerConfig {
             host,
-            port: req.secondary_port.unwrap_or(stored.secondary_port),
+            port: secondary_port,
             secret: SecretString::from(
                 secondary_secret
                     .filter(|s| !s.is_empty())
@@ -458,6 +560,105 @@ pub async fn test_radius_settings(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn saved() -> RadiusSettings {
+        RadiusSettings {
+            primary_host: "radius1.corp".into(),
+            primary_port: 1812,
+            primary_secret: SecretStringWrapper::from("primary-secret"),
+            secondary_host: Some("radius2.corp".into()),
+            secondary_port: 1812,
+            secondary_secret: Some(SecretStringWrapper::from("secondary-secret")),
+            ..RadiusSettings::default()
+        }
+    }
+
+    fn request(
+        primary: (&str, u16, &str),
+        secondary: (&str, u16, &str),
+    ) -> UpdateRadiusSettingsRequest {
+        serde_json::from_value(serde_json::json!({
+            "enabled": true,
+            "web_login_enabled": true,
+            "vpn_mfa_enabled": false,
+            "primary_host": primary.0,
+            "primary_port": primary.1,
+            "primary_secret": primary.2,
+            "secondary_host": secondary.0,
+            "secondary_port": secondary.1,
+            "secondary_secret": secondary.2,
+            "clear_secondary_secret": false,
+            "timeout_secs": 3,
+            "retries": 3,
+            "nas_identifier": "xguard",
+            "nas_ip_address": null,
+            "username_format": "username",
+            "push_enabled": false,
+            "push_poll_interval_secs": 2
+        }))
+        .unwrap()
+    }
+
+    fn update(req: &UpdateRadiusSettingsRequest) -> Result<(String, Option<String>), WebError> {
+        let secondary =
+            Some(req.secondary_host.as_deref().unwrap_or_default()).filter(|h| !h.is_empty());
+        secrets_for_update(req, &saved(), req.primary_host.trim(), secondary).map(|(p, s)| {
+            (
+                p.expose_secret().to_owned(),
+                s.map(|s| s.expose_secret().to_owned()),
+            )
+        })
+    }
+
+    #[test]
+    fn saved_secrets_stay_with_their_servers() {
+        // Unchanged servers keep their saved secrets.
+        let req = request(("radius1.corp", 1812, ""), ("RADIUS2.corp", 1812, ""));
+        assert_eq!(
+            update(&req).unwrap(),
+            ("primary-secret".into(), Some("secondary-secret".into()))
+        );
+
+        // A new primary host or port needs the secret again.
+        for primary in [("evil.example", 1812, ""), ("radius1.corp", 1645, "")] {
+            let req = request(primary, ("radius2.corp", 1812, ""));
+            assert!(matches!(update(&req), Err(WebError::BadRequest(_))));
+        }
+        let req = request(
+            ("evil.example", 1812, "new-secret"),
+            ("radius2.corp", 1812, ""),
+        );
+        assert_eq!(update(&req).unwrap().0, "new-secret");
+
+        // The same for the secondary.
+        let req = request(("radius1.corp", 1812, ""), ("evil.example", 1812, ""));
+        assert!(matches!(update(&req), Err(WebError::BadRequest(_))));
+        let req = request(("radius1.corp", 1812, ""), ("radius2.corp", 1813, ""));
+        assert!(matches!(update(&req), Err(WebError::BadRequest(_))));
+        let req = request(("radius1.corp", 1812, ""), ("evil.example", 1812, "s2"));
+        assert_eq!(update(&req).unwrap().1.as_deref(), Some("s2"));
+    }
+
+    #[test]
+    fn a_moved_secondary_without_its_own_secret_needs_the_primary_one_again() {
+        let mut req = request(("radius1.corp", 1812, ""), ("evil.example", 1812, ""));
+        req.clear_secondary_secret = true;
+        assert!(matches!(update(&req), Err(WebError::BadRequest(_))));
+        // Entering the primary secret again is enough: the secondary falls back to it.
+        req.primary_secret = Some("primary-secret".into());
+        assert_eq!(update(&req).unwrap(), ("primary-secret".into(), None));
+        // Clearing the secondary secret of an unchanged server is fine.
+        let mut req = request(("radius1.corp", 1812, ""), ("radius2.corp", 1812, ""));
+        req.clear_secondary_secret = true;
+        assert_eq!(update(&req).unwrap(), ("primary-secret".into(), None));
+    }
+
+    #[test]
+    fn same_server_compares_host_and_port() {
+        assert!(same_server("Radius.Corp ", 1812, "radius.corp", 1812));
+        assert!(!same_server("radius.corp", 1812, "radius.corp", 1813));
+        assert!(!same_server("radius.corp.evil", 1812, "radius.corp", 1812));
+    }
 
     #[test]
     fn validates_radius_hosts_and_secrets() {
