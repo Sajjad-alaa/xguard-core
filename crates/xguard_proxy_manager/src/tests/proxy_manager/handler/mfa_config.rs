@@ -346,6 +346,10 @@ async fn test_mfa_config_end_kills_the_session(_: PgPoolOptions, options: PgConn
 
     // Authorize both sessions before setup because setup rotates the TOTP secret.
     let abandoned = start_authorized_session(&mut context, &polling_token, &pubkey, &user).await;
+    // TOTP codes are single-use per 30s window, so rotate the secret before authorizing a second session.
+    user.new_totp_secret(&context.pool)
+        .await
+        .expect("new_totp_secret");
     let session = start_authorized_session(&mut context, &polling_token, &pubkey, &user).await;
     assert_ne!(
         abandoned, session,

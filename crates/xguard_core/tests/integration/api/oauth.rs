@@ -1301,3 +1301,171 @@ async fn dg2608_3_test_reauthorization_clears_leftover_rows(
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(token_row_count(&pool, authorized_app_id).await, 1);
 }
+
+#[sqlx::test]
+async fn test_auth_code_client_binding_expiry_and_user_disable_revocation(
+    _: PgPoolOptions,
+    options: PgConnectOptions,
+) {
+    let pool = setup_pool(options).await;
+    let (client, pool) = make_client_with_db(pool).await;
+
+    let (
+        oauth_client_a,
+        authorized_app_a,
+        TokenPair {
+            access_token,
+            refresh_token,
+        },
+    ) = issue_token_pair(&client, &pool).await;
+
+    // Second OAuth2 client cannot redeem or burn Client A's authorization code.
+    let resp_b = client
+        .post("/api/v1/oauth")
+        .json(&NewOpenIDClient {
+            name: "other client".into(),
+            redirect_uri: vec!["http://other.server.tnt:12345/".into()],
+            scope: vec!["openid".into()],
+            enabled: true,
+        })
+        .send()
+        .await;
+    assert_eq!(resp_b.status(), StatusCode::CREATED);
+    let oauth_client_b: OAuth2Client<Id> = resp_b.json().await;
+
+    let code = authorize_and_get_code(&client, &oauth_client_a).await;
+
+    // Unauthenticated token call must NOT consume the code.
+    let unauth_resp = client
+        .post("/api/v1/oauth/token")
+        .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(format!(
+            "grant_type=authorization_code&code={code}&redirect_uri=http%3A%2F%2Ftest.server.tnt%3A12345%2F"
+        ))
+        .send()
+        .await;
+    assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
+
+    // Client B cannot redeem or destroy Client A's code.
+    let wrong_client_resp = client
+        .post("/api/v1/oauth/token")
+        .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(format!(
+            "grant_type=authorization_code&code={code}&redirect_uri=http%3A%2F%2Ftest.server.tnt%3A12345%2F&client_id={}&client_secret={}",
+            oauth_client_b.client_id, oauth_client_b.client_secret
+        ))
+        .send()
+        .await;
+    assert_eq!(wrong_client_resp.status(), StatusCode::BAD_REQUEST);
+
+    // Backdate code beyond 60s expiry and confirm it is refused even by Client A.
+    sqlx::query("UPDATE authorization_code SET auth_time = auth_time - 120 WHERE code = $1")
+        .bind(&code)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let expired_resp = client
+        .post("/api/v1/oauth/token")
+        .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(format!(
+            "grant_type=authorization_code&code={code}&redirect_uri=http%3A%2F%2Ftest.server.tnt%3A12345%2F&client_id={}&client_secret={}",
+            oauth_client_a.client_id, oauth_client_a.client_secret
+        ))
+        .send()
+        .await;
+    assert_eq!(expired_resp.status(), StatusCode::BAD_REQUEST);
+
+    // Fresh code still works for Client A, then disable user via HTTP and verify revocation.
+    let hpotter = xguard_common::db::models::User::find_by_username(&pool, "hpotter")
+        .await
+        .unwrap()
+        .unwrap();
+    OAuth2AuthorizedApp::new(hpotter.id, oauth_client_a.id)
+        .save(&pool)
+        .await
+        .unwrap();
+    let auth = Auth::new("hpotter", "pass123");
+    assert_eq!(
+        client
+            .post("/api/v1/auth")
+            .json(&auth)
+            .send()
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    let hp_code = authorize_and_get_code(&client, &oauth_client_a).await;
+    let tok_resp = client
+        .post("/api/v1/oauth/token")
+        .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(format!(
+            "grant_type=authorization_code&code={hp_code}&redirect_uri=http%3A%2F%2Ftest.server.tnt%3A12345%2F&client_id={}&client_secret={}",
+            oauth_client_a.client_id, oauth_client_a.client_secret
+        ))
+        .send()
+        .await;
+    assert_eq!(tok_resp.status(), StatusCode::OK);
+    let hp_tokens: Value = tok_resp.json().await;
+    let hp_access = hp_tokens["access_token"].as_str().unwrap().to_owned();
+    let hp_refresh = hp_tokens["refresh_token"].as_str().unwrap().to_owned();
+    let pending_code = authorize_and_get_code(&client, &oauth_client_a).await;
+
+    // Admin disables hpotter -> OAuth2 tokens and authorization codes deleted.
+    assert_eq!(
+        client
+            .post("/api/v1/auth")
+            .json(&Auth::new("admin", "pass123"))
+            .send()
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        client
+            .post("/api/v1/user/bulk-disable")
+            .json(&json!({ "users": [hpotter.id] }))
+            .send()
+            .await
+            .status(),
+        StatusCode::OK
+    );
+
+    // Access token rejected at userinfo, refresh_token rejected, pending code rejected.
+    let ui_resp = client
+        .get("/api/v1/oauth/userinfo")
+        .header(AUTHORIZATION, &format!("Bearer {hp_access}"))
+        .send()
+        .await;
+    assert_eq!(ui_resp.status(), StatusCode::UNAUTHORIZED);
+
+    let rf_resp = client
+        .post("/api/v1/oauth/token")
+        .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(format!(
+            "grant_type=refresh_token&refresh_token={hp_refresh}&client_id={}&client_secret={}",
+            oauth_client_a.client_id, oauth_client_a.client_secret
+        ))
+        .send()
+        .await;
+    assert_eq!(rf_resp.status(), StatusCode::BAD_REQUEST);
+
+    let code_resp = client
+        .post("/api/v1/oauth/token")
+        .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(format!(
+            "grant_type=authorization_code&code={pending_code}&redirect_uri=http%3A%2F%2Ftest.server.tnt%3A12345%2F&client_id={}&client_secret={}",
+            oauth_client_a.client_id, oauth_client_a.client_secret
+        ))
+        .send()
+        .await;
+    assert_eq!(code_resp.status(), StatusCode::BAD_REQUEST);
+
+    // Admin's earlier token still works (scoping sanity check).
+    let _ = (authorized_app_a, refresh_token);
+    let admin_ui = client
+        .get("/api/v1/oauth/userinfo")
+        .header(AUTHORIZATION, &format!("Bearer {access_token}"))
+        .send()
+        .await;
+    assert_eq!(admin_ui.status(), StatusCode::OK);
+}

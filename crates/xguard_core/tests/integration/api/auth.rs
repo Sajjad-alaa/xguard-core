@@ -1295,3 +1295,93 @@ async fn test_session_cookie_attributes(_: PgPoolOptions, options: PgConnectOpti
         "session cookie must always be HttpOnly"
     );
 }
+
+#[sqlx::test]
+async fn test_totp_init_requires_current_code(_: PgPoolOptions, options: PgConnectOptions) {
+    let pool = setup_pool(options).await;
+    let client = make_client(pool).await;
+
+    let auth = Auth::new("hpotter", "pass123");
+    assert_eq!(
+        client
+            .post("/api/v1/auth")
+            .json(&auth)
+            .send()
+            .await
+            .status(),
+        StatusCode::OK
+    );
+
+    // Initial setup does not require an existing TOTP code.
+    let response = client.post("/api/v1/auth/totp/init").send().await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let auth_totp: AuthTotp = response.json().await;
+    let code = totp_code(&auth_totp);
+    assert_eq!(
+        client
+            .post("/api/v1/auth/totp")
+            .json(&code)
+            .send()
+            .await
+            .status(),
+        StatusCode::OK
+    );
+
+    // Once TOTP is enabled, re-initializing without a valid current code is refused.
+    assert_eq!(
+        client.post("/api/v1/auth/totp/init").send().await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        client
+            .post("/api/v1/auth/totp/init")
+            .json(&AuthCode::new("000000"))
+            .send()
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Providing the valid current code allows rotating the secret.
+    let current = totp_code(&auth_totp);
+    let rotated = client
+        .post("/api/v1/auth/totp/init")
+        .json(&current)
+        .send()
+        .await;
+    assert_eq!(rotated.status(), StatusCode::OK);
+}
+
+#[sqlx::test]
+async fn test_login_throttle_is_scoped_per_ip(_: PgPoolOptions, options: PgConnectOptions) {
+    let pool = setup_pool(options).await;
+    let (client, _) = make_test_client(pool).await;
+
+    for _ in 0..5 {
+        let resp = client
+            .post("/api/v1/auth")
+            .header(X_FORWARDED_FOR, "203.0.113.10")
+            .json(&Auth::new("hpotter", "wrong-password"))
+            .send()
+            .await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    // Attacker IP is now rate-limited.
+    let blocked = client
+        .post("/api/v1/auth")
+        .header(X_FORWARDED_FOR, "203.0.113.10")
+        .json(&Auth::new("hpotter", "pass123"))
+        .send()
+        .await;
+    assert_eq!(blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    // Legitimate user from another IP can still sign in cleanly.
+    let legit = client
+        .post("/api/v1/auth")
+        .header(X_FORWARDED_FOR, "198.51.100.20")
+        .json(&Auth::new("hpotter", "pass123"))
+        .send()
+        .await;
+    assert_eq!(legit.status(), StatusCode::OK);
+}

@@ -11,7 +11,7 @@ use xguard_proto::worker::{JobStatus, Worker, worker_service_client::WorkerServi
 
 use super::common::{
     add_authorization_metadata, create_gateway_jwt, make_grpc_test_server, setup_grpc_pool,
-    worker_request,
+    worker_request, worker_request_as,
 };
 
 #[sqlx::test]
@@ -428,4 +428,42 @@ async fn worker_interceptor_requires_valid_yubibridge_token(
         .expect_err("valid token should reach service logic");
     assert_eq!(allowed.code(), Code::NotFound);
     assert_eq!(allowed.message(), "No more jobs");
+
+    // Bound worker_id mismatch is refused across all worker RPCs.
+    let mismatch = client
+        .register_worker(worker_request_as(
+            Worker {
+                id: "worker-victim".into(),
+            },
+            "admin",
+            "worker-attacker",
+        ))
+        .await
+        .expect_err("mismatched worker_id must be rejected");
+    assert_eq!(mismatch.code(), Code::PermissionDenied);
+
+    // Removing a worker revokes its token immediately.
+    client
+        .register_worker(worker_request(
+            Worker {
+                id: "worker-revoked".into(),
+            },
+            "admin",
+        ))
+        .await
+        .expect("worker registration should succeed");
+    {
+        let mut state = server.worker_state.lock().unwrap();
+        assert!(state.remove_worker("worker-revoked"));
+    }
+    let revoked_err = client
+        .get_job(worker_request(
+            Worker {
+                id: "worker-revoked".into(),
+            },
+            "admin",
+        ))
+        .await
+        .expect_err("removed worker must be unauthenticated");
+    assert_eq!(revoked_err.code(), Code::Unauthenticated);
 }

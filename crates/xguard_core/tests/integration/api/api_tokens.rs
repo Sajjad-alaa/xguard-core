@@ -259,3 +259,53 @@ async fn test_api_tokens_are_revoked_with_admin_rights(
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(token_count(&pool, "hpotter").await, 0);
 }
+
+#[sqlx::test]
+async fn test_api_tokens_cannot_manage_mfa(_: PgPoolOptions, options: PgConnectOptions) {
+    let pool = setup_pool(options).await;
+    let (mut client, _state) = make_test_client(pool).await;
+
+    authenticate_admin(&mut client).await;
+    let (token, _) = create_token(&mut client, "admin", json!({ "name": "mfa-block" })).await;
+    logout(&mut client).await;
+
+    let auth_header = bearer(&token);
+    for (method, path, body) in [
+        ("POST", "/api/v1/auth/totp/init", None),
+        (
+            "POST",
+            "/api/v1/auth/totp",
+            Some(json!({ "code": "000000" })),
+        ),
+        ("DELETE", "/api/v1/user/admin/totp", None),
+        ("POST", "/api/v1/auth/email/init", None),
+        (
+            "POST",
+            "/api/v1/auth/email",
+            Some(json!({ "code": "000000" })),
+        ),
+        ("DELETE", "/api/v1/user/admin/email", None),
+        ("POST", "/api/v1/auth/webauthn/init", None),
+        ("DELETE", "/api/v1/auth/mfa", None),
+        ("DELETE", "/api/v1/user/admin/mfa", None),
+        ("DELETE", "/api/v1/user/admin/security_key/1", None),
+    ] {
+        let req = match method {
+            "POST" => client.post(path),
+            "DELETE" => client.delete(path),
+            _ => unreachable!(),
+        }
+        .header(AUTHORIZATION, &auth_header);
+        let req = if let Some(json_body) = body {
+            req.json(&json_body)
+        } else {
+            req
+        };
+        let resp = req.send().await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "{method} {path} must reject API tokens"
+        );
+    }
+}

@@ -1,5 +1,5 @@
 use chrono::{TimeDelta, Utc};
-use sqlx::{PgPool, query, query_as};
+use sqlx::{PgExecutor, PgPool, query, query_as};
 
 use crate::{
     db::{Id, models::Settings},
@@ -114,6 +114,22 @@ impl OAuth2Token {
         .execute(pool)
         .await?;
         Ok(())
+    }
+
+    /// Delete all tokens belonging to `user_id` across all authorized apps.
+    pub async fn delete_all_for_user<'e, E>(executor: E, user_id: Id) -> sqlx::Result<u64>
+    where
+        E: PgExecutor<'e>,
+    {
+        sqlx::query(
+            "DELETE FROM oauth2token USING oauth2authorizedapp \
+             WHERE oauth2token.oauth2authorizedapp_id = oauth2authorizedapp.id \
+               AND oauth2authorizedapp.user_id = $1",
+        )
+        .bind(user_id)
+        .execute(executor)
+        .await
+        .map(|result| result.rows_affected())
     }
 
     async fn reap_expired(pool: &PgPool, token: Option<Self>) -> sqlx::Result<Option<Self>> {

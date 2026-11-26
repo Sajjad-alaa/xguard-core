@@ -229,6 +229,20 @@ pub fn plan(
             .or_else(|| all_remote.get(name).copied());
         match (local_user, remote_user) {
             (Some(l), Some(r)) => {
+                if l.is_admin {
+                    plan.skipped.push(format!(
+                        "{}: admin accounts are not modified by a sync",
+                        l.username
+                    ));
+                    continue;
+                }
+                if !l.from_directory && (directory_wins || l.path.is_none()) {
+                    plan.skipped.push(format!(
+                        "{}: an XGuard account with this username is not linked to the directory",
+                        l.username
+                    ));
+                    continue;
+                }
                 if l.rdn.as_deref() != Some(r.rdn.as_str())
                     || l.path.as_deref() != Some(r.path.as_str())
                 {
@@ -304,7 +318,10 @@ pub fn plan(
                 }
             }
             (Some(l), None) => {
-                if !directory_wins {
+                if l.is_admin {
+                    plan.skipped
+                        .push(format!("{}: admins are not synced", l.username));
+                } else if !directory_wins {
                     plan.create_remote.push(l.username.clone());
                     sync_memberships(
                         &mut plan,
@@ -317,9 +334,6 @@ pub fn plan(
                         &mut created_local_groups,
                         &mut created_remote_groups,
                     );
-                } else if l.is_admin {
-                    plan.skipped
-                        .push(format!("{}: admins are not deleted by a sync", l.username));
                 } else if !l.from_directory {
                     plan.skipped.push(format!(
                         "{}: created in XGuard, so it is not deleted",

@@ -251,8 +251,8 @@ pub async fn get_activity_log_events(
 fn apply_user_scope(query_builder: &mut QueryBuilder<Postgres>, session_info: &SessionInfo) {
     if !session_info.is_admin {
         query_builder
-            .push(" AND username = ")
-            .push_bind(session_info.user.username.clone())
+            .push(" AND user_id = ")
+            .push_bind(session_info.user.id)
             .push(" ");
     }
 }

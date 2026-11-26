@@ -1,5 +1,5 @@
 use std::{
-    collections::hash_map::HashMap,
+    collections::{HashSet, VecDeque, hash_map::HashMap},
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -138,11 +138,15 @@ pub struct WorkerInfo {
     jobs: Vec<Job>,
 }
 
+pub(super) const MAX_REVOKED_WORKERS: usize = 10_000;
+
 pub struct WorkerState {
     current_job_id: u32,
     workers: HashMap<String, WorkerInfo>,
     job_status: HashMap<u32, JobResponse>,
     webhook_tx: UnboundedSender<AppEvent>,
+    revoked_workers: HashSet<String>,
+    revoked_order: VecDeque<String>,
 }
 
 #[derive(Deserialize, Serialize)]

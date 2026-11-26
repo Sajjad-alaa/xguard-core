@@ -16,6 +16,8 @@
 //! server on this machine, never to an attribute that holds a password, the entry's identity or
 //! anything the sync manages, and it expires like any other enrollment token.
 
+use std::net::IpAddr;
+
 use serde::Serialize;
 use sqlx::PgPool;
 use tokio::sync::mpsc::UnboundedSender;
@@ -90,6 +92,7 @@ pub async fn authenticate(
     pool: &PgPool,
     username: &str,
     password: &str,
+    ip_addr: IpAddr,
     known_user: &mut Option<User<Id>>,
 ) -> Result<Authenticated, EnrollmentError> {
     let settings = Settings::get_current_settings();
@@ -109,7 +112,7 @@ pub async fn authenticate(
         let mut conn = pool.acquire().await?;
         let local = User::find_by_username_or_email(&mut conn, username).await?;
         known_user.clone_from(&local);
-        let throttle_key = login_key(local.as_ref(), username);
+        let throttle_key = login_key(local.as_ref(), username, ip_addr);
         charge_login_attempt(&mut *conn, &throttle_key).await?;
         (local, throttle_key)
     };

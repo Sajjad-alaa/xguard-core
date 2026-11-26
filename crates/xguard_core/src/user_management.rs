@@ -4,8 +4,8 @@ use tokio::sync::mpsc::UnboundedSender;
 use xguard_common::db::{
     Id,
     models::{
-        ApiToken, ModelError, Settings, User, WireguardNetwork, WireguardNetworkError,
-        device::DeviceInfo, settings::set_settings,
+        ApiToken, AuthCode, ModelError, OAuth2Token, Settings, User, WireguardNetwork,
+        WireguardNetworkError, device::DeviceInfo, settings::set_settings,
     },
 };
 
@@ -110,6 +110,8 @@ impl UserManager {
         user.save(&mut *conn).await?;
         user.logout_all_sessions(&mut *conn).await?;
         ApiToken::delete_all_for_user(&mut *conn, user.id).await?;
+        OAuth2Token::delete_all_for_user(&mut *conn, user.id).await?;
+        AuthCode::delete_all_for_user(&mut *conn, user.id).await?;
 
         self.sync_allowed_user_devices(user, conn).await?;
 

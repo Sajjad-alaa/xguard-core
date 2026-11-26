@@ -417,3 +417,42 @@ async fn test_activity_log_module_sort_is_alphabetical(
         "module sort should be alphabetical (text order), not enum declaration order",
     );
 }
+
+#[sqlx::test]
+async fn test_activity_log_scoped_by_user_id(_: PgPoolOptions, options: PgConnectOptions) {
+    let pool = setup_pool(options).await;
+    let (mut client, db) = make_client_with_db(pool.clone()).await;
+    let hpotter = get_db_user(&db, "hpotter").await;
+    let admin = get_db_user(&db, "admin").await;
+
+    let marker = unique_marker("user-id-scope");
+    let ts = truncate_timestamp_to_microseconds(Utc::now().naive_utc() + TimeDelta::seconds(5));
+
+    // Own event for hpotter.
+    save_activity_log_event(&db, &hpotter, &marker, "own", ts).await;
+    // Historical event sharing hpotter's username but owned by another user_id.
+    ActivityLogEvent {
+        id: NoId,
+        timestamp: ts,
+        user_id: Some(admin.id),
+        username: hpotter.username.clone(),
+        location: None,
+        ip: None,
+        event: EventType::UserLogout,
+        module: ActivityLogModule::XGuard,
+        device: "integration-test".to_owned(),
+        description: Some(format!("{marker}-other-id")),
+        metadata: None,
+    }
+    .save(&db)
+    .await
+    .unwrap();
+
+    client.login_user("hpotter", "pass123").await;
+    let payload = fetch_activity_log(&client, &marker, "").await;
+    assert_eq!(payload.data.len(), 1);
+    assert_eq!(
+        payload.data[0].description.as_deref(),
+        Some(format!("{marker}-own").as_str())
+    );
+}

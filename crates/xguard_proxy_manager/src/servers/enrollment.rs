@@ -355,6 +355,7 @@ impl EnrollmentServer {
             &self.pool,
             &request.username,
             &request.password,
+            ip,
             &mut known_user,
         )
         .await;
@@ -1430,7 +1431,7 @@ impl EnrollmentServer {
                 )
             }
             MfaMethod::Email => {
-                if !user.verify_email_mfa_code(&request.code) {
+                if !user.verify_email_mfa_code_for_setup(&request.code) {
                     return Err(Status::invalid_argument("Email code invalid".to_owned()));
                 }
                 if let Some(key) = &setup_throttle_key
@@ -1444,7 +1445,7 @@ impl EnrollmentServer {
                 (MFAMethod::Email, ApiEventType::MfaEmailEnabled)
             }
             MfaMethod::Totp => {
-                if !user.verify_totp_code(&request.code) {
+                if !user.verify_totp_code_for_setup(&request.code) {
                     return Err(Status::invalid_argument("Code invalid".to_owned()));
                 }
                 if let Some(key) = &setup_throttle_key

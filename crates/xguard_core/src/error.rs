@@ -235,6 +235,7 @@ impl From<WireguardNetworkError> for WebError {
             | WireguardNetworkError::DeviceNotAllowed(_) => {
                 Self::Http(StatusCode::INTERNAL_SERVER_ERROR)
             }
+            WireguardNetworkError::DeviceLimitError(err) => err.into(),
         }
     }
 }

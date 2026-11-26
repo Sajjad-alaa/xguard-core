@@ -179,6 +179,7 @@ async fn test_code_flow_with_pkce_and_signature_checks() {
     let identity = flow::finish(&config, REDIRECT, pending, "the-code", &state)
         .await
         .unwrap();
+    assert_eq!(identity.issuer, mock.issuer);
     assert_eq!(identity.subject, "subject-1");
     assert_eq!(identity.email.as_deref(), Some("jane@example.org"));
     assert!(identity.email_verified);
@@ -235,6 +236,7 @@ fn usernames_from_identities() {
 
 fn identity(subject: &str, email: &str, verified: bool) -> Identity {
     Identity {
+        issuer: "https://idp.example.org".into(),
         subject: subject.into(),
         email: Some(email.into()),
         email_verified: verified,
@@ -281,12 +283,22 @@ async fn test_account_linking(_: PgPoolOptions, options: PgConnectOptions) {
         .await
         .unwrap();
     assert_eq!(linked.id, existing.id);
-    assert_eq!(linked.openid_sub.as_deref(), Some("s1"));
+    assert_eq!(
+        linked.openid_sub.as_deref(),
+        Some("https://idp.example.org\ns1")
+    );
     // The subject then finds it even if the email changed at the provider.
     let again = resolve_user(&pool, &identity("s1", "new@example.org", false))
         .await
         .unwrap();
     assert_eq!(again.id, existing.id);
+    // The same subject from another issuer cannot take the account over.
+    let mut other_issuer = identity("s1", "jane@example.org", true);
+    other_issuer.issuer = "https://other.example.org".into();
+    assert!(matches!(
+        resolve_user(&pool, &other_issuer).await,
+        Err(LinkError::LinkedElsewhere)
+    ));
     // Another identity with the same email cannot take it over.
     assert!(matches!(
         resolve_user(&pool, &identity("s2", "jane@example.org", true)).await,
@@ -310,7 +322,10 @@ async fn test_account_linking(_: PgPoolOptions, options: PgConnectOptions) {
     // "jdoe" is taken, so a suffix is added; no password is set.
     assert_eq!(created.username, "jdoe-1");
     assert!(!created.has_password());
-    assert_eq!(created.openid_sub.as_deref(), Some("s3"));
+    assert_eq!(
+        created.openid_sub.as_deref(),
+        Some("https://idp.example.org\ns3")
+    );
 }
 
 #[sqlx::test]

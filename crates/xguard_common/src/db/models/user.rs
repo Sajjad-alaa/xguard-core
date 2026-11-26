@@ -1,6 +1,9 @@
 use std::{
+    collections::{HashMap, hash_map::DefaultHasher},
     fmt,
-    time::{Duration, SystemTime},
+    hash::{Hash, Hasher},
+    sync::{LazyLock, Mutex},
+    time::{Duration, Instant, SystemTime},
 };
 
 use argon2::{
@@ -371,6 +374,51 @@ impl<I> User<I> {
             &self.username
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum MfaReplayKind {
+    TotpVerify,
+    TotpSetup,
+    EmailVerify,
+    EmailSetup,
+}
+
+const MAX_MFA_REPLAY_ENTRIES: usize = 100_000;
+
+type MfaReplayCache = HashMap<(Id, MfaReplayKind, u64, u64), Instant>;
+
+static MFA_REPLAY_CACHE: LazyLock<Mutex<MfaReplayCache>> = LazyLock::new(Mutex::default);
+
+fn secret_tag(secret: &[u8]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    secret.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn record_mfa_code_step(
+    user_id: Id,
+    kind: MfaReplayKind,
+    secret: &[u8],
+    step: u64,
+    ttl: Duration,
+) -> bool {
+    let now = Instant::now();
+    let tag = secret_tag(secret);
+    let mut cache = MFA_REPLAY_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache.retain(|_, expires_at| *expires_at > now);
+    if let Some(&expires_at) = cache.get(&(user_id, kind, tag, step))
+        && expires_at > now
+    {
+        return false;
+    }
+    if cache.len() >= MAX_MFA_REPLAY_ENTRIES
+        && let Some(oldest_key) = cache.keys().next().copied()
+    {
+        cache.remove(&oldest_key);
+    }
+    cache.insert((user_id, kind, tag, step), now + ttl);
+    true
 }
 
 impl User<Id> {
@@ -744,19 +792,39 @@ impl User<Id> {
         Ok(users)
     }
 
-    /// Check if TOTP `code` is valid.
+    /// Check if TOTP `code` is valid for authentication/verification (single-use per time step).
     #[must_use]
     pub fn verify_totp_code(&self, code: &str) -> bool {
+        self.verify_totp_code_with_kind(code, MfaReplayKind::TotpVerify)
+    }
+
+    /// Check if TOTP `code` is valid during enrollment/setup (separated from login replay cache).
+    #[must_use]
+    pub fn verify_totp_code_for_setup(&self, code: &str) -> bool {
+        self.verify_totp_code_with_kind(code, MfaReplayKind::TotpSetup)
+    }
+
+    fn verify_totp_code_with_kind(&self, code: &str, kind: MfaReplayKind) -> bool {
         if let Some(totp_secret) = &self.totp_secret
             && let Ok(timestamp) = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)
         {
+            let secs = timestamp.as_secs();
             let expected_code = totp_custom::<Sha1>(
                 TOTP_CODE_VALIDITY_PERIOD,
                 TOTP_CODE_DIGITS,
                 totp_secret,
-                timestamp.as_secs(),
+                secs,
             );
-            return code == expected_code;
+            if constant_time_str_eq(code, &expected_code) {
+                let step = secs / TOTP_CODE_VALIDITY_PERIOD;
+                return record_mfa_code_step(
+                    self.id,
+                    kind,
+                    totp_secret,
+                    step,
+                    Duration::from_secs(TOTP_CODE_VALIDITY_PERIOD * 2),
+                );
+            }
         }
 
         false
@@ -803,39 +871,54 @@ impl User<Id> {
     /// ```
     #[must_use]
     pub fn verify_email_mfa_code(&self, code: &str) -> bool {
+        self.verify_email_mfa_code_with_kind(code, MfaReplayKind::EmailVerify)
+    }
+
+    /// Check if email MFA `code` is valid during enrollment/setup (separated from login replay cache).
+    #[must_use]
+    pub fn verify_email_mfa_code_for_setup(&self, code: &str) -> bool {
+        self.verify_email_mfa_code_with_kind(code, MfaReplayKind::EmailSetup)
+    }
+
+    fn verify_email_mfa_code_with_kind(&self, code: &str, kind: MfaReplayKind) -> bool {
         if let Some(email_mfa_secret) = &self.email_mfa_secret {
             let settings = Settings::get_current_settings();
-            let timeout = settings.mfa_code_timeout_seconds as u64;
+            let timeout = (settings.mfa_code_timeout_seconds as u64).max(1);
             if let Ok(timestamp) = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH) {
-                let expected_code = totp_custom::<Sha1>(
-                    timeout,
-                    EMAIL_CODE_DIGITS,
-                    email_mfa_secret,
-                    timestamp.as_secs(),
-                );
-                if code == expected_code {
-                    return true;
+                let secs = timestamp.as_secs();
+                let ttl = Duration::from_secs(timeout.saturating_mul(2));
+                let expected_code =
+                    totp_custom::<Sha1>(timeout, EMAIL_CODE_DIGITS, email_mfa_secret, secs);
+                if constant_time_str_eq(code, &expected_code) {
+                    return record_mfa_code_step(
+                        self.id,
+                        kind,
+                        email_mfa_secret,
+                        secs / timeout,
+                        ttl,
+                    );
                 }
                 debug!(
                     "Email MFA verification TOTP code for user {} doesn't fit current time \
-                    frame, checking the previous one. \
-                    Expected: {expected_code}, got: {code}",
+                    frame, checking the previous one",
                     self.username
                 );
 
-                let previous_code = totp_custom::<Sha1>(
-                    timeout,
-                    EMAIL_CODE_DIGITS,
-                    email_mfa_secret,
-                    timestamp.as_secs() - timeout,
-                );
+                let prev_secs = secs.saturating_sub(timeout);
+                let previous_code =
+                    totp_custom::<Sha1>(timeout, EMAIL_CODE_DIGITS, email_mfa_secret, prev_secs);
 
-                if code == previous_code {
-                    return true;
+                if constant_time_str_eq(code, &previous_code) {
+                    return record_mfa_code_step(
+                        self.id,
+                        kind,
+                        email_mfa_secret,
+                        prev_secs / timeout,
+                        ttl,
+                    );
                 }
                 debug!(
-                    "Email MFA verification TOTP code for user {} doesn't fit previous time frame, \
-                    expected: {previous_code}, got: {code}",
+                    "Email MFA verification TOTP code for user {} doesn't fit previous time frame",
                     self.username
                 );
                 return false;
@@ -2063,5 +2146,54 @@ mod test {
         assert!(!stored.email_mfa_enabled);
         assert!(stored.totp_secret.is_none());
         assert!(stored.email_mfa_secret.is_none());
+    }
+
+    #[sqlx::test]
+    async fn test_totp_and_email_codes_cannot_be_replayed(
+        _: PgPoolOptions,
+        options: PgConnectOptions,
+    ) {
+        let pool = setup_pool(options).await;
+        initialize_current_settings(&pool).await.unwrap();
+        let config = XGuardConfig::new_test_config();
+        let _ = SERVER_CONFIG.set(config);
+
+        let mut user = User::new(
+            "replay-user",
+            Some("pass123"),
+            "Replay",
+            "Test",
+            "replay@example.org",
+            None,
+        )
+        .save(&pool)
+        .await
+        .unwrap();
+
+        user.new_totp_secret(&pool).await.unwrap();
+        user.new_email_secret(&pool).await.unwrap();
+
+        let secs = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let totp_code = totp_custom::<Sha1>(
+            TOTP_CODE_VALIDITY_PERIOD,
+            TOTP_CODE_DIGITS,
+            user.totp_secret.as_ref().unwrap(),
+            secs,
+        );
+        // Setup verification uses separate namespace from login verification, then each blocks
+        // replays within its own time step.
+        assert!(user.verify_totp_code_for_setup(&totp_code));
+        assert!(!user.verify_totp_code_for_setup(&totp_code));
+        assert!(user.verify_totp_code(&totp_code));
+        assert!(!user.verify_totp_code(&totp_code));
+
+        let email_code = user.generate_email_mfa_code().unwrap();
+        assert!(user.verify_email_mfa_code_for_setup(&email_code));
+        assert!(!user.verify_email_mfa_code_for_setup(&email_code));
+        assert!(user.verify_email_mfa_code(&email_code));
+        assert!(!user.verify_email_mfa_code(&email_code));
     }
 }

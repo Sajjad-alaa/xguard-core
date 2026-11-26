@@ -343,7 +343,7 @@ async fn set_sync_disabled(
     .await?;
     if res.rows_affected() == 0
         && disabled
-        && let Some(external_id) = user.openid_sub.as_deref()
+        && let Some(external_id) = user.openid_sub.as_deref().map(crate::sso::bare_subject)
     {
         sqlx::query(
             "INSERT INTO user_directory_identity (user_id, provider_id, external_id, sync_disabled) \

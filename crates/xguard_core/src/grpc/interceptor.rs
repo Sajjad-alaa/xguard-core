@@ -59,7 +59,9 @@ impl Interceptor for JwtInterceptor {
                         .parse()
                         .map_err(|_| Status::unknown("Username parsing error"))?,
                 );
-                debug!("Authorization successful for user {}", claims.sub);
+                let username = claims.sub.clone();
+                req.extensions_mut().insert(claims);
+                debug!("Authorization successful for user {username}");
                 Ok(req)
             }
             Err(err) => {

@@ -247,6 +247,11 @@ pub struct XGuardConfig {
         default_value = "https://android.googleapis.com/attestation/status"
     )]
     pub android_attestation_status_url: String,
+
+    /// Reverse-proxy IPs or CIDRs trusted to supply `Forwarded` / `X-Forwarded-For` headers.
+    /// When empty, only loopback proxy peers (`127.0.0.1` / `::1`) are trusted.
+    #[arg(long, env = "XGUARD_TRUSTED_PROXIES", value_delimiter = ',')]
+    pub trusted_proxies: Vec<IpNetwork>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, ValueEnum)]
@@ -438,6 +443,7 @@ impl XGuardConfig {
             rate_limit_per_second: 0,
             rate_limit_burst: 0,
             android_attestation_status_url: String::new(),
+            trusted_proxies: Vec::new(),
         };
 
         config

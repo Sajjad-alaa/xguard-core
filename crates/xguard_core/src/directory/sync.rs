@@ -278,9 +278,28 @@ async fn apply_local(
         let Some(remote) = plan.remote_users.get(&key(username)) else {
             continue;
         };
-        if let Some((before, after)) =
-            step!(tx, errors, format!("update user {username}"), |conn| {
+        if let Some((before, after)) = step!(
+            tx,
+            errors,
+            format!("update user {username}"),
+            |conn| {
                 let mut user = find_user(conn, username).await?;
+                if !user.from_ldap {
+                    return Err(DirectoryError::Refused(format!(
+                        "account {username} is not linked to the directory"
+                    )));
+                }
+                let is_admin: bool = sqlx::query_scalar(
+                    r#"SELECT EXISTS(SELECT 1 FROM group_user gu JOIN "group" g ON g.id = gu.group_id WHERE gu.user_id = $1 AND g.is_admin = true)"#,
+                )
+                .bind(user.id)
+                .fetch_one(&mut *conn)
+                .await?;
+                if is_admin {
+                    return Err(DirectoryError::Refused(format!(
+                        "admin account {username} cannot be modified by directory sync"
+                    )));
+                }
                 let before = user.clone();
                 user.first_name.clone_from(&remote.first_name);
                 if !remote.last_name.is_empty() {
@@ -290,8 +309,8 @@ async fn apply_local(
                 user.phone.clone_from(&remote.phone);
                 user.save(&mut *conn).await?;
                 Ok((before, user))
-            })
-        {
+            }
+        ) {
             emitted.push(LdapSyncEventType::UserModified { before, after });
         }
     }
@@ -300,7 +319,14 @@ async fn apply_local(
         if let Some(remote) = plan.remote_users.get(&key(username)) {
             step!(tx, errors, format!("record {username}"), |conn| {
                 sqlx::query(
-                    r#"UPDATE "user" SET ldap_rdn = $2, ldap_user_path = $3 WHERE lower(username) = lower($1)"#,
+                    r#"UPDATE "user" SET ldap_rdn = $2, ldap_user_path = $3
+                       WHERE lower(username) = lower($1)
+                         AND from_ldap = true
+                         AND NOT EXISTS (
+                             SELECT 1 FROM group_user gu
+                             JOIN "group" g ON g.id = gu.group_id
+                             WHERE gu.user_id = "user".id AND g.is_admin = true
+                         )"#,
                 )
                 .bind(username)
                 .bind(&remote.rdn)
@@ -602,13 +628,20 @@ async fn record_location(pool: &PgPool, user_id: Id, dn: &str) {
         Err(_) => return,
     };
     let rdn = super::model::rdn_value(dn, &config.rdn_attr);
-    let result =
-        sqlx::query(r#"UPDATE "user" SET ldap_rdn = $2, ldap_user_path = $3 WHERE id = $1"#)
-            .bind(user_id)
-            .bind(rdn)
-            .bind(super::model::parent_dn(dn))
-            .execute(pool)
-            .await;
+    let result = sqlx::query(
+        r#"UPDATE "user" SET ldap_rdn = $2, ldap_user_path = $3
+           WHERE id = $1
+             AND NOT EXISTS (
+                 SELECT 1 FROM group_user gu
+                 JOIN "group" g ON g.id = gu.group_id
+                 WHERE gu.user_id = "user".id AND g.is_admin = true
+             )"#,
+    )
+    .bind(user_id)
+    .bind(rdn)
+    .bind(super::model::parent_dn(dn))
+    .execute(pool)
+    .await;
     if let Err(err) = result {
         warn!("Failed to record the directory entry of user {user_id}: {err}");
     }

@@ -32,7 +32,7 @@ pub enum ClaimsError {
 }
 
 /// Standard claims: https://www.iana.org/assignments/jwt/jwt.xhtml
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct Claims {
     // issuer
     pub iss: String,

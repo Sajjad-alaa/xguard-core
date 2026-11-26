@@ -994,112 +994,139 @@ pub async fn token(
     // TODO: cleanup branches
     match form.grant_type {
         CoreGrantType::AuthorizationCode => {
-            debug!("Staring authorization_code flow");
+            debug!("Starting authorization_code flow");
 
-            // for logging
-            let form_client_id = match &form.client_id {
-                Some(id) => id,
-                None => "N/A",
+            // Authenticate client before looking up or consuming the authorization code.
+            let client = match oauth2client {
+                Some(client) => client,
+                None => match form.oauth2client(&appstate.pool).await {
+                    Some(client) => client,
+                    None => {
+                        return Ok(error_response(
+                            CoreErrorResponseType::InvalidClient,
+                            StatusCode::UNAUTHORIZED,
+                        ));
+                    }
+                },
+            };
+            if !client.enabled {
+                error!("OAuth client id `{}` is disabled", client.name);
+                return Ok(error_response(
+                    CoreErrorResponseType::InvalidClient,
+                    StatusCode::UNAUTHORIZED,
+                ));
+            }
+
+            let Some(code) = &form.code else {
+                error!(
+                    "No code provided in request for client id `{}`",
+                    client.client_id
+                );
+                return Ok(error_response(
+                    CoreErrorResponseType::InvalidRequest,
+                    StatusCode::BAD_REQUEST,
+                ));
             };
 
-            if let Some(code) = &form.code {
-                // Look for `AuthCode`. If found, it will be deleted from the database to avoid
-                // concurrent requests that might return multiple tokens for the same code.
-                // This addresses DG25-24 and conforms to RFC 6749.
-                if let Some(auth_code) = AuthCode::find_code(&appstate.pool, code).await? {
-                    debug!("Consumed authorization_code {code}, client_id `{form_client_id}`");
-                    if let Some(client) = oauth2client.or(form.oauth2client(&appstate.pool).await) {
-                        if !client.enabled {
-                            error!("OAuth client id `{}` is disabled", client.name);
-                            let response = StandardErrorResponse::new(
-                                CoreErrorResponseType::UnauthorizedClient,
-                                None,
-                                None,
-                            );
-                            return Ok(ApiResponse::json(response, StatusCode::BAD_REQUEST));
-                        }
+            // Atomically consume only if bound to the authenticated client.
+            let Some(auth_code) =
+                AuthCode::find_code_for_client(&appstate.pool, code, &client.client_id).await?
+            else {
+                error!(
+                    "OAuth auth code not found for client `{}`",
+                    client.client_id
+                );
+                return Ok(error_response(
+                    CoreErrorResponseType::InvalidGrant,
+                    StatusCode::BAD_REQUEST,
+                ));
+            };
 
-                        if let Some(user) =
-                            User::find_by_id(&appstate.pool, auth_code.user_id).await?
-                        {
-                            if let Some(authorized_app) =
-                                OAuth2AuthorizedApp::find_by_user_and_oauth2client_id(
-                                    &appstate.pool,
-                                    user.id,
-                                    client.id,
-                                )
-                                .await?
-                            {
-                                debug!(
-                                    "Issuing new token for user {} client {}",
-                                    user.username, client.name
-                                );
-                                // Remove existing tokens in case the same client asks for a new token.
-                                OAuth2Token::delete_all_by_authorized_app_id(
-                                    &appstate.pool,
-                                    authorized_app.id,
-                                )
-                                .await?;
-                                let token = OAuth2Token::new(
-                                    authorized_app.id,
-                                    auth_code.redirect_uri.clone(),
-                                    auth_code.scope.clone(),
-                                );
-                                let group_claims = if auth_code.scope.contains("groups") {
-                                    get_group_claims(&appstate.pool, &user).await?
-                                } else {
-                                    GroupClaims { groups: None }
-                                };
-                                let user_claims = UserClaims::from_user(&user, &client, &token);
-                                let base_url = Settings::url()?;
-                                let openid_key = runtime_openid_key()?;
+            if auth_code.is_expired() {
+                error!("OAuth auth code expired for client `{}`", client.client_id);
+                return Ok(error_response(
+                    CoreErrorResponseType::InvalidGrant,
+                    StatusCode::BAD_REQUEST,
+                ));
+            }
 
-                                match form.authorization_code_flow(
-                                    &auth_code,
-                                    &token,
-                                    user_claims.into(),
-                                    &base_url,
-                                    client.client_secret,
-                                    openid_key,
-                                    group_claims,
-                                ) {
-                                    Ok(response) => {
-                                        token.save(&appstate.pool).await?;
-                                        info!(
-                                            "Issued new token for user {} client {}",
-                                            user.username, client.name
-                                        );
-                                        return Ok(ApiResponse::json(response, StatusCode::OK));
-                                    }
-                                    Err(err) => {
-                                        error!(
-                                            "Error issuing new token for user {} client {}: {err}",
-                                            user.username, client.name
-                                        );
-                                        let response = StandardErrorResponse::new(err, None, None);
-                                        return Ok(ApiResponse::json(
-                                            response,
-                                            StatusCode::BAD_REQUEST,
-                                        ));
-                                    }
-                                }
-                            }
-                            error!(
-                                "Can't issue token - authorized app not found for user {}, client \
-                                {}",
-                                user.username, client.name
-                            );
-                        } else {
-                            error!("User id {} not found", auth_code.user_id);
-                        }
-                    } else {
-                        error!("OAuth client id `{form_client_id}` not found");
-                    }
-                } else {
-                    error!("OAuth auth code not found");
-                }
+            let Some(user) = User::find_by_id(&appstate.pool, auth_code.user_id).await? else {
+                error!("User id {} not found", auth_code.user_id);
+                return Ok(error_response(
+                    CoreErrorResponseType::InvalidGrant,
+                    StatusCode::BAD_REQUEST,
+                ));
+            };
+            if !user.is_active {
+                error!("User {} is disabled", user.username);
+                return Ok(error_response(
+                    CoreErrorResponseType::InvalidGrant,
+                    StatusCode::BAD_REQUEST,
+                ));
+            }
+
+            let Some(authorized_app) = OAuth2AuthorizedApp::find_by_user_and_oauth2client_id(
+                &appstate.pool,
+                user.id,
+                client.id,
+            )
+            .await?
+            else {
+                error!(
+                    "Can't issue token - authorized app not found for user {}, client {}",
+                    user.username, client.name
+                );
+                return Ok(error_response(
+                    CoreErrorResponseType::InvalidGrant,
+                    StatusCode::BAD_REQUEST,
+                ));
+            };
+
+            debug!(
+                "Issuing new token for user {} client {}",
+                user.username, client.name
+            );
+            // Remove existing tokens in case the same client asks for a new token.
+            OAuth2Token::delete_all_by_authorized_app_id(&appstate.pool, authorized_app.id).await?;
+            let token = OAuth2Token::new(
+                authorized_app.id,
+                auth_code.redirect_uri.clone(),
+                auth_code.scope.clone(),
+            );
+            let group_claims = if auth_code.scope.contains("groups") {
+                get_group_claims(&appstate.pool, &user).await?
             } else {
-                error!("No code provided in request for client id `{form_client_id}`");
+                GroupClaims { groups: None }
+            };
+            let user_claims = UserClaims::from_user(&user, &client, &token);
+            let base_url = Settings::url()?;
+            let openid_key = runtime_openid_key()?;
+
+            match form.authorization_code_flow(
+                &auth_code,
+                &token,
+                user_claims.into(),
+                &base_url,
+                client.client_secret,
+                openid_key,
+                group_claims,
+            ) {
+                Ok(response) => {
+                    token.save(&appstate.pool).await?;
+                    info!(
+                        "Issued new token for user {} client {}",
+                        user.username, client.name
+                    );
+                    return Ok(ApiResponse::json(response, StatusCode::OK));
+                }
+                Err(err) => {
+                    error!(
+                        "Error issuing new token for user {} client {}: {err}",
+                        user.username, client.name
+                    );
+                    let response = StandardErrorResponse::new(err, None, None);
+                    return Ok(ApiResponse::json(response, StatusCode::BAD_REQUEST));
+                }
             }
         }
         CoreGrantType::RefreshToken => {
@@ -1116,6 +1143,12 @@ pub async fn token(
                     }
                 },
             };
+            if !client.enabled {
+                return Ok(error_response(
+                    CoreErrorResponseType::InvalidClient,
+                    StatusCode::UNAUTHORIZED,
+                ));
+            }
 
             let Some(refresh_token) = form.refresh_token else {
                 return Ok(error_response(
@@ -1135,6 +1168,21 @@ pub async fn token(
                     StatusCode::BAD_REQUEST,
                 ));
             };
+
+            let authorized_app =
+                OAuth2AuthorizedApp::find_by_id(&appstate.pool, token.oauth2authorizedapp_id)
+                    .await?;
+            let user = match authorized_app {
+                Some(app) => User::find_by_id(&appstate.pool, app.user_id).await?,
+                None => None,
+            };
+            if user.is_none_or(|user| !user.is_active) {
+                token.delete(&appstate.pool).await?;
+                return Ok(error_response(
+                    CoreErrorResponseType::InvalidGrant,
+                    StatusCode::BAD_REQUEST,
+                ));
+            }
 
             if !token.refresh_and_save(&appstate.pool).await? {
                 return Ok(error_response(
@@ -1211,6 +1259,9 @@ pub async fn userinfo(State(appstate): State<AppState>, headers: HeaderMap) -> A
     let Some(user) = User::find_by_id(&appstate.pool, authorized_app.user_id).await? else {
         return Err(WebError::Authorization("User not found".into()));
     };
+    if !user.is_active {
+        return Err(WebError::Authorization("User is disabled".into()));
+    }
 
     let user_claims = UserClaims::from_user(&user, &client, &oauth2token);
 

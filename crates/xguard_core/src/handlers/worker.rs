@@ -79,19 +79,27 @@ pub async fn create_job(
     }
 }
 
+const WORKER_TOKEN_TTL_SECS: u64 = 3600;
+
 /// Create a token used by a provisioning worker to register itself.
 pub async fn create_worker_token(session: SessionInfo, _admin: AdminRole) -> ApiResult {
+    if session.is_api_token() {
+        return Err(WebError::Forbidden(
+            "API tokens cannot create worker tokens",
+        ));
+    }
+    let worker_id = uuid::Uuid::new_v4().to_string();
     let username = session.user.username;
     let token = Claims::new(
         ClaimsType::YubiBridge,
         username,
-        String::new(),
-        u32::MAX.into(),
+        worker_id.clone(),
+        WORKER_TOKEN_TTL_SECS,
     )
     .to_jwt()
     .map_err(|_| WebError::Authorization("Failed to create bridge token".into()))?;
     Ok(ApiResponse::new(
-        json!({ "token": token }),
+        json!({ "token": token, "worker_id": worker_id }),
         StatusCode::CREATED,
     ))
 }

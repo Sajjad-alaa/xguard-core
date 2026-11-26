@@ -4,7 +4,10 @@ use sqlx::{PgConnection, PgPool, query_scalar};
 use crate::{
     db::{
         Id,
-        models::{ApiToken, MFAMethod, Settings, device::UserDevice, group::Group, user::User},
+        models::{
+            ApiToken, AuthCode, MFAMethod, OAuth2Token, Settings, device::UserDevice, group::Group,
+            user::User,
+        },
     },
     types::group_diff::GroupDiff,
 };
@@ -158,6 +161,8 @@ impl UserInfo {
             if !self.is_active {
                 user.logout_all_sessions(&mut *transaction).await?;
                 ApiToken::delete_all_for_user(&mut *transaction, user.id).await?;
+                OAuth2Token::delete_all_for_user(&mut *transaction, user.id).await?;
+                AuthCode::delete_all_for_user(&mut *transaction, user.id).await?;
             }
             user.is_active = self.is_active;
             user.save(&mut *transaction).await?;

@@ -264,7 +264,10 @@ async fn test_enrollment_sign_in_creates_account_and_starts_enrollment(
         .unwrap()
         .unwrap();
     assert_eq!(user.email, "new.person@example.org");
-    assert_eq!(user.openid_sub.as_deref(), Some("new-sub"));
+    assert_eq!(
+        user.openid_sub.as_deref(),
+        Some(format!("{}\nnew-sub", mock.base_url).as_str())
+    );
     assert!(!user.has_password());
 
     // The desktop client configured with this token sees OpenID as available. (Built directly:
@@ -344,7 +347,10 @@ async fn test_enrollment_sign_in_follows_linking_rules(
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(reloaded.openid_sub.as_deref(), Some("sub-a"));
+    assert_eq!(
+        reloaded.openid_sub.as_deref(),
+        Some(format!("{}\nsub-a", mock.base_url).as_str())
+    );
 
     // Another identity with the same email cannot take the account over.
     let info = auth_info(&mut context, AuthFlowType::Enrollment, None).await;
@@ -733,7 +739,12 @@ async fn test_enrollment_sign_in_blocks_already_enrolled_mfa_user(
 
     let (mut user, _device) = create_user_with_device(&context.pool).await;
     user.mfa_enabled = true;
-    link(&context.pool, &mut user, "enrolled-mfa-sub").await;
+    link(
+        &context.pool,
+        &mut user,
+        &format!("{}\nenrolled-mfa-sub", mock.base_url),
+    )
+    .await;
 
     let info = auth_info(&mut context, AuthFlowType::Enrollment, None).await;
     let (code, _) = mock.sign_in(

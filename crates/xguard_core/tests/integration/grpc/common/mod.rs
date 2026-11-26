@@ -132,15 +132,31 @@ pub(crate) async fn make_grpc_test_server(pool: &PgPool) -> TestGrpcServer {
     .await
 }
 
-pub(crate) fn create_yubibridge_jwt(username: &str) -> String {
+pub(crate) fn create_yubibridge_jwt(username: &str, worker_id: &str) -> String {
     Claims::new(
         ClaimsType::YubiBridge,
         username.to_owned(),
-        String::new(),
-        u32::MAX.into(),
+        worker_id.to_owned(),
+        3600,
     )
     .to_jwt()
     .expect("failed to generate YubiBridge token")
+}
+
+pub(crate) trait HasWorkerId {
+    fn worker_id(&self) -> &str;
+}
+
+impl HasWorkerId for xguard_proto::worker::Worker {
+    fn worker_id(&self) -> &str {
+        &self.id
+    }
+}
+
+impl HasWorkerId for xguard_proto::worker::JobStatus {
+    fn worker_id(&self) -> &str {
+        &self.id
+    }
 }
 
 pub(crate) fn create_gateway_jwt(username: &str, client_id: &str) -> String {
@@ -161,12 +177,13 @@ pub(crate) fn add_authorization_metadata<T>(request: &mut Request<T>, token: &st
     );
 }
 
-pub(crate) fn add_worker_auth_metadata<T>(request: &mut Request<T>, username: &str) {
-    add_authorization_metadata(request, &create_yubibridge_jwt(username));
+pub(crate) fn worker_request_as<T>(message: T, username: &str, worker_id: &str) -> Request<T> {
+    let mut request = Request::new(message);
+    add_authorization_metadata(&mut request, &create_yubibridge_jwt(username, worker_id));
+    request
 }
 
-pub(crate) fn worker_request<T>(message: T, username: &str) -> Request<T> {
-    let mut request = Request::new(message);
-    add_worker_auth_metadata(&mut request, username);
-    request
+pub(crate) fn worker_request<T: HasWorkerId>(message: T, username: &str) -> Request<T> {
+    let worker_id = message.worker_id().to_owned();
+    worker_request_as(message, username, &worker_id)
 }

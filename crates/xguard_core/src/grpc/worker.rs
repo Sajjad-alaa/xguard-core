@@ -1,5 +1,8 @@
 use std::{
-    collections::hash_map::{Entry, HashMap},
+    collections::{
+        HashSet, VecDeque,
+        hash_map::{Entry, HashMap},
+    },
     net::{IpAddr, Ipv4Addr},
     sync::{Arc, Mutex},
     time::Instant,
@@ -8,7 +11,10 @@ use std::{
 use sqlx::{PgPool, query};
 use tokio::sync::mpsc::UnboundedSender;
 use tonic::{Request, Response, Status};
-use xguard_common::db::models::{AuthenticationKey, AuthenticationKeyType, User, YubiKey};
+use xguard_common::{
+    auth::claims::Claims,
+    db::models::{AuthenticationKey, AuthenticationKeyType, User, YubiKey},
+};
 pub use xguard_proto::worker::JobStatus;
 use xguard_proto::worker::{GetJobResponse, Worker, worker_service_server};
 
@@ -78,17 +84,39 @@ impl WorkerState {
             workers: HashMap::new(),
             job_status: HashMap::new(),
             webhook_tx,
+            revoked_workers: HashSet::new(),
+            revoked_order: VecDeque::new(),
         }
     }
 
     /// Return `true` on success.
     pub fn register_worker(&mut self, id: String) -> bool {
+        if self.revoked_workers.contains(&id) {
+            return false;
+        }
         if let Entry::Vacant(entry) = self.workers.entry(id) {
             entry.insert(WorkerInfo::new());
             true
         } else {
             false
         }
+    }
+
+    /// Record a worker ID as revoked, bounded at [`super::MAX_REVOKED_WORKERS`].
+    pub fn revoke_worker(&mut self, id: String) {
+        if self.revoked_workers.insert(id.clone()) {
+            if self.revoked_order.len() >= super::MAX_REVOKED_WORKERS
+                && let Some(oldest) = self.revoked_order.pop_front()
+            {
+                self.revoked_workers.remove(&oldest);
+            }
+            self.revoked_order.push_back(id);
+        }
+    }
+
+    #[must_use]
+    pub fn is_revoked(&self, id: &str) -> bool {
+        self.revoked_workers.contains(id)
     }
 
     /// Create a new job.
@@ -154,7 +182,11 @@ impl WorkerState {
 
     #[must_use]
     pub fn remove_worker(&mut self, id: &str) -> bool {
-        self.workers.remove_entry(id).is_some()
+        let removed = self.workers.remove_entry(id).is_some();
+        if removed {
+            self.revoke_worker(id.to_owned());
+        }
+        removed
     }
 
     pub fn set_job_status(&mut self, status: JobStatus, username: String) {
@@ -187,11 +219,33 @@ impl WorkerServer {
     }
 }
 
+fn authorize_worker<T>(
+    request: &Request<T>,
+    requested_id: &str,
+    state: &WorkerState,
+) -> Result<(), Status> {
+    let claims = request
+        .extensions()
+        .get::<Claims>()
+        .ok_or_else(|| Status::unauthenticated("Missing worker claims"))?;
+    if claims.client_id.is_empty() {
+        return Err(Status::unauthenticated("Worker token is missing worker_id"));
+    }
+    if state.is_revoked(&claims.client_id) {
+        return Err(Status::unauthenticated("Worker token revoked"));
+    }
+    if claims.client_id != requested_id {
+        return Err(Status::permission_denied("Worker ID mismatch"));
+    }
+    Ok(())
+}
+
 #[tonic::async_trait]
 impl worker_service_server::WorkerService for WorkerServer {
     async fn register_worker(&self, request: Request<Worker>) -> Result<Response<()>, Status> {
-        let message = request.into_inner();
         let mut state = self.state.lock().unwrap();
+        authorize_worker(&request, &request.get_ref().id, &state)?;
+        let message = request.into_inner();
         if state.register_worker(String::from(&message.id)) {
             debug!("Added worker with id: {}", message.id);
             Ok(Response::new(()))
@@ -204,8 +258,9 @@ impl worker_service_server::WorkerService for WorkerServer {
         let ip = request
             .remote_addr()
             .map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), |addr| addr.ip());
-        let message = request.into_inner();
         let mut state = self.state.lock().unwrap();
+        authorize_worker(&request, &request.get_ref().id, &state)?;
+        let message = request.into_inner();
         if let Some(job) = state.get_job(&message.id, ip) {
             Ok(Response::new(GetJobResponse {
                 first_name: job.first_name.clone(),
@@ -219,18 +274,19 @@ impl worker_service_server::WorkerService for WorkerServer {
     }
 
     async fn set_job_done(&self, request: Request<JobStatus>) -> Result<Response<()>, Status> {
-        let message = request.into_inner();
-        info!(
-            "Marking job {} on worker {} as done.",
-            message.job_id, message.id
-        );
         // Mutex manipulation is done explicitly in a separate block to avoid compiler errors
         // https://github.com/rust-lang/rust/issues/57478
-        let username: Option<String> = {
+        let (message, username): (JobStatus, Option<String>) = {
             let mut state = self.state.lock().unwrap();
+            authorize_worker(&request, &request.get_ref().id, &state)?;
+            let message = request.into_inner();
+            info!(
+                "Marking job {} on worker {} as done.",
+                message.job_id, message.id
+            );
             // Remove job from worker
             let job = state.remove_job(&message.id, message.job_id);
-            if let Some(job_done) = job {
+            let username = if let Some(job_done) = job {
                 state.set_job_status(message.clone(), job_done.username.clone());
                 if message.success {
                     state
@@ -247,7 +303,8 @@ impl worker_service_server::WorkerService for WorkerServer {
                 Some(job_done.username)
             } else {
                 None
-            }
+            };
+            (message, username)
         };
 
         if let Some(username) = username
