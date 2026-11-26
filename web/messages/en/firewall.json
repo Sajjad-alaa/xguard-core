@@ -116,5 +116,15 @@
   "firewall_enforcement_unavailable": "Unavailable",
   "firewall_enforcement_default_accept": "Allow",
   "firewall_enforcement_default_drop": "Drop",
-  "firewall_enforcement_default_reject": "Reject"
+  "firewall_enforcement_default_reject": "Reject",
+  "firewall_enforcement_col_gateways": "Gateways",
+  "firewall_gateway_state_enforced": "Enforced",
+  "firewall_gateway_state_pending": "Updating",
+  "firewall_gateway_state_failed": "Failed",
+  "firewall_gateway_state_withheld": "Failed, peers withheld",
+  "firewall_gateway_state_disabled": "Not managed",
+  "firewall_gateway_state_unknown": "No report",
+  "firewall_gateway_none": "No gateway",
+  "firewall_gateway_detail": "{name}: {state}",
+  "firewall_gateway_detail_error": "{name}: {state} ({error})"
 }

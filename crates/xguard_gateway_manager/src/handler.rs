@@ -32,7 +32,11 @@ use xguard_common::{
     VERSION,
     db::{
         Id,
-        models::{Certificates, Settings, WireguardNetwork, gateway::Gateway},
+        models::{
+            Certificates, Settings, WireguardNetwork,
+            gateway::Gateway,
+            gateway_firewall_status::{FirewallReport, GatewayFirewallStatus},
+        },
     },
     firewall,
     gateway_event::GatewayCommand,
@@ -45,8 +49,8 @@ use xguard_core::{
 };
 use xguard_grpc_tls::{certs as tls_certs, connector::HttpsSchemeConnector};
 use xguard_proto::gateway::{
-    Configuration, CoreResponse, FirewallPolicy, PeerStats, core_request, core_response,
-    gateway_client,
+    Configuration, CoreResponse, FirewallPolicy, FirewallStatus, PeerStats, core_request,
+    core_response, gateway_client,
 };
 use xguard_version::client::ClientVersionInterceptor;
 
@@ -60,6 +64,19 @@ const FIREWALL_DEBOUNCE: Duration = Duration::from_millis(250);
 const FIREWALL_RECHECK_INTERVAL: Duration = Duration::from_secs(60);
 /// How long to wait before retrying a firewall refresh that failed.
 const FIREWALL_RETRY_DELAY: Duration = Duration::from_secs(5);
+/// A rule counts as expired only once `expires_at` has passed, so the refresh runs this long
+/// after it.
+const FIREWALL_EXPIRY_MARGIN: Duration = Duration::from_secs(1);
+
+/// When to recompile for a rule that expires at `expiry` (UTC), from `now` (UTC).
+fn expiry_deadline(
+    expiry: chrono::NaiveDateTime,
+    now: chrono::NaiveDateTime,
+    instant_now: Instant,
+) -> Instant {
+    let wait = (expiry - now).to_std().unwrap_or_default();
+    instant_now + wait + FIREWALL_EXPIRY_MARGIN
+}
 
 /// One instance per connected Gateway.
 pub(crate) struct GatewayHandler {
@@ -449,6 +466,74 @@ impl GatewayHandler {
         self.maybe_send_reconnect_notification(network_name.to_owned());
     }
 
+    /// Stores what the gateway's firewall enforces and raises a system event when it starts or
+    /// stops failing.
+    async fn handle_firewall_status(&self, status: FirewallStatus) {
+        let report = FirewallReport {
+            applied_revision: status.applied_revision,
+            requested_revision: status.requested_revision,
+            error: status.error,
+            management_disabled: status.management_disabled,
+            peers_withheld: status.peers_withheld,
+        }
+        .sanitized();
+        let previous_error =
+            match GatewayFirewallStatus::save(&self.pool, self.gateway.id, &report).await {
+                Ok(previous) => previous.flatten(),
+                Err(err) => {
+                    error!(
+                        "Failed to store the firewall status of {}: {err}",
+                        self.gateway
+                    );
+                    None
+                }
+            };
+        if report.management_disabled {
+            warn!(
+                "{} has firewall management disabled; the location's firewall policy is not \
+                enforced there",
+                self.gateway
+            );
+        }
+        let event = match (&report.error, previous_error) {
+            (Some(error), previous) if previous.as_ref() != Some(error) => {
+                error!(
+                    "{} could not apply firewall policy {}: {error}{}",
+                    self.gateway,
+                    report.requested_revision.as_deref().unwrap_or("(off)"),
+                    if report.peers_withheld {
+                        "; it withholds its peers until the policy is in force"
+                    } else {
+                        ""
+                    }
+                );
+                Some(GatewayConnectionEvent::FirewallFailed {
+                    gateway_id: self.gateway.id,
+                    gateway_name: self.gateway.name.clone(),
+                    requested_revision: report.requested_revision.clone(),
+                    error: error.clone(),
+                    peers_withheld: report.peers_withheld,
+                })
+            }
+            (None, Some(_)) => {
+                info!(
+                    "{} applied firewall policy {} again",
+                    self.gateway,
+                    report.applied_revision.as_deref().unwrap_or("(off)")
+                );
+                Some(GatewayConnectionEvent::FirewallRestored {
+                    gateway_id: self.gateway.id,
+                    gateway_name: self.gateway.name.clone(),
+                    applied_revision: report.applied_revision.clone(),
+                })
+            }
+            _ => None,
+        };
+        if let Some(event) = event {
+            let _ = self.connection_events_tx.send(event);
+        }
+    }
+
     fn remove_client(&self, clients: &Arc<Mutex<HashMap<Id, Client>>>) {
         clients
             .lock()
@@ -548,6 +633,13 @@ impl GatewayHandler {
 
         loop {
             let deadline = firewall_deadline.unwrap_or_else(Instant::now);
+            // A rule that expires takes effect at its expiry, not at the next periodic check.
+            let rule_expiry = updates_handler
+                .as_ref()
+                .and_then(GatewayUpdatesHandler::next_rule_expiry)
+                .map(|expiry| {
+                    expiry_deadline(expiry, chrono::Utc::now().naive_utc(), Instant::now())
+                });
             let message = tokio::select! {
                 message = resp_stream.message() => message,
                 Some(event) = self.events_rx.recv() => {
@@ -575,6 +667,16 @@ impl GatewayHandler {
                         );
                         handler.mark_firewall_dirty();
                         firewall_deadline = Some(Instant::now() + FIREWALL_RETRY_DELAY);
+                    }
+                    continue;
+                }
+                () = sleep_until(rule_expiry.unwrap_or_else(Instant::now)), if rule_expiry.is_some() => {
+                    if let Some(handler) = updates_handler.as_mut() {
+                        debug!("A firewall rule for {} expired; recompiling", self.gateway);
+                        // The next compile sets the following expiry.
+                        handler.take_next_rule_expiry();
+                        handler.mark_firewall_dirty();
+                        firewall_deadline.get_or_insert_with(Instant::now);
                     }
                     continue;
                 }
@@ -663,6 +765,17 @@ impl GatewayHandler {
                                     }
                                 }
                             }
+                        }
+                        Some(core_request::Payload::FirewallStatus(status)) => {
+                            if !config_sent {
+                                warn!(
+                                    "Ignoring firewall status from {} because it hasn't \
+                                    authorized itself",
+                                    self.gateway
+                                );
+                                continue;
+                            }
+                            self.handle_firewall_status(status).await;
                         }
                         None => (),
                     }

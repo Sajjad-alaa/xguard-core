@@ -585,6 +585,7 @@ async fn run_gateway_adoption_attempt(
     pool: &PgPool,
     host: &str,
     port: u16,
+    adoption_token: Option<&str>,
 ) -> (bool, Vec<String>, Option<ComponentAdoptionResult>) {
     let log_buffer = Arc::new(Mutex::new(VecDeque::new()));
     let certs = match Certificates::get_or_default(pool).await {
@@ -606,7 +607,15 @@ async fn run_gateway_adoption_attempt(
         return (false, vec![msg], None);
     };
     scope_setup_logs(Arc::clone(&log_buffer), async move {
-        run_gateway_adoption_attempt_scoped(host, port, log_buffer, ca_cert_der, ca_key_der).await
+        run_gateway_adoption_attempt_scoped(
+            host,
+            port,
+            adoption_token,
+            log_buffer,
+            ca_cert_der,
+            ca_key_der,
+        )
+        .await
     })
     .await
 }
@@ -614,6 +623,7 @@ async fn run_gateway_adoption_attempt(
 async fn run_gateway_adoption_attempt_scoped(
     host: &str,
     port: u16,
+    adoption_token: Option<&str>,
     log_buffer: SetupLogBuffer,
     ca_cert_der: Vec<u8>,
     ca_key_der: Vec<u8>,
@@ -707,7 +717,17 @@ async fn run_gateway_adoption_attempt_scoped(
     debug!("Generated secure setup token for Gateway authentication");
 
     let version_interceptor = ClientVersionInterceptor::new(core_version.clone());
-    let auth_interceptor = AuthInterceptor::new(token);
+    // The Gateway checks XGUARD_GATEWAY_ADOPTION_TOKEN in the same header as Edge.
+    let auth_interceptor = match AuthInterceptor::new(token).with_adoption_token(adoption_token) {
+        Ok(interceptor) => interceptor,
+        Err(_) => {
+            return merge_failure_logs(
+                "XGUARD_ADOPT_GATEWAY_TOKEN contains characters that cannot be sent".to_owned(),
+                &log_buffer,
+                &mut log_rx,
+            );
+        }
+    };
 
     let mut client = GatewaySetupClient::with_interceptor(
         endpoint.connect_lazy(),
@@ -918,6 +938,7 @@ async fn process_startup_auto_adoption(
     component: SetupAutoAdoptionComponent,
     endpoint: &str,
     edge_adoption_token: Option<&str>,
+    gateway_adoption_token: Option<&str>,
 ) -> Result<(), anyhow::Error> {
     let (host, port) = parse_host_port(endpoint)?;
 
@@ -926,7 +947,7 @@ async fn process_startup_auto_adoption(
             run_edge_adoption_attempt(pool, &host, port, edge_adoption_token).await
         }
         SetupAutoAdoptionComponent::Gateway => {
-            run_gateway_adoption_attempt(pool, &host, port).await
+            run_gateway_adoption_attempt(pool, &host, port, gateway_adoption_token).await
         }
     };
 
@@ -1180,6 +1201,7 @@ pub async fn attempt_auto_adoption(
             SetupAutoAdoptionComponent::Edge,
             edge_endpoint,
             config.adopt_edge_token.as_deref(),
+            None,
         )
         .await
         {
@@ -1208,6 +1230,10 @@ pub async fn attempt_auto_adoption(
             SetupAutoAdoptionComponent::Gateway,
             gateway_endpoint,
             None,
+            config
+                .adopt_gateway_token
+                .as_ref()
+                .map(|token| token.expose_secret()),
         )
         .await
         {

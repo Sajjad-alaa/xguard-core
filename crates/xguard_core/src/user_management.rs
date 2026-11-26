@@ -27,6 +27,9 @@ pub enum UserManagementError {
 
 pub struct UserManager {
     gateway_commands: Vec<GatewayCommand>,
+    /// A user's groups, status or existence changed: firewall rules that select users or
+    /// groups may now cover different devices, so gateways must recompile their policies.
+    firewall_changed: bool,
 }
 
 impl UserManager {
@@ -34,6 +37,7 @@ impl UserManager {
     pub fn new() -> Self {
         Self {
             gateway_commands: Vec::new(),
+            firewall_changed: false,
         }
     }
 
@@ -56,6 +60,7 @@ impl UserManager {
         }
 
         let was_default_admin = Settings::get_current_settings().default_admin_id == Some(user.id);
+        self.firewall_changed = true;
 
         user.delete(&mut *conn).await?;
 
@@ -76,6 +81,8 @@ impl UserManager {
         conn: &mut PgConnection,
     ) -> Result<(), UserManagementError> {
         debug!("Syncing allowed devices of user {}", user.username);
+        // Callers sync after the user's groups or status changed.
+        self.firewall_changed = true;
         let locations = WireguardNetwork::all(&mut *conn).await?;
         for location in locations {
             sync_allowed_devices_for_user(
@@ -112,16 +119,81 @@ impl UserManager {
     /// Append queued gateway commands from an isolated sub-operation.
     pub fn append(&mut self, other: &mut Self) {
         self.gateway_commands.append(&mut other.gateway_commands);
+        self.firewall_changed |= std::mem::take(&mut other.firewall_changed);
+    }
+
+    /// Commands queued so far, in the order [`Self::send`] sends them.
+    #[must_use]
+    pub fn commands(&self) -> Vec<GatewayCommand> {
+        let mut commands = self.gateway_commands.clone();
+        if self.firewall_changed {
+            // One refresh for any number of users; gateways debounce and only receive a policy
+            // whose revision changed.
+            commands.push(GatewayCommand::FirewallRulesChanged);
+        }
+        commands
     }
 
     /// Send all commands to Gateway. Use this method *after* database transaction is committed.
     pub fn send(self, gateway_tx: &UnboundedSender<GatewayCommand>) {
-        send_multiple_gateway_commands(self.gateway_commands, gateway_tx);
+        send_multiple_gateway_commands(self.commands(), gateway_tx);
     }
 }
 
 impl Default for UserManager {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+    use xguard_common::db::{models::User, setup_pool};
+
+    use super::*;
+
+    fn firewall_refreshes(commands: &[GatewayCommand]) -> usize {
+        commands
+            .iter()
+            .filter(|c| matches!(c, GatewayCommand::FirewallRulesChanged))
+            .count()
+    }
+
+    #[sqlx::test]
+    async fn test_group_or_status_changes_refresh_gateway_firewalls_once(
+        _: PgPoolOptions,
+        options: PgConnectOptions,
+    ) {
+        let pool = setup_pool(options).await;
+        let alice = User::new("alice", None, "A", "Alice", "alice@example.com", None)
+            .save(&pool)
+            .await
+            .unwrap();
+        let mut bob = User::new("bob", None, "B", "Bob", "bob@example.com", None)
+            .save(&pool)
+            .await
+            .unwrap();
+
+        let mut manager = UserManager::new();
+        assert_eq!(firewall_refreshes(&manager.commands()), 0);
+
+        let mut conn = pool.acquire().await.unwrap();
+        manager
+            .sync_allowed_user_devices(&alice, &mut conn)
+            .await
+            .unwrap();
+        let mut step = UserManager::new();
+        step.disable_user(&mut bob, &mut conn).await.unwrap();
+        manager.append(&mut step);
+        assert_eq!(firewall_refreshes(&step.commands()), 0, "moved by append");
+
+        // One refresh for any number of users, sent after the other commands.
+        let commands = manager.commands();
+        assert_eq!(firewall_refreshes(&commands), 1);
+        assert!(matches!(
+            commands.last(),
+            Some(GatewayCommand::FirewallRulesChanged)
+        ));
     }
 }

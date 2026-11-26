@@ -31,6 +31,8 @@
   "gateway_setup_component_label_ip_or_domain_help": "Enter the IP or domain name of the server where the Gateway component is deployed. Core will then connect to it and perform the adoption automatically.",
   "gateway_setup_component_label_grpc_port": "gRPC Port",
   "gateway_setup_component_label_grpc_port_help": "If you have changed the default Gateway gRPC port, please change it here.",
+  "gateway_setup_component_label_adoption_token": "Adoption Token",
+  "gateway_setup_component_label_adoption_token_help": "The value of XGUARD_GATEWAY_ADOPTION_TOKEN on the Gateway. Strongly recommended: without it, any host that reaches the Gateway first can adopt it.",
   "gateway_setup_component_error_common_name_required": "Gateway Name is required",
   "gateway_setup_component_error_common_name_duplicate": "A gateway with this name already exists",
   "gateway_setup_component_error_ip_or_domain_required": "IP or Domain is required",

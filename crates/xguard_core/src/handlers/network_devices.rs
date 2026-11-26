@@ -599,9 +599,12 @@ pub(crate) async fn start_network_device_setup(
     );
 
     let mut transaction = appstate.pool.begin().await?;
+    // Public keys are unique; an unconfigured device gets a placeholder of its own that can
+    // never be a real (base64) key.
+    let placeholder_key = format!("NOT_CONFIGURED-{}", uuid::Uuid::new_v4().simple());
     let device = Device::new(
         setup_start.name,
-        "NOT_CONFIGURED".to_owned(),
+        placeholder_key,
         user.id,
         DeviceType::Network,
         setup_start.description,

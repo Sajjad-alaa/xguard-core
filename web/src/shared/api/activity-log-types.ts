@@ -136,6 +136,8 @@ export const ActivityLogEventType = {
   GatewayDeleted: 'gateway_deleted',
   GatewayConnected: 'gateway_connected',
   GatewayDisconnected: 'gateway_disconnected',
+  GatewayFirewallFailed: 'gateway_firewall_failed',
+  GatewayFirewallRestored: 'gateway_firewall_restored',
   ProxyConnected: 'proxy_connected',
   ProxyDisconnected: 'proxy_disconnected',
 

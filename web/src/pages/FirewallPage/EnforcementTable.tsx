@@ -1,3 +1,4 @@
+import { useQuery } from '@tanstack/react-query';
 import { Link } from '@tanstack/react-router';
 import {
   createColumnHelper,
@@ -13,14 +14,44 @@ import type {
   FirewallPolicyAction,
   NetworkLocation,
 } from '../../shared/api/types';
+import { getFirewallLocationStatusQueryOptions } from '../../shared/query';
 import { Badge } from '../../shared/xguard-ui/components/Badge/Badge';
 import { EmptyStateFlexible } from '../../shared/xguard-ui/components/EmptyStateFlexible/EmptyStateFlexible';
 import { TableBody } from '../../shared/xguard-ui/components/table/TableBody/TableBody';
 import { TableCell } from '../../shared/xguard-ui/components/table/TableCell/TableCell';
 import { TableTop } from '../../shared/xguard-ui/components/table/TableTop/TableTop';
+import { summarizeGatewayStatus } from './gatewayStatus';
 import type { LocationPolicies } from './useLocationPolicies';
 
 const columnHelper = createColumnHelper<NetworkLocation>();
+
+/** What the location's gateways report they enforce. */
+const GatewayStatusBadge = ({ locationId }: { locationId: number }) => {
+  const { data, isPending, isError } = useQuery(
+    getFirewallLocationStatusQueryOptions(locationId),
+  );
+  if (isPending) return <Skeleton width={96} height={20} />;
+  if (isError || !data) {
+    return (
+      <Badge
+        variant="warning"
+        showIcon
+        icon="warning-filled"
+        text={m.firewall_enforcement_unavailable()}
+      />
+    );
+  }
+  const summary = summarizeGatewayStatus(data);
+  return (
+    <Badge
+      variant={summary.variant}
+      showIcon={summary.icon !== undefined}
+      icon={summary.icon}
+      text={summary.label}
+      title={summary.details.join('\n')}
+    />
+  );
+};
 
 const defaultActionBadge = (
   policy: FirewallLocationPolicy | null | undefined,
@@ -112,6 +143,17 @@ export const EnforcementTable = ({ locations, policies }: Props) => {
               policies.loading,
               policies.error,
             )}
+          </TableCell>
+        ),
+      }),
+      columnHelper.display({
+        id: 'gateways',
+        header: m.firewall_enforcement_col_gateways(),
+        size: 200,
+        minSize: 160,
+        cell: (info) => (
+          <TableCell>
+            <GatewayStatusBadge locationId={info.row.original.id} />
           </TableCell>
         ),
       }),

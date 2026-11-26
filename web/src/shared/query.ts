@@ -265,6 +265,15 @@ export const getFirewallLocationPolicyQueryOptions = (locationId: number) =>
     select: (resp) => resp.data,
   });
 
+export const getFirewallLocationStatusQueryOptions = (locationId: number) =>
+  queryOptions({
+    queryFn: () => api.firewall.getLocationStatus(locationId),
+    queryKey: ['firewall', 'status', locationId],
+    select: (resp) => resp.data,
+    // Gateways report on their own schedule; keep the view fresh while it is open.
+    refetchInterval: 15_000,
+  });
+
 export const getSnatBindingsQueryOptions = queryOptions({
   queryFn: api.firewall.getSnatBindings,
   queryKey: ['firewall', 'snat'],

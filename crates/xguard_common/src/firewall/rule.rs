@@ -430,6 +430,24 @@ impl FirewallRule {
         .await?;
         Ok(rows.into_iter().map(Into::into).collect())
     }
+
+    /// When the next enabled rule that applies to `location_id` expires after `now`, so the
+    /// location's policy can be recompiled right then instead of on the next periodic check.
+    pub async fn next_expiry_for_location(
+        conn: &mut PgConnection,
+        location_id: Id,
+        now: NaiveDateTime,
+    ) -> Result<Option<NaiveDateTime>, sqlx::Error> {
+        sqlx::query_scalar(
+            "SELECT min(r.expires_at) FROM firewall_rule r WHERE r.enabled \
+            AND r.expires_at > $2 AND (r.all_locations OR EXISTS (SELECT 1 FROM \
+            firewall_rule_location l WHERE l.rule_id = r.id AND l.location_id = $1))",
+        )
+        .bind(location_id)
+        .bind(now)
+        .fetch_one(&mut *conn)
+        .await
+    }
 }
 
 async fn insert_members(

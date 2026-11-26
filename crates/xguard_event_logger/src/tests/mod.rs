@@ -254,7 +254,10 @@ fn test_hardware_key_rotation_is_logged_with_the_previous_key() {
     );
     assert!(description.contains("0123456789ab"), "{description}");
     let metadata = result.metadata.expect("metadata");
-    assert_eq!(metadata["previous_fingerprint"], "0123456789abcdef".repeat(4));
+    assert_eq!(
+        metadata["previous_fingerprint"],
+        "0123456789abcdef".repeat(4)
+    );
 }
 
 // Helper struct for testing mapping of all existing events
@@ -2276,6 +2279,38 @@ fn test_gateway_connection_events_map_to_system_activity_events() {
             },
             EventType::GatewayDisconnected,
             "Gateway edge-a disconnected",
+        ),
+        (
+            GatewayConnectionEvent::FirewallFailed {
+                gateway_id: 7,
+                gateway_name: "edge-a".to_owned(),
+                requested_revision: Some("r1".to_owned()),
+                error: "nft rejected the ruleset".to_owned(),
+                peers_withheld: true,
+            },
+            EventType::GatewayFirewallFailed,
+            "Gateway edge-a could not apply the firewall and withholds its peers: nft rejected \
+            the ruleset",
+        ),
+        (
+            GatewayConnectionEvent::FirewallFailed {
+                gateway_id: 7,
+                gateway_name: "edge-a".to_owned(),
+                requested_revision: None,
+                error: "unsupported".to_owned(),
+                peers_withheld: false,
+            },
+            EventType::GatewayFirewallFailed,
+            "Gateway edge-a could not apply the firewall: unsupported",
+        ),
+        (
+            GatewayConnectionEvent::FirewallRestored {
+                gateway_id: 7,
+                gateway_name: "edge-a".to_owned(),
+                applied_revision: Some("r1".to_owned()),
+            },
+            EventType::GatewayFirewallRestored,
+            "Gateway edge-a applied the firewall again",
         ),
     ] {
         let message = EventLoggerMessage::from_gateway_connection_event(event);

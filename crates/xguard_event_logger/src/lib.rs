@@ -16,11 +16,10 @@ use xguard_core::{
             ApiTokenRenamedMetadata, AuthenticationKeyMetadata, AuthenticationKeyRenamedMetadata,
             ClientConfigurationTokenMetadata, DeviceHardwareKeyRegisteredMetadata,
             DeviceHardwareKeyRevokedMetadata, DeviceHardwareKeySignatureFailedMetadata,
-            DeviceMetadata, DeviceModifiedMetadata,
-            DevicePostureCheckMetadata, DevicePostureComplianceMetadata,
-            DevicePostureForbiddenProcessMetadata,
-            DevicePostureDuplicatedMetadata, DevicePostureLocationsMetadata, DevicePostureMetadata,
-            DevicePostureModifiedMetadata, DevicePostureQuarantineMetadata,
+            DeviceMetadata, DeviceModifiedMetadata, DevicePostureCheckMetadata,
+            DevicePostureComplianceMetadata, DevicePostureDuplicatedMetadata,
+            DevicePostureForbiddenProcessMetadata, DevicePostureLocationsMetadata,
+            DevicePostureMetadata, DevicePostureModifiedMetadata, DevicePostureQuarantineMetadata,
             DirectorySyncStartedMetadata, DirectorySyncTestedMetadata,
             EnrollmentDeviceAddedMetadata, EnrollmentTokenMetadata, FirewallRuleMetadata,
             FirewallRuleModifiedMetadata, GatewayDeletedMetadata, GatewayModifiedMetadata,
@@ -1161,7 +1160,8 @@ fn map_to_activity_log_event(message: EventLoggerMessage) -> ActivityLogEvent<No
                         device,
                         processes,
                         configured_action,
-                        action: xguard_common::db::models::device_posture::PostureAction::Disconnect,
+                        action:
+                            xguard_common::db::models::device_posture::PostureAction::Disconnect,
                         hardware_key_fingerprint,
                     })
                     .ok(),
@@ -1390,6 +1390,26 @@ fn map_to_activity_log_event(message: EventLoggerMessage) -> ActivityLogEvent<No
                     EventType::GatewayDisconnected,
                     format!("Gateway {gateway_name} disconnected"),
                 ),
+                GatewayConnectionEvent::FirewallFailed {
+                    gateway_name,
+                    error,
+                    peers_withheld,
+                    ..
+                } => (
+                    EventType::GatewayFirewallFailed,
+                    if *peers_withheld {
+                        format!(
+                            "Gateway {gateway_name} could not apply the firewall and withholds \
+                            its peers: {error}"
+                        )
+                    } else {
+                        format!("Gateway {gateway_name} could not apply the firewall: {error}")
+                    },
+                ),
+                GatewayConnectionEvent::FirewallRestored { gateway_name, .. } => (
+                    EventType::GatewayFirewallRestored,
+                    format!("Gateway {gateway_name} applied the firewall again"),
+                ),
             };
             let metadata = match event {
                 GatewayConnectionEvent::Connected {
@@ -1402,6 +1422,28 @@ fn map_to_activity_log_event(message: EventLoggerMessage) -> ActivityLogEvent<No
                 } => Some(serde_json::json!({
                     "gateway_id": gateway_id,
                     "gateway_name": gateway_name,
+                })),
+                GatewayConnectionEvent::FirewallFailed {
+                    gateway_id,
+                    gateway_name,
+                    requested_revision,
+                    error,
+                    peers_withheld,
+                } => Some(serde_json::json!({
+                    "gateway_id": gateway_id,
+                    "gateway_name": gateway_name,
+                    "requested_revision": requested_revision,
+                    "error": error,
+                    "peers_withheld": peers_withheld,
+                })),
+                GatewayConnectionEvent::FirewallRestored {
+                    gateway_id,
+                    gateway_name,
+                    applied_revision,
+                } => Some(serde_json::json!({
+                    "gateway_id": gateway_id,
+                    "gateway_name": gateway_name,
+                    "applied_revision": applied_revision,
                 })),
             };
             (

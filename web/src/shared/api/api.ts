@@ -68,6 +68,7 @@ import type {
   ExternalOpenIdProvider,
   ExternalOpenIdProviderInput,
   FirewallLocationPolicy,
+  FirewallLocationStatus,
   FirewallRule,
   FirewallRuleInput,
   Gateway,
@@ -337,6 +338,8 @@ const api = {
       client.get<FirewallLocationPolicy | null>(
         `/firewall/location/${locationId}/policy`,
       ),
+    getLocationStatus: (locationId: number) =>
+      client.get<FirewallLocationStatus>(`/firewall/location/${locationId}/status`),
     getSnatBindings: () => client.get<SnatBinding[]>('/firewall/snat'),
     addSnatBinding: (data: SnatBindingInput) =>
       client.post<SnatBinding>('/firewall/snat', data),

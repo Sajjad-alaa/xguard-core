@@ -13,6 +13,7 @@
 //! Every output carries the same entry: the activity log entry as JSON, as documented in
 //! `docs/activity-log-streaming.md`.
 
+pub mod destination;
 pub mod output;
 pub mod sender;
 pub mod syslog;
@@ -548,27 +549,14 @@ impl StreamInput {
         }
         // Block cloud metadata / link-local / unspecified destinations (SSRF hardening).
         // Note: `url::Url` only parses IP literals into `Host::Ipv4` for special schemes
-        // (http/https), whereas syslog schemes (`udp`, `tcp`, `tls`) yield `Host::Domain`.
+        // (http/https), whereas syslog schemes (`udp`, `tcp`, `tls`) yield `Host::Domain`, so
+        // numeric forms (decimal, octal, hex) are decoded here. Host names are checked again
+        // against what they resolve to when a connection is made.
         if let Some(host) = url.host() {
-            let is_blocked_ip = |ip: std::net::IpAddr| match ip {
-                std::net::IpAddr::V4(v4) => v4.is_link_local() || v4.is_unspecified(),
-                std::net::IpAddr::V6(v6) => {
-                    v6.is_unspecified()
-                        || (v6.segments()[0] & 0xffc0) == 0xfe80
-                        || v6
-                            .to_ipv4_mapped()
-                            .is_some_and(|v4| v4.is_link_local() || v4.is_unspecified())
-                }
-            };
             let blocked = match host {
-                url::Host::Ipv4(ip) => is_blocked_ip(std::net::IpAddr::V4(ip)),
-                url::Host::Ipv6(ip) => is_blocked_ip(std::net::IpAddr::V6(ip)),
-                url::Host::Domain(domain) => {
-                    let bare = domain.trim_start_matches('[').trim_end_matches(']');
-                    bare.eq_ignore_ascii_case("metadata.google.internal")
-                        || bare.eq_ignore_ascii_case("metadata.goog")
-                        || bare.parse::<std::net::IpAddr>().is_ok_and(is_blocked_ip)
-                }
+                url::Host::Ipv4(ip) => destination::is_blocked(std::net::IpAddr::V4(ip)),
+                url::Host::Ipv6(ip) => destination::is_blocked(std::net::IpAddr::V6(ip)),
+                url::Host::Domain(domain) => destination::is_blocked_host(domain),
             };
             if blocked {
                 return Err(invalid(

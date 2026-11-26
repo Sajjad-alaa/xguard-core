@@ -364,3 +364,18 @@ async fn test_sync_allowed_devices_for_user_with_groups(
 
     transaction.commit().await.unwrap();
 }
+
+#[sqlx::test]
+async fn test_sync_all_networks_refreshes_gateway_firewalls(
+    _: PgPoolOptions,
+    options: PgConnectOptions,
+) {
+    // Group membership changes end here; firewall rules may select groups.
+    let pool = setup_pool(options).await;
+    let mut conn = pool.acquire().await.unwrap();
+    let manager = LocationManager::sync_all_networks(&mut conn).await.unwrap();
+    assert!(matches!(
+        manager.gateway_commands.last(),
+        Some(GatewayCommand::FirewallRulesChanged)
+    ));
+}

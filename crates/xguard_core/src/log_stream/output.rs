@@ -8,7 +8,8 @@ use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderName, HeaderValue};
 use serde_json::{Map, Value};
 
 use super::{
-    BodyFormat, DEFAULT_SPLUNK_SOURCETYPE, StoredConfig, StreamType, syslog::SyslogSender,
+    BodyFormat, DEFAULT_SPLUNK_SOURCETYPE, StoredConfig, StreamType, destination,
+    syslog::SyslogSender,
 };
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -43,10 +44,24 @@ impl Output {
 
 impl HttpOutput {
     pub fn new(stream_type: StreamType, config: StoredConfig) -> Result<Self, String> {
+        // Literal addresses never reach the resolver, so they are checked here.
+        let url = reqwest::Url::parse(&config.url).map_err(|err| format!("invalid URL: {err}"))?;
+        let literal = match url.host() {
+            Some(url::Host::Ipv4(ip)) => Some(std::net::IpAddr::V4(ip)),
+            Some(url::Host::Ipv6(ip)) => Some(std::net::IpAddr::V6(ip)),
+            _ => None,
+        };
+        if literal.is_some_and(destination::is_blocked) {
+            return Err(destination::BlockedDestination.to_string());
+        }
         let mut builder = reqwest::Client::builder()
             .timeout(REQUEST_TIMEOUT)
             .connect_timeout(REQUEST_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
+            // Host names are checked against the addresses they resolve to, at connect time.
+            .dns_resolver(destination::resolver())
+            // A proxy would resolve and connect on our behalf, out of reach of that check.
+            .no_proxy()
             .https_only(!config.url.starts_with("http://"));
 
         if !config.tls_verify {

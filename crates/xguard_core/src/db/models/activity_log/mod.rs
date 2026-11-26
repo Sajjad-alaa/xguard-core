@@ -151,6 +151,8 @@ pub enum EventType {
     GatewayDeleted,
     GatewayConnected,
     GatewayDisconnected,
+    GatewayFirewallFailed,
+    GatewayFirewallRestored,
     ProxyConnected,
     ProxyDisconnected,
     // Device posture management

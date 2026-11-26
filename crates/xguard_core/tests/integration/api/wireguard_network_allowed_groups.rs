@@ -808,6 +808,8 @@ async fn test_modify_user(_: PgPoolOptions, options: PgConnectOptions) {
 
     let event = gateway_rx.try_recv().unwrap();
     assert_matches!(event, GatewayCommand::DeviceDeleted(..));
+    let event = gateway_rx.try_recv().unwrap();
+    assert_matches!(event, GatewayCommand::FirewallRulesChanged);
     assert_err!(gateway_rx.try_recv());
 
     let peers = get_location_allowed_peers(&network, &mut conn)
@@ -826,6 +828,8 @@ async fn test_modify_user(_: PgPoolOptions, options: PgConnectOptions) {
         .await;
     assert_eq!(response.status(), StatusCode::OK);
 
+    let event = gateway_rx.try_recv().unwrap();
+    assert_matches!(event, GatewayCommand::FirewallRulesChanged);
     assert_err!(gateway_rx.try_recv());
 
     let peers = get_location_allowed_peers(&network, &mut conn)
@@ -846,6 +850,8 @@ async fn test_modify_user(_: PgPoolOptions, options: PgConnectOptions) {
 
     let event = gateway_rx.try_recv().unwrap();
     assert_matches!(event, GatewayCommand::DeviceCreated(..));
+    let event = gateway_rx.try_recv().unwrap();
+    assert_matches!(event, GatewayCommand::FirewallRulesChanged);
     assert_err!(gateway_rx.try_recv());
 
     let peers = get_location_allowed_peers(&network, &mut conn)
@@ -920,6 +926,8 @@ async fn test_modify_user_no_effect_when_allow_all_groups(
         .await;
     assert_eq!(response.status(), StatusCode::OK);
 
+    let event = gateway_rx.try_recv().unwrap();
+    assert_matches!(event, GatewayCommand::FirewallRulesChanged);
     assert_err!(gateway_rx.try_recv());
 
     let peers = get_location_allowed_peers(&network, &mut conn)

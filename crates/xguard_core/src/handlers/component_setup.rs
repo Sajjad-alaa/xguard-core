@@ -103,6 +103,9 @@ pub struct GatewaySetupRequest {
     pub common_name: String,
     pub ip_or_domain: String,
     pub grpc_port: u16,
+    /// The Gateway's `XGUARD_GATEWAY_ADOPTION_TOKEN`, when it has one.
+    #[serde(default)]
+    pub adoption_token: Option<String>,
 }
 
 /// Empty request body for the ACME stream endpoint.
@@ -752,6 +755,7 @@ async fn perform_gateway_adoption(
     name: String,
     ip_or_domain_raw: String,
     grpc_port: u16,
+    adoption_token: Option<&str>,
     modified_by: String,
     progress_tx: Option<UnboundedSender<AdoptionProgress>>,
 ) -> Result<Gateway<Id>, String> {
@@ -842,7 +846,8 @@ async fn perform_gateway_adoption(
     debug!("Generated secure setup token for Gateway authentication");
 
     let version_interceptor = ClientVersionInterceptor::new(version.clone());
-    let auth_interceptor = AuthInterceptor::new(token);
+    // The Gateway checks its XGUARD_GATEWAY_ADOPTION_TOKEN in the same header as Edge.
+    let auth_interceptor = AuthInterceptor::new(token).with_adoption_token(adoption_token)?;
     let mut client = GatewaySetupClient::with_interceptor(
         endpoint.connect_lazy(),
         move |mut req: Request<()>| {
@@ -1078,6 +1083,7 @@ pub async fn setup_gateway_tls_stream(
                 request.common_name,
                 request.ip_or_domain,
                 request.grpc_port,
+                request.adoption_token.as_deref(),
                 modified_by,
                 Some(progress_tx),
             )
@@ -1157,6 +1163,9 @@ pub struct GatewayAdoptRequest {
     pub name: String,
     pub ip_or_domain: String,
     pub grpc_port: u16,
+    /// The Gateway's `XGUARD_GATEWAY_ADOPTION_TOKEN`, when it has one.
+    #[serde(default)]
+    pub adoption_token: Option<String>,
 }
 
 /// Adopt a gateway in a location
@@ -1196,6 +1205,7 @@ pub async fn adopt_gateway(
         request.name,
         request.ip_or_domain,
         request.grpc_port,
+        request.adoption_token.as_deref(),
         session.user.fullname(),
         None,
     )
@@ -1507,6 +1517,21 @@ mod tests {
                 .with_adoption_token(Some("bad\ntoken"))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn gateway_requests_carry_an_optional_adoption_token() {
+        let setup: GatewaySetupRequest = serde_json::from_value(serde_json::json!({
+            "common_name": "gw", "ip_or_domain": "10.0.0.2", "grpc_port": 50066,
+            "adoption_token": "gateway-secret",
+        }))
+        .unwrap();
+        assert_eq!(setup.adoption_token.as_deref(), Some("gateway-secret"));
+        let adopt: GatewayAdoptRequest = serde_json::from_value(serde_json::json!({
+            "name": "gw", "ip_or_domain": "10.0.0.2", "grpc_port": 50066,
+        }))
+        .unwrap();
+        assert_eq!(adopt.adoption_token, None);
     }
 
     #[sqlx::test]

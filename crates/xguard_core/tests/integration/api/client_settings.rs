@@ -592,3 +592,54 @@ async fn test_group_client_mtus_are_saved_and_audited(_: PgPoolOptions, options:
         .await;
     assert_eq!(details["group_client_mtus"], json!([]));
 }
+
+#[sqlx::test]
+async fn test_modify_device_refuses_invalid_and_duplicate_keys(
+    _: PgPoolOptions,
+    options: PgConnectOptions,
+) {
+    let pool = setup_pool(options).await;
+    let (mut client, _) = make_test_client(pool.clone()).await;
+    authenticate_admin(&mut client).await;
+    create_location(&mut client).await;
+
+    client.drain_all_events();
+    client.login_user("hpotter", "pass123").await;
+    let (_, first) = add_device(&client, "first", USER_PUBKEY).await;
+    let (status, second) = add_device(&client, "second", OTHER_PUBKEY).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (first, second) = (first.unwrap(), second.unwrap());
+
+    let put = |key: &str| {
+        client
+            .put(format!("/api/v1/device/{second}"))
+            .json(&json!({"name": "second", "wireguard_pubkey": key}))
+            .send()
+    };
+    // Another device's key would hijack its gateway peer.
+    assert_eq!(put(USER_PUBKEY).await.status(), StatusCode::BAD_REQUEST);
+    // Not a WireGuard key.
+    for bad in ["garbage", "", "AAAA"] {
+        assert_eq!(put(bad).await.status(), StatusCode::BAD_REQUEST, "{bad:?}");
+    }
+    // Keeping its own key and moving to a fresh one are fine.
+    assert_eq!(put(OTHER_PUBKEY).await.status(), StatusCode::OK);
+    let fresh = "FuwGQn43HeNGytYuAcDwMhS5wTHPnqqrldQvHNS/1YQ=";
+    assert_eq!(put(fresh).await.status(), StatusCode::OK);
+
+    let keys: Vec<(i64, String)> =
+        sqlx::query_as("SELECT id, wireguard_pubkey FROM device ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert!(keys.contains(&(first, USER_PUBKEY.to_owned())));
+    assert!(keys.contains(&(second, fresh.to_owned())));
+
+    // The database refuses duplicates on any other path too.
+    let duplicate = sqlx::query("UPDATE device SET wireguard_pubkey = $1 WHERE id = $2")
+        .bind(USER_PUBKEY)
+        .bind(second)
+        .execute(&pool)
+        .await;
+    assert!(duplicate.is_err());
+}

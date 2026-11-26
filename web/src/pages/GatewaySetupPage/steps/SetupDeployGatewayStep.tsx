@@ -169,7 +169,7 @@ const DockerTab = () => {
         subtitle={m.gateway_setup_step_deploy_tabs_docker_subtitle()}
       />
       <CodeSnippet
-        value={`docker run -v ./.volumes/certs/gateway:/etc/xguard/certs --restart unless-stopped --security-opt apparmor:unconfined --network host --cap-add NET_ADMIN ghcr.io/sajjad-alaa/xguard-gateway:latest`}
+        value={`docker run -e XGUARD_GATEWAY_ADOPTION_TOKEN=<a-long-random-secret> -v ./.volumes/certs/gateway:/etc/xguard/certs --restart unless-stopped --security-opt apparmor:unconfined --network host --cap-add NET_ADMIN ghcr.io/sajjad-alaa/xguard-gateway:latest`}
       />
     </>
   );

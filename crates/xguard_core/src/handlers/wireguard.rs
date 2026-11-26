@@ -1381,6 +1381,24 @@ pub(crate) async fn modify_device(
         return Ok(ApiResponse::with_status(StatusCode::BAD_REQUEST));
     }
 
+    // A new key must be a real WireGuard key that no other device uses: gateways key peers by
+    // it, so a copied key would take over (or knock out) the other device's peer.
+    if data.wireguard_pubkey != before.wireguard_pubkey {
+        Device::validate_pubkey(&data.wireguard_pubkey).map_err(WebError::PubkeyValidation)?;
+        if Device::find_by_pubkey(&appstate.pool, &data.wireguard_pubkey)
+            .await?
+            .is_some_and(|other| other.id != device_id)
+        {
+            warn!(
+                "User {} tried to give device {device_id} a public key another device uses",
+                session.user.username
+            );
+            return Err(WebError::PubkeyExists(
+                "Another device already uses this public key".into(),
+            ));
+        }
+    }
+
     // check pubkeys
     for network in &networks {
         if network.pubkey == data.wireguard_pubkey {
@@ -1397,9 +1415,17 @@ pub(crate) async fn modify_device(
     // update device info
     device.update_from(data);
 
-    // clone to use later
-
-    device.save(&appstate.pool).await?;
+    // The unique constraint settles a race between two updates with the same key.
+    if let Err(err) = device.save(&appstate.pool).await {
+        if let sqlx::Error::Database(db) = &err
+            && db.constraint() == Some("device_wireguard_pubkey_key")
+        {
+            return Err(WebError::PubkeyExists(
+                "Another device already uses this public key".into(),
+            ));
+        }
+        return Err(err.into());
+    }
 
     // send update to gateway's
     let mut network_info = Vec::new();
