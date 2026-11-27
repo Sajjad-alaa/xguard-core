@@ -353,7 +353,11 @@ export const PostureCheckForm = ({
           {help(
             os === 'android'
               ? m.posture_checks_form_help_hwkey_android()
-              : m.posture_checks_form_help_hwkey_unverified(),
+              : os === 'ios'
+                ? m.posture_checks_form_help_hwkey_ios()
+                : os === 'windows' || os === 'linux'
+                  ? m.posture_checks_form_help_hwkey_tpm()
+                  : m.posture_checks_form_help_hwkey_macos(),
           )}
         </>
       )}

@@ -162,6 +162,7 @@ describe('hardware device identity UI', () => {
       expect(screen.getByTestId('hardware-identity')).toBeInTheDocument(),
     );
     expect(screen.getByText('Android StrongBox')).toBeInTheDocument();
+    expect(screen.getByText('android_key_attestation')).toBeInTheDocument();
     expect(screen.getByText('Verified')).toBeInTheDocument();
     expect(screen.getByTitle(fingerprint)).toBeInTheDocument();
 

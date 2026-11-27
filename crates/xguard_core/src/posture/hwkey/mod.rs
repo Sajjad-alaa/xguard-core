@@ -31,8 +31,9 @@ use crate::sso::constant_time_eq;
 pub const MAX_SPKI_B64_LEN: usize = 512;
 pub const MAX_SPKI_DER_LEN: usize = 256;
 pub const MIN_SPKI_DER_LEN: usize = 64;
-pub const MAX_SIG_B64_LEN: usize = 256;
+pub const MAX_SIG_B64_LEN: usize = 512;
 pub const MAX_SIG_DER_LEN: usize = 128;
+pub const MAX_APP_ATTEST_ASSERTION_LEN: usize = 384;
 pub const NONCE_HEX_LEN: usize = 64;
 pub const CHALLENGE_TTL: Duration = Duration::from_secs(300);
 const MAX_CHALLENGES: usize = 50_000;
@@ -87,10 +88,45 @@ pub fn hex_lower(bytes: &[u8]) -> String {
     out
 }
 
+/// Canonical 26-byte X.509 SubjectPublicKeyInfo header for ECDSA P-256 (`secp256r1`).
+pub const P256_SPKI_HEADER: [u8; 26] = [
+    0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a,
+    0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
+];
+
+/// Encodes a 65-byte uncompressed SEC1 P-256 point (`0x04 || X || Y`) as 91-byte SPKI DER.
+pub fn encode_p256_spki(uncompressed_point: &[u8]) -> Result<Vec<u8>, HwKeyError> {
+    if uncompressed_point.len() != 65 || uncompressed_point[0] != 0x04 {
+        return Err(HwKeyError::InvalidPublicKey(
+            "expected 65-byte uncompressed SEC1 P-256 point",
+        ));
+    }
+    let mut spki = Vec::with_capacity(91);
+    spki.extend_from_slice(&P256_SPKI_HEADER);
+    spki.extend_from_slice(uncompressed_point);
+    Ok(spki)
+}
+
 /// Computes lowercase hex SHA-256 fingerprint of SPKI DER bytes.
 #[must_use]
 pub fn spki_fingerprint(spki_der: &[u8]) -> String {
     hex_lower(&Sha256::digest(spki_der))
+}
+
+fn verify_raw_der_ecdsa(spki_der: &[u8], message: &[u8], sig_bytes: &[u8]) -> Result<(), HwKeyError> {
+    if sig_bytes.len() > MAX_SIG_DER_LEN {
+        return Err(HwKeyError::InvalidSignature("DER too long"));
+    }
+    let pk = PublicKey::from_public_key_der(spki_der)
+        .map_err(|_| HwKeyError::InvalidPublicKey("corrupt stored SPKI"))?;
+    let vk = VerifyingKey::from(&pk);
+    let der_sig =
+        DerSignature::from_bytes(sig_bytes).map_err(|_| HwKeyError::InvalidSignature("bad DER"))?;
+    let sig = Signature::from_der(der_sig.as_bytes())
+        .map_err(|_| HwKeyError::InvalidSignature("invalid ECDSA scalar"))?;
+    let normalized = sig.normalize_s().unwrap_or(sig);
+    vk.verify(message, &normalized)
+        .map_err(|_| HwKeyError::InvalidSignature("signature verification failed"))
 }
 
 /// Verifies a base64-encoded ASN.1 DER ECDSA P-256 signature over `message`, normalizing high-S
@@ -102,19 +138,100 @@ pub fn verify_signature(spki_der: &[u8], message: &[u8], sig_b64: &str) -> Resul
     let sig_bytes = BASE64
         .decode(sig_b64.trim())
         .map_err(|_| HwKeyError::InvalidSignature("bad base64"))?;
-    if sig_bytes.len() > MAX_SIG_DER_LEN {
-        return Err(HwKeyError::InvalidSignature("DER too long"));
+    verify_raw_der_ecdsa(spki_der, message, &sig_bytes)
+}
+
+/// Verifies an Apple App Attest CBOR assertion (`{ authenticatorData, signature }`) where
+/// `DCAppAttestService.generateAssertion` signed `authenticatorData || SHA-256(message)`.
+pub fn verify_apple_app_attest_assertion(
+    spki_der: &[u8],
+    expected_rp_id_hash_hex: &str,
+    message: &[u8],
+    sig_b64: &str,
+) -> Result<(), HwKeyError> {
+    if sig_b64.is_empty() || sig_b64.len() > MAX_SIG_B64_LEN {
+        return Err(HwKeyError::InvalidSignature("bad signature length"));
     }
-    let pk = PublicKey::from_public_key_der(spki_der)
-        .map_err(|_| HwKeyError::InvalidPublicKey("corrupt stored SPKI"))?;
-    let vk = VerifyingKey::from(&pk);
-    let der_sig =
-        DerSignature::from_bytes(&sig_bytes).map_err(|_| HwKeyError::InvalidSignature("bad DER"))?;
-    let sig = Signature::from_der(der_sig.as_bytes())
-        .map_err(|_| HwKeyError::InvalidSignature("invalid ECDSA scalar"))?;
-    let normalized = sig.normalize_s().unwrap_or(sig);
-    vk.verify(message, &normalized)
-        .map_err(|_| HwKeyError::InvalidSignature("signature verification failed"))
+    let raw = BASE64
+        .decode(sig_b64.trim())
+        .map_err(|_| HwKeyError::InvalidSignature("bad base64"))?;
+    if raw.len() > MAX_APP_ATTEST_ASSERTION_LEN {
+        return Err(HwKeyError::InvalidSignature("assertion too large"));
+    }
+    let cbor: serde_cbor::Value = serde_cbor::from_slice(&raw)
+        .map_err(|_| HwKeyError::InvalidSignature("malformed App Attest assertion CBOR"))?;
+    let serde_cbor::Value::Map(map) = cbor else {
+        return Err(HwKeyError::InvalidSignature(
+            "App Attest assertion must be a CBOR map",
+        ));
+    };
+    let mut auth_data: Option<&[u8]> = None;
+    let mut sig_der: Option<&[u8]> = None;
+    for (k, v) in &map {
+        if let serde_cbor::Value::Text(key) = k {
+            match (key.as_str(), v) {
+                ("authenticatorData", serde_cbor::Value::Bytes(b)) => auth_data = Some(b.as_slice()),
+                ("signature", serde_cbor::Value::Bytes(b)) => sig_der = Some(b.as_slice()),
+                _ => {}
+            }
+        }
+    }
+    let auth_data =
+        auth_data.ok_or(HwKeyError::InvalidSignature("missing authenticatorData"))?;
+    let sig_der = sig_der.ok_or(HwKeyError::InvalidSignature("missing signature"))?;
+    if auth_data.len() < 37 || auth_data.len() > 128 {
+        return Err(HwKeyError::InvalidSignature("invalid authenticatorData length"));
+    }
+    let rp_id_hash_hex = hex_lower(&auth_data[..32]);
+    if expected_rp_id_hash_hex.len() != 64
+        || !constant_time_eq(
+            rp_id_hash_hex.as_bytes(),
+            expected_rp_id_hash_hex.as_bytes(),
+        )
+    {
+        return Err(HwKeyError::InvalidSignature("App Attest rpIdHash mismatch"));
+    }
+    let sign_count =
+        u32::from_be_bytes([auth_data[33], auth_data[34], auth_data[35], auth_data[36]]);
+    if sign_count == 0 {
+        return Err(HwKeyError::InvalidSignature("App Attest assertion counter must be non-zero"));
+    }
+    let client_data_hash = Sha256::digest(message);
+    let mut signed = Vec::with_capacity(auth_data.len() + 32);
+    signed.extend_from_slice(auth_data);
+    signed.extend_from_slice(&client_data_hash);
+    verify_raw_der_ecdsa(spki_der, &signed, sig_der)
+}
+
+/// Verifies a device key signature, supporting both raw ASN.1 DER ECDSA P-256 signatures and
+/// Apple App Attest CBOR assertions (when `attestation_format == Some("apple_app_attest")`).
+pub fn verify_device_signature(
+    spki_der: &[u8],
+    attestation_format: Option<&str>,
+    attestation_details: Option<&serde_json::Value>,
+    message: &[u8],
+    sig_b64: &str,
+) -> Result<(), HwKeyError> {
+    if sig_b64.is_empty() || sig_b64.len() > MAX_SIG_B64_LEN {
+        return Err(HwKeyError::InvalidSignature("bad signature length"));
+    }
+    let sig_bytes = BASE64
+        .decode(sig_b64.trim())
+        .map_err(|_| HwKeyError::InvalidSignature("bad base64"))?;
+    // Standard ASN.1 DER SEQUENCE signatures always start with tag 0x30.
+    if sig_bytes.first() == Some(&0x30) {
+        return verify_raw_der_ecdsa(spki_der, message, &sig_bytes);
+    }
+    if attestation_format == Some("apple_app_attest") {
+        let rp_id_hash = attestation_details
+            .and_then(|d| d.get("rp_id_hash"))
+            .and_then(serde_json::Value::as_str)
+            .ok_or(HwKeyError::InvalidSignature(
+                "missing stored rp_id_hash for App Attest key",
+            ))?;
+        return verify_apple_app_attest_assertion(spki_der, rp_id_hash, message, sig_b64);
+    }
+    verify_raw_der_ecdsa(spki_der, message, &sig_bytes)
 }
 
 /// Domain-separated canonical registration proof message.

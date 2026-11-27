@@ -371,6 +371,15 @@ async fn main() -> Result<(), anyhow::Error> {
     Gateway::mark_all_disconnected(&pool).await?;
     debug!("Gateway connection states reset");
 
+    xguard_core::posture::hwkey::attestation::apple::init_config(
+        config.apple_attestation_app_ids.clone(),
+        config.apple_attestation_allow_dev,
+    );
+    xguard_core::posture::hwkey::attestation::tpm::init_roots(
+        config.tpm_attestation_roots_path.as_deref(),
+        &config.tpm_attestation_root_spki_sha256,
+    );
+
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let proxy_manager_run = proxy_manager.run(shutdown_rx.clone());
     let gateway_manager_run = gateway_manager.run(shutdown_rx);
