@@ -1624,18 +1624,29 @@ impl WireguardNetwork<Id> {
         Ok(result.addresses.into_iter().collect())
     }
 
-    /// Returns `true` if the location has at least one posture check assigned.
+    /// Returns `true` if the location has at least one posture check assigned directly or on an
+    /// active firewall rule targeting it (when firewall ACLs are enabled).
     pub async fn has_postures<'e, E>(&self, executor: E) -> sqlx::Result<bool>
     where
         E: PgExecutor<'e>,
     {
-        let exists = query_scalar!(
-            "SELECT EXISTS(SELECT 1 FROM device_posture_location WHERE location_id = $1)",
-            self.id
+        query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM device_posture_location WHERE location_id = $1) \
+             OR EXISTS( \
+                 SELECT 1 FROM wireguard_network w \
+                 JOIN firewall_rule r ON r.enabled \
+                     AND (r.expires_at IS NULL OR r.expires_at > timezone('UTC', now())) \
+                     AND (r.all_locations OR EXISTS( \
+                         SELECT 1 FROM firewall_rule_location l \
+                         WHERE l.rule_id = r.id AND l.location_id = w.id \
+                     )) \
+                 JOIN firewall_rule_posture frp ON frp.rule_id = r.id \
+                 WHERE w.id = $1 AND w.acl_enabled AND w.service_location_mode = 'disabled' \
+             )",
         )
+        .bind(self.id)
         .fetch_one(executor)
-        .await?;
-        Ok(exists.unwrap_or(false))
+        .await
     }
 }
 

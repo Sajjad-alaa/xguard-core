@@ -3,6 +3,7 @@ import z from 'zod';
 import { FirewallPage } from '../../../../pages/FirewallPage/FirewallPage';
 import { FirewallPageTab } from '../../../../pages/FirewallPage/tabs';
 import {
+  getDevicePosturesQueryOptions,
   getFirewallRulesQueryOptions,
   getGroupsInfoQueryOptions,
   getLocationsQueryOptions,
@@ -21,6 +22,7 @@ export const Route = createFileRoute('/_authorized/_default/firewall/')({
   loader: ({ context }) =>
     Promise.all([
       context.queryClient.fetchQuery(getFirewallRulesQueryOptions),
+      context.queryClient.fetchQuery(getDevicePosturesQueryOptions),
       context.queryClient.fetchQuery(getLocationsQueryOptions),
       context.queryClient.fetchQuery(getUsersQueryOptions),
       context.queryClient.fetchQuery(getGroupsInfoQueryOptions),

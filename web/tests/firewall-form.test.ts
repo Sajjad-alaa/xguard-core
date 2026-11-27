@@ -35,6 +35,7 @@ const names: FirewallNames = {
   ],
   groups: [{ id: 7, label: 'Engineering' }],
   devices: [{ id: 9, label: 'Printer' }],
+  postures: [{ id: 5, label: 'Strict EDR' }],
 };
 
 const rule = (overrides: Partial<FirewallRule> = {}): FirewallRule => ({
@@ -123,6 +124,56 @@ describe('firewall rule form', () => {
         any_destination: true,
       }).success,
     ).toBe(true);
+  });
+
+  it('allows posture policies only on Allow rules and serializes them safely', () => {
+    expect(
+      formSchema.safeParse({
+        ...emptyForm(),
+        name: 'Strict admin app',
+        any_source: true,
+        any_destination: true,
+        action: 'allow',
+        postures: [5],
+      }).success,
+    ).toBe(true);
+
+    const denyResult = formSchema.safeParse({
+      ...emptyForm(),
+      name: 'Invalid deny with posture',
+      any_source: true,
+      any_destination: true,
+      action: 'deny',
+      postures: [5],
+    });
+    expect(denyResult.success).toBe(false);
+    expect(denyResult.error?.issues.map((i) => i.path.join('.'))).toContain('postures');
+
+    const denyInput = formToInput(
+      {
+        ...emptyForm(),
+        name: 'Deny strips postures',
+        any_source: true,
+        any_destination: true,
+        action: 'deny',
+        postures: [5],
+      },
+      null,
+    );
+    expect(denyInput.postures).toEqual([]);
+
+    const allowInput = formToInput(
+      {
+        ...emptyForm(),
+        name: 'Allow keeps postures',
+        any_source: true,
+        any_destination: true,
+        action: 'allow',
+        postures: [5],
+      },
+      null,
+    );
+    expect(allowInput.postures).toEqual([5]);
   });
 });
 

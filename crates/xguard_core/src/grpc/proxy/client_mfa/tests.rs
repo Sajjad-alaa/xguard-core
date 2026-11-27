@@ -3413,4 +3413,247 @@ mod posture {
         };
         rejected(&status, "region US-CA is not in the allowed regions list");
     }
+
+    #[sqlx::test]
+    async fn test_firewall_rule_posture_allows_tunnel_and_updates_rules_live(
+        _: PgPoolOptions,
+        options: PgConnectOptions,
+    ) {
+        use xguard_common::{
+            db::models::device_posture::DevicePosturePolicyStatus,
+            firewall::{FirewallRule, FirewallRuleAction, FirewallRuleInput, compile},
+        };
+        use xguard_proto::client_types::{
+            PostureChallengeRequest, PostureReportRequest, PostureReportStatus,
+        };
+
+        use crate::posture::continuous::ContinuousPosture;
+
+        let pool = setup_pool(options).await;
+        initialize_current_settings(&pool).await.unwrap();
+        let mut location = create_mfa_location(&pool).await;
+        location.mfa_enabled = false;
+        location.acl_enabled = true;
+        location.save(&pool).await.unwrap();
+
+        let user = create_user(&pool).await;
+        let device = create_device(&pool, user.id).await;
+        attach_device_to_location(&pool, location.id, device.id).await;
+        let token = {
+            let (token, secret) = PollingToken::new(device.id);
+            token.save(&pool).await.unwrap();
+            secret
+        };
+
+        // Strict policy is NOT assigned to the location (gateway baseline is optional);
+        // it is attached strictly to the `critical` firewall rule even with action = Disconnect.
+        let mut conn = pool.acquire().await.unwrap();
+        let strict = DevicePosture {
+            id: NoId,
+            name: "Strict-Critical".into(),
+            description: None,
+            min_desktop_client_version: None,
+            min_mobile_client_version: None,
+            allow_prerelease_client: false,
+            forbidden_processes: Vec::new(),
+            trusted_root_sha256: Vec::new(),
+            scan_interval: 5,
+            grace_reports: 2,
+            action: PostureAction::Disconnect,
+            geo_allowed_countries: Vec::new(),
+            geo_blocked_countries: Vec::new(),
+            geo_allowed_regions: Vec::new(),
+            geo_blocked_regions: Vec::new(),
+            geo_allow_private_ips: false,
+        }
+        .save(&mut conn)
+        .await
+        .unwrap();
+        set_rules(&pool, &strict, true).await;
+
+        let minimal_input = FirewallRuleInput {
+            name: "minimal".into(),
+            description: String::new(),
+            enabled: true,
+            priority: 10,
+            action: FirewallRuleAction::Allow,
+            all_locations: false,
+            locations: vec![location.id],
+            any_source: false,
+            all_users: true,
+            all_network_devices: false,
+            users: Vec::new(),
+            groups: Vec::new(),
+            devices: Vec::new(),
+            any_destination: false,
+            destinations: vec!["192.168.10.0/24".into()],
+            protocols: Vec::new(),
+            ports: Vec::new(),
+            postures: Vec::new(),
+            expires_at: None,
+        }
+        .validate()
+        .unwrap();
+        let critical_input = FirewallRuleInput {
+            name: "critical".into(),
+            priority: 20,
+            destinations: vec!["192.168.99.0/24".into()],
+            postures: vec![strict.id],
+            ..minimal_input.clone()
+        }
+        .validate()
+        .unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        let minimal_rule_id = FirewallRule::create(&mut tx, &minimal_input).await.unwrap();
+        let critical_rule_id = FirewallRule::create(&mut tx, &critical_input)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        drop(conn);
+
+        let continuous = Arc::new(ContinuousPosture::new());
+        continuous.set_rate_limit(false);
+        let (base_server, _event_rx, mut gateway_rx) = make_server(pool.clone());
+        let server = base_server.with_continuous_posture(continuous.clone());
+
+        // 1. Connect while failing strict posture: tunnel succeeds because location baseline is empty,
+        //    but critical rule omits device while minimal rule allows it.
+        let mut initial_facts = facts(false);
+        initial_facts.firewall_enabled = Some(false);
+        let connect_resp = server
+            .posture_connect(
+                PostureConnectRequest {
+                    location_id: location.id,
+                    pubkey: device.wireguard_pubkey.clone(),
+                    token: token.clone(),
+                    posture: Some(initial_facts),
+                    hardware_signature: None,
+                },
+                device_info(),
+            )
+            .await
+            .expect("firewall-only posture failure must still allow VPN connect");
+        assert!(!connect_resp.preshared_key.is_empty());
+
+        let mut conn = pool.acquire().await.unwrap();
+        let statuses = DevicePosturePolicyStatus::for_device_view(&mut *conn, device.id)
+            .await
+            .unwrap();
+        assert_eq!(statuses.len(), 1);
+        assert!(!statuses[0].compliant);
+        let compiled0 = compile(&mut conn, &location).await.unwrap().unwrap();
+        assert_eq!(compiled0.rules.len(), 1);
+        assert_eq!(compiled0.rules[0].id, minimal_rule_id);
+        drop(conn);
+
+        // Drain initial VpnSessionAuthorized command.
+        while gateway_rx.try_recv().is_ok() {}
+
+        // 2. Device remediates and reports passing facts continuously: critical rule opens live.
+        let challenge = continuous
+            .challenge(
+                &pool,
+                &PostureChallengeRequest {
+                    location_id: location.id,
+                    pubkey: device.wireguard_pubkey.clone(),
+                    token: token.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        let mut passing_facts = facts(true);
+        passing_facts.firewall_enabled = Some(true);
+        let pass_resp = continuous
+            .report(
+                &pool,
+                &server.channels,
+                PostureReportRequest {
+                    location_id: location.id,
+                    pubkey: device.wireguard_pubkey.clone(),
+                    token: token.clone(),
+                    nonce: challenge.nonce,
+                    sequence: 1,
+                    facts: Some(passing_facts),
+                    digest: String::new(),
+                    hardware_key_signature: None,
+                    hardware_key_fingerprint: None,
+                    client_version: String::new(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(pass_resp.status, PostureReportStatus::Compliant as i32);
+
+        let mut saw_fw_upgrade = false;
+        while let Ok(cmd) = gateway_rx.try_recv() {
+            if matches!(cmd, GatewayCommand::FirewallRulesChanged) {
+                saw_fw_upgrade = true;
+            }
+        }
+        assert!(
+            saw_fw_upgrade,
+            "passing firewall posture must push FirewallRulesChanged"
+        );
+        let mut conn = pool.acquire().await.unwrap();
+        let compiled1 = compile(&mut conn, &location).await.unwrap().unwrap();
+        assert_eq!(
+            compiled1.rules.iter().map(|r| r.id).collect::<Vec<_>>(),
+            vec![minimal_rule_id, critical_rule_id]
+        );
+        drop(conn);
+
+        // 3. Firewall drops later during continuous scan: critical rule revokes without ending tunnel.
+        let mut degraded_facts = facts(true);
+        degraded_facts.firewall_enabled = Some(false);
+        let next_nonce = pass_resp.next.unwrap().nonce;
+        let fail_resp = continuous
+            .report(
+                &pool,
+                &server.channels,
+                PostureReportRequest {
+                    location_id: location.id,
+                    pubkey: device.wireguard_pubkey.clone(),
+                    token: token.clone(),
+                    nonce: next_nonce,
+                    sequence: 2,
+                    facts: Some(degraded_facts),
+                    digest: String::new(),
+                    hardware_key_signature: None,
+                    hardware_key_fingerprint: None,
+                    client_version: String::new(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(!fail_resp.session_ended);
+
+        let mut saw_fw_revoke = false;
+        while let Ok(cmd) = gateway_rx.try_recv() {
+            if matches!(cmd, GatewayCommand::FirewallRulesChanged) {
+                saw_fw_revoke = true;
+            }
+        }
+        assert!(
+            saw_fw_revoke,
+            "failing firewall posture must push FirewallRulesChanged"
+        );
+        let mut conn = pool.acquire().await.unwrap();
+        let compiled2 = compile(&mut conn, &location).await.unwrap().unwrap();
+        assert_eq!(compiled2.rules.len(), 1);
+        assert_eq!(compiled2.rules[0].id, minimal_rule_id);
+        let active = VpnClientSession::get_all_active_device_sessions_in_location(
+            &pool,
+            location.id,
+            device.id,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            active.len(),
+            1,
+            "base VPN session must stay connected when only firewall rule posture fails"
+        );
+    }
 }

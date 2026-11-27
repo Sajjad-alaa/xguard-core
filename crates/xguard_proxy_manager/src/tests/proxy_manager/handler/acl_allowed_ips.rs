@@ -46,6 +46,7 @@ fn allow(name: &str, destinations: &[&str]) -> FirewallRuleInput {
         destinations: destinations.iter().map(|d| (*d).to_string()).collect(),
         protocols: Vec::new(),
         ports: Vec::new(),
+        postures: Vec::new(),
         expires_at: None,
     }
 }

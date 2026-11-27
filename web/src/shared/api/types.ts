@@ -1364,6 +1364,8 @@ export interface ApiDevicePosture {
   trusted_root_sha256?: string[];
   os_rules: ApiDevicePostureOsRule[];
   locations: number[];
+  /** Firewall rule IDs requiring this policy. */
+  firewall_rules?: number[];
   /** Continuous checking: minutes between scans (1, 5 or 15). */
   scan_interval: number;
   /** Continuous checking: consecutive reports a device may miss. */
@@ -1542,11 +1544,20 @@ export interface DevicePostureSnapshot {
   failed_checks: string[];
 }
 
+export interface DevicePosturePolicyStatusView {
+  posture_id: number;
+  posture_name: string;
+  compliant: boolean;
+  failed_checks: string[];
+  evaluated_at: string;
+}
+
 export interface DevicePostureView {
   device_id: number;
   device_name: string;
   snapshot: DevicePostureSnapshot | null;
   hardware_key?: DeviceHardwareKeyView | null;
+  policy_statuses?: DevicePosturePolicyStatusView[];
 }
 
 export type InitialSetupStepValue =
@@ -2427,6 +2438,8 @@ export interface FirewallRuleInput {
   destinations: string[];
   protocols: number[];
   ports: string[];
+  /** Posture policy IDs required for a device to match this Allow rule. */
+  postures?: number[];
   expires_at: string | null;
 }
 

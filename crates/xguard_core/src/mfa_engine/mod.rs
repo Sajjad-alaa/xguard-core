@@ -148,6 +148,7 @@ pub(crate) fn filter_supported_mfa_methods(
 struct CompletedFlow {
     outcome: FinishOutcome,
     gateway_command: GatewayCommand,
+    firewall_changed: bool,
     posture_event: Option<BidiStreamEvent>,
     event: BidiStreamEvent,
 }
@@ -418,6 +419,10 @@ impl MfaEngine {
                         error!("Error sending WireGuard event: {err}");
                         FinishCoreError::Internal
                     })?;
+                if completed.firewall_changed {
+                    self.channels
+                        .send_gateway_command(GatewayCommand::FirewallRulesChanged);
+                }
                 if let Some(posture_event) = completed.posture_event {
                     self.channels.emit_event(posture_event)?;
                 }
@@ -502,7 +507,7 @@ impl MfaEngine {
         // stored posture snapshot against the location's current policies. Always evaluate Geo-IP
         // against the desktop client's MFA-start IP stamped inside `posture_facts` (never the
         // mobile approver's IP).
-        let (posture_result, posture_facts, emit_passed) =
+        let (posture_result, posture_facts, emit_passed, firewall_changed) =
             if let Some(facts_json) = &snapshot.posture_facts {
                 match crate::posture::commit_and_check_facts_with_geoip(
                     &mut *transaction,
@@ -518,11 +523,11 @@ impl MfaEngine {
                     error!("Failed to check the posture of {}: {err}", ctx.device);
                     FinishCoreError::Internal
                 })? {
-                    Some(check) => (check.result, check.facts, true),
-                    None => (crate::posture::PostureResult::Pass, None, false),
+                    Some(check) => (check.result, check.facts, true, check.firewall_changed),
+                    None => (crate::posture::PostureResult::Pass, None, false, false),
                 }
             } else {
-                let result = crate::posture::check_stored_snapshot_with_geoip(
+                let check = crate::posture::check_stored_snapshot_with_geoip(
                     &mut *transaction,
                     ctx.location.id,
                     ctx.device.id,
@@ -534,7 +539,7 @@ impl MfaEngine {
                     error!("Failed to check the posture of {}: {err}", ctx.device);
                     FinishCoreError::Internal
                 })?;
-                (result, None, false)
+                (check.result, None, false, check.firewall_changed)
             };
         let mut posture_event_context = context.clone();
         if let Some(desktop_ip) = posture_facts
@@ -721,6 +726,7 @@ impl MfaEngine {
         Ok(CompleteFlowOutcome::Completed(Box::new(CompletedFlow {
             outcome: FinishOutcome::Completed { preshared_key },
             gateway_command,
+            firewall_changed,
             posture_event,
             event,
         })))

@@ -252,3 +252,95 @@ async fn test_snat_binding_api(_: PgPoolOptions, options: PgConnectOptions) {
         .await;
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
+
+#[sqlx::test]
+async fn test_firewall_rule_postures_api(_: PgPoolOptions, options: PgConnectOptions) {
+    let pool = setup_pool(options).await;
+    let (mut client, mut state) = make_test_client(pool).await;
+    authenticate_admin(&mut client).await;
+
+    let network: Value = make_network(&client, "hq").await.json().await;
+    let location_id = network["id"].as_i64().unwrap();
+    client
+        .put(format!("/api/v1/network/{location_id}"))
+        .json(&json!({ "acl_enabled": true }))
+        .send()
+        .await;
+    while state.gateway_rx.try_recv().is_ok() {}
+
+    // Create a posture policy with no location assignments (strictly for firewall rules).
+    let posture_res = client
+        .post("/api/v1/device-posture")
+        .json(&json!({
+            "name": "Critical-Rule-Posture",
+            "os_rules": [],
+            "scan_interval": 5,
+            "grace_reports": 2,
+            "action": "alert"
+        }))
+        .send()
+        .await;
+    assert_eq!(posture_res.status(), StatusCode::CREATED);
+    let posture: Value = posture_res.json().await;
+    let posture_id = posture["id"].as_i64().unwrap();
+    assert_eq!(posture["locations"], json!([]));
+    assert_eq!(posture["firewall_rules"], json!([]));
+
+    // Deny / Reject rules must not attach posture policies.
+    for bad_action in ["deny", "reject"] {
+        let mut bad = rule("bad-action-posture");
+        bad["action"] = json!(bad_action);
+        bad["postures"] = json!([posture_id]);
+        let res = client.post("/api/v1/firewall/rule").json(&bad).send().await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{bad_action}");
+    }
+
+    // Unknown posture ID is rejected.
+    let mut missing = rule("missing-posture");
+    missing["postures"] = json!([999_999]);
+    assert_eq!(
+        client
+            .post("/api/v1/firewall/rule")
+            .json(&missing)
+            .send()
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // Allow rule attaches posture_id cleanly and notifies gateways.
+    let mut allow_rule = rule("critical-db");
+    allow_rule["all_locations"] = json!(false);
+    allow_rule["locations"] = json!([location_id]);
+    allow_rule["postures"] = json!([posture_id]);
+    let created_res = client
+        .post("/api/v1/firewall/rule")
+        .json(&allow_rule)
+        .send()
+        .await;
+    assert_eq!(created_res.status(), StatusCode::CREATED);
+    let created: Value = created_res.json().await;
+    let rule_id = created["id"].as_i64().unwrap();
+    assert_eq!(created["postures"], json!([posture_id]));
+
+    let mut saw_fw_changed = false;
+    while let Ok(cmd) = state.gateway_rx.try_recv() {
+        if matches!(cmd, GatewayCommand::FirewallRulesChanged) {
+            saw_fw_changed = true;
+        }
+    }
+    assert!(saw_fw_changed);
+
+    // `GET /api/v1/device-posture` surfaces attached `firewall_rules`.
+    let postures: Vec<Value> = client
+        .get("/api/v1/device-posture")
+        .send()
+        .await
+        .json()
+        .await;
+    let listed = postures
+        .iter()
+        .find(|p| p["id"].as_i64() == Some(posture_id))
+        .unwrap();
+    assert_eq!(listed["firewall_rules"], json!([rule_id]));
+}

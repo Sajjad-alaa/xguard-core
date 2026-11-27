@@ -174,6 +174,7 @@ const FirewallRuleForm = ({ rule, duplicateSource, names }: FormProps) => {
   });
 
   const isSubmitting = useStore(form.store, (s) => s.isSubmitting);
+  const action = useStore(form.store, (s) => s.values.action);
   const anySource = useStore(form.store, (s) => s.values.any_source);
   const allUsers = useStore(form.store, (s) => s.values.all_users);
   const allDevices = useStore(form.store, (s) => s.values.all_network_devices);
@@ -184,6 +185,7 @@ const FirewallRuleForm = ({ rule, duplicateSource, names }: FormProps) => {
   const groupOptions = useMemo(() => toOptions(names.groups), [names.groups]);
   const deviceOptions = useMemo(() => toOptions(names.devices), [names.devices]);
   const locationOptions = useMemo(() => toOptions(names.locations), [names.locations]);
+  const postureOptions = useMemo(() => toOptions(names.postures ?? []), [names.postures]);
   const counter = (count: number) => `+${count}`;
 
   return (
@@ -351,6 +353,39 @@ const FirewallRuleForm = ({ rule, duplicateSource, names }: FormProps) => {
               />
             )}
           </form.AppField>
+        </EditPageFormSection>
+
+        <Divider spacing={ThemeSpacing.Xl2} />
+
+        <EditPageFormSection label={m.firewall_section_posture()}>
+          {action === FirewallRuleAction.Allow ? (
+            <>
+              <p className="section-helper">{m.firewall_section_posture_text()}</p>
+              {postureOptions.length === 0 ? (
+                <p className="section-helper">
+                  {m.firewall_postures_empty_cta()}{' '}
+                  <Link to="/posture-checks/new">
+                    {m.firewall_postures_create_link()}
+                  </Link>
+                </p>
+              ) : (
+                <form.AppField name="postures">
+                  {(field) => (
+                    <field.FormSelectMultiple
+                      options={postureOptions}
+                      counterText={counter}
+                      editText={m.firewall_edit_selection()}
+                      modalTitle={m.firewall_select_postures()}
+                      toggleValue={false}
+                      onToggleChange={() => {}}
+                    />
+                  )}
+                </form.AppField>
+              )}
+            </>
+          ) : (
+            <p className="section-helper">{m.firewall_section_posture_deny_note()}</p>
+          )}
         </EditPageFormSection>
 
         <SizedBox height={ThemeSpacing.Xl2} />

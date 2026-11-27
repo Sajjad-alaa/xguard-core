@@ -935,6 +935,9 @@ export const PostureCheckForm = ({
                   <p className="editor-field-heading">
                     {m.posture_checks_form_section_locations()}
                   </p>
+                  <p className="os-rule-help">
+                    {m.posture_checks_locations_optional_help()}
+                  </p>
                   <form.AppField name="locations">
                     {(field) => (
                       <field.FormSelectMultiple
@@ -1209,6 +1212,31 @@ export const PostureCheckForm = ({
                         text={locationMap.get(id) ?? `#${id}`}
                       />
                     ))
+                  )}
+                </div>
+              </div>
+
+              <div className="summary-block">
+                <span className="summary-label">
+                  {m.posture_editor_summary_firewall_rules()}
+                </span>
+                <div className="summary-badges">
+                  {(posture?.firewall_rules?.length ?? 0) === 0 ? (
+                    <Badge
+                      size="compact"
+                      variant="neutral"
+                      text={m.posture_checks_no_firewall_rules()}
+                    />
+                  ) : (
+                    <Badge
+                      size="compact"
+                      variant="additional"
+                      icon="rules"
+                      showIcon
+                      text={m.posture_checks_count_firewall_rules({
+                        count: posture?.firewall_rules?.length ?? 0,
+                      })}
+                    />
                   )}
                 </div>
               </div>

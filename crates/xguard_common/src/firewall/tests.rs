@@ -40,6 +40,7 @@ fn input(name: &str) -> FirewallRuleInput {
         destinations: Vec::new(),
         protocols: Vec::new(),
         ports: Vec::new(),
+        postures: Vec::new(),
         expires_at: None,
     }
 }
@@ -106,6 +107,20 @@ fn validation_rejects_bad_rules() {
         FirewallRuleInput {
             ports: vec!["0".into()],
             ..input("port zero")
+        },
+        FirewallRuleInput {
+            action: FirewallRuleAction::Deny,
+            postures: vec![1],
+            ..input("deny with posture")
+        },
+        FirewallRuleInput {
+            action: FirewallRuleAction::Reject,
+            postures: vec![1],
+            ..input("reject with posture")
+        },
+        FirewallRuleInput {
+            postures: (1..=40).collect(),
+            ..input("too many postures")
         },
     ];
     for case in cases {
@@ -721,4 +736,145 @@ async fn test_allowed_ips_match_the_compiled_policy(_: PgPoolOptions, options: P
                 .collect();
         assert_eq!(normalize(derived), expected, "device at 10.6.0.{address}");
     }
+}
+
+#[sqlx::test]
+async fn test_compile_filters_by_posture_policy_status(
+    _: PgPoolOptions,
+    options: PgConnectOptions,
+) {
+    use crate::db::{
+        NoId,
+        models::device_posture::{DevicePosture, DevicePosturePolicyStatus, PostureAction},
+    };
+
+    let pool = setup_pool(options).await;
+    let f = fixture(&pool).await;
+    let mut office = f.location.clone();
+    office.allowed_ips_from_acl = true;
+
+    let make_posture = |name: &str| DevicePosture::<NoId> {
+        id: NoId,
+        name: name.into(),
+        description: None,
+        min_desktop_client_version: None,
+        min_mobile_client_version: None,
+        allow_prerelease_client: false,
+        forbidden_processes: Vec::new(),
+        trusted_root_sha256: Vec::new(),
+        scan_interval: 5,
+        grace_reports: 2,
+        action: PostureAction::Alert,
+        geo_allowed_countries: Vec::new(),
+        geo_blocked_countries: Vec::new(),
+        geo_allowed_regions: Vec::new(),
+        geo_blocked_regions: Vec::new(),
+        geo_allow_private_ips: false,
+    };
+    let mut conn = pool.acquire().await.unwrap();
+    let minimal = make_posture("minimal").save(&mut conn).await.unwrap();
+    let strict = make_posture("strict").save(&mut conn).await.unwrap();
+    drop(conn);
+
+    let minimal_rule = create(
+        &pool,
+        FirewallRuleInput {
+            priority: 10,
+            any_source: false,
+            all_users: true,
+            any_destination: false,
+            destinations: vec!["192.168.10.0/24".into()],
+            ..input("minimal-apps")
+        },
+    )
+    .await;
+    let strict_users_rule = create(
+        &pool,
+        FirewallRuleInput {
+            priority: 20,
+            any_source: false,
+            all_users: true,
+            any_destination: false,
+            destinations: vec!["192.168.20.0/24".into()],
+            postures: vec![strict.id],
+            ..input("strict-apps")
+        },
+    )
+    .await;
+    let strict_any_src_rule = create(
+        &pool,
+        FirewallRuleInput {
+            priority: 30,
+            any_source: true,
+            any_destination: false,
+            destinations: vec!["192.168.30.0/24".into()],
+            postures: vec![strict.id, minimal.id],
+            ..input("strict-any-src")
+        },
+    )
+    .await;
+
+    // 1. Before any posture evaluations, strict rules fail closed (omitted from compiled policy).
+    let mut conn = pool.acquire().await.unwrap();
+    let p0 = compile(&mut conn, &office).await.unwrap().unwrap();
+    assert_eq!(p0.rules.len(), 1);
+    assert_eq!(p0.rules[0].id, minimal_rule);
+
+    // 2. Alice passes minimal only; Bob passes both minimal and strict.
+    DevicePosturePolicyStatus::upsert_many(
+        &mut conn,
+        f.alice_laptop,
+        &[
+            (minimal.id, true, vec![]),
+            (strict.id, false, vec!["edr_agents".into()]),
+        ],
+    )
+    .await
+    .unwrap();
+    DevicePosturePolicyStatus::upsert_many(
+        &mut conn,
+        f.bob_laptop,
+        &[(minimal.id, true, vec![]), (strict.id, true, vec![])],
+    )
+    .await
+    .unwrap();
+
+    let p1 = compile(&mut conn, &office).await.unwrap().unwrap();
+    assert_eq!(p1.rules.len(), 3);
+    assert_eq!(p1.rules[0].id, minimal_rule);
+    assert_eq!(
+        p1.sets[p1.rules[0].source.unwrap() as usize],
+        [AddressRange::V4(
+            Ipv4Addr::new(10, 6, 0, 2),
+            Ipv4Addr::new(10, 6, 0, 3)
+        )]
+    );
+    // Strict selective rule allows only Bob (10.6.0.3), excluding Alice (10.6.0.2).
+    assert_eq!(p1.rules[1].id, strict_users_rule);
+    assert_eq!(p1.sets[p1.rules[1].source.unwrap() as usize], [host(3)]);
+    // Strict any_source rule must NOT use source = None; it resolves strictly to Bob (10.6.0.3).
+    assert_eq!(p1.rules[2].id, strict_any_src_rule);
+    assert_eq!(p1.sets[p1.rules[2].source.unwrap() as usize], [host(3)]);
+
+    // 3. AllowedIPs stays stable for Alice even while strict posture fails (gateway drops packets).
+    let alice_routes = effective_allowed_ips(&mut conn, &office, f.alice_laptop)
+        .await
+        .unwrap();
+    assert!(alice_routes.contains(&"192.168.10.0/24".parse().unwrap()));
+    assert!(alice_routes.contains(&"192.168.20.0/24".parse().unwrap()));
+    assert!(alice_routes.contains(&"192.168.30.0/24".parse().unwrap()));
+
+    // 4. Bob loses strict compliance: strict rules omit all sources while minimal stays active.
+    assert!(
+        DevicePosturePolicyStatus::upsert_many(
+            &mut conn,
+            f.bob_laptop,
+            &[(strict.id, false, vec!["edr_agents".into()])],
+        )
+        .await
+        .unwrap()
+    );
+    let p2 = compile(&mut conn, &office).await.unwrap().unwrap();
+    assert_eq!(p2.rules.len(), 1);
+    assert_eq!(p2.rules[0].id, minimal_rule);
 }

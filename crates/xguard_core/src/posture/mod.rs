@@ -36,7 +36,7 @@ pub mod worker;
 #[cfg(test)]
 mod tests;
 
-use std::net::IpAddr;
+use std::{collections::HashSet, net::IpAddr};
 
 use chrono::{NaiveDateTime, TimeDelta, Utc};
 use sqlx::PgConnection;
@@ -44,7 +44,9 @@ use xguard_common::db::{
     Id,
     models::{
         device_hardware_key::DeviceHardwareKey,
-        device_posture::{DevicePosture, PostureSnapshot},
+        device_posture::{
+            DevicePosture, DevicePosturePolicyStatus, DevicePostureWithRules, PostureSnapshot,
+        },
     },
 };
 use xguard_proto::client_types::DevicePostureFacts;
@@ -74,6 +76,61 @@ pub struct PostureCheck {
     pub result: PostureResult,
     /// The validated facts, `None` when the client sent none.
     pub facts: Option<PostureFacts>,
+    /// `true` when any per-policy firewall compliance state changed and gateways need recompilation.
+    pub firewall_changed: bool,
+}
+
+/// Merge location-level and firewall-rule-level policies, deduplicated by policy ID.
+pub(crate) fn merge_unique_policies(
+    location_policies: &[DevicePostureWithRules],
+    firewall_policies: &[DevicePostureWithRules],
+) -> Vec<DevicePostureWithRules> {
+    let mut seen = HashSet::new();
+    let mut combined = Vec::with_capacity(location_policies.len() + firewall_policies.len());
+    for policy in location_policies.iter().chain(firewall_policies.iter()) {
+        if seen.insert(policy.posture.id) {
+            combined.push(policy.clone());
+        }
+    }
+    combined
+}
+
+/// Evaluates every policy in `policies` individually against `facts` and `hwkey`, records the
+/// per-`(device_id, posture_id)` outcomes in `device_posture_policy_status`, and returns
+/// `(changed, combined_failures)`.
+pub async fn evaluate_and_record_policy_statuses(
+    conn: &mut PgConnection,
+    device_id: Id,
+    policies: &[DevicePostureWithRules],
+    facts: Option<&PostureFacts>,
+    hwkey: Option<&DeviceHardwareKey>,
+    today: chrono::NaiveDate,
+) -> sqlx::Result<(bool, Vec<String>)> {
+    if policies.is_empty() {
+        return Ok((false, Vec::new()));
+    }
+    let mut seen = HashSet::new();
+    let mut entries: Vec<(Id, bool, Vec<String>)> = Vec::with_capacity(policies.len());
+    let mut combined_failures: Vec<String> = Vec::new();
+    let mut seen_failures: HashSet<String> = HashSet::new();
+
+    for policy in policies {
+        if !seen.insert(policy.posture.id) {
+            continue;
+        }
+        let outcome = evaluate_with_hwkey(std::slice::from_ref(policy), facts, hwkey, today);
+        let compliant = outcome.is_pass();
+        let failures = outcome.failures().to_vec();
+        for f in &failures {
+            if seen_failures.insert(f.clone()) {
+                combined_failures.push(f.clone());
+            }
+        }
+        entries.push((policy.posture.id, compliant, failures));
+    }
+
+    let changed = DevicePosturePolicyStatus::upsert_many(conn, device_id, &entries).await?;
+    Ok((changed, combined_failures))
 }
 
 async fn save_snapshot(
@@ -128,8 +185,10 @@ pub async fn evaluate_connection_with_geoip(
     client_ip: Option<IpAddr>,
     geoip: Option<&GeoIpService>,
 ) -> sqlx::Result<Option<PostureCheck>> {
-    let policies = DevicePosture::find_for_location(&mut *conn, location_id).await?;
-    if policies.is_empty() {
+    let location_policies = DevicePosture::find_for_location(&mut *conn, location_id).await?;
+    let firewall_policies =
+        DevicePosture::find_for_location_firewall_rules(&mut *conn, location_id).await?;
+    if location_policies.is_empty() && firewall_policies.is_empty() {
         return Ok(None);
     }
     let facts = reported.map(|r| {
@@ -140,13 +199,23 @@ pub async fn evaluate_connection_with_geoip(
         }
         f
     });
-    let result = evaluate_with_hwkey(
-        &policies,
-        facts.as_ref(),
-        hardware_key,
-        Utc::now().date_naive(),
-    );
-    Ok(Some(PostureCheck { result, facts }))
+    // Firewall-only locations must never block tunnel admission at MFA start; capture the desktop
+    // facts and let `commit_and_check_facts_with_geoip` populate firewall policy statuses at finish.
+    let result = if location_policies.is_empty() {
+        PostureResult::Pass
+    } else {
+        evaluate_with_hwkey(
+            &location_policies,
+            facts.as_ref(),
+            hardware_key,
+            Utc::now().date_naive(),
+        )
+    };
+    Ok(Some(PostureCheck {
+        result,
+        facts,
+        firewall_changed: false,
+    }))
 }
 
 /// Evaluates and persists posture facts captured during MFA start once MFA has succeeded.
@@ -183,8 +252,10 @@ pub async fn commit_and_check_facts_with_geoip(
     fallback_ip: Option<IpAddr>,
     geoip: Option<&GeoIpService>,
 ) -> sqlx::Result<Option<PostureCheck>> {
-    let policies = DevicePosture::find_for_location(&mut *conn, location_id).await?;
-    if policies.is_empty() {
+    let location_policies = DevicePosture::find_for_location(&mut *conn, location_id).await?;
+    let firewall_policies =
+        DevicePosture::find_for_location_firewall_rules(&mut *conn, location_id).await?;
+    if location_policies.is_empty() && firewall_policies.is_empty() {
         return Ok(None);
     }
     let mut facts = PostureFacts::from_json(facts_json);
@@ -200,9 +271,15 @@ pub async fn commit_and_check_facts_with_geoip(
             f.stamp_geoip(Some(ip), geoip);
         }
     }
-    if let Some(result) = continuous::quarantine_failure(&mut *conn, device_id, location_id).await?
+    if !location_policies.is_empty()
+        && let Some(result) =
+            continuous::quarantine_failure(&mut *conn, device_id, location_id).await?
     {
-        return Ok(Some(PostureCheck { result, facts }));
+        return Ok(Some(PostureCheck {
+            result,
+            facts,
+            firewall_changed: false,
+        }));
     }
     let now = Utc::now();
     if now.naive_utc() - reported_at > SNAPSHOT_MAX_AGE {
@@ -211,20 +288,47 @@ pub async fn commit_and_check_facts_with_geoip(
                 "the device posture report is too old; connect again".into(),
             ]),
             facts,
+            firewall_changed: false,
         }));
     }
     let hwkey = DeviceHardwareKey::find_by_device(&mut *conn, device_id).await?;
-    let result = evaluate_with_hwkey(&policies, facts.as_ref(), hwkey.as_ref(), now.date_naive());
+    let today = now.date_naive();
+    let result = if location_policies.is_empty() {
+        PostureResult::Pass
+    } else {
+        evaluate_with_hwkey(&location_policies, facts.as_ref(), hwkey.as_ref(), today)
+    };
+    let all_policies = merge_unique_policies(&location_policies, &firewall_policies);
+    let (changed, all_failures) = evaluate_and_record_policy_statuses(
+        &mut *conn,
+        device_id,
+        &all_policies,
+        facts.as_ref(),
+        hwkey.as_ref(),
+        today,
+    )
+    .await?;
+    let snapshot_result = if !location_policies.is_empty() {
+        result.clone()
+    } else if all_failures.is_empty() {
+        PostureResult::Pass
+    } else {
+        PostureResult::Fail(all_failures)
+    };
     save_snapshot(
         &mut *conn,
         location_id,
         device_id,
         now,
-        &result,
+        &snapshot_result,
         facts.as_ref(),
     )
     .await?;
-    Ok(Some(PostureCheck { result, facts }))
+    Ok(Some(PostureCheck {
+        result,
+        facts,
+        firewall_changed: !firewall_policies.is_empty() && changed,
+    }))
 }
 
 /// Evaluates the posture of `device_id` for `location_id` and stores the snapshot.
@@ -248,8 +352,10 @@ pub async fn check_connection_with_geoip(
     client_ip: Option<IpAddr>,
     geoip: Option<&GeoIpService>,
 ) -> sqlx::Result<Option<PostureCheck>> {
-    let policies = DevicePosture::find_for_location(&mut *conn, location_id).await?;
-    if policies.is_empty() {
+    let location_policies = DevicePosture::find_for_location(&mut *conn, location_id).await?;
+    let firewall_policies =
+        DevicePosture::find_for_location_firewall_rules(&mut *conn, location_id).await?;
+    if location_policies.is_empty() && firewall_policies.is_empty() {
         return Ok(None);
     }
     let facts = reported.map(|r| {
@@ -260,25 +366,57 @@ pub async fn check_connection_with_geoip(
         }
         f
     });
-    if let Some(result) = continuous::quarantine_failure(&mut *conn, device_id, location_id).await?
+    if !location_policies.is_empty()
+        && let Some(result) =
+            continuous::quarantine_failure(&mut *conn, device_id, location_id).await?
     {
         // Quarantined: refused whatever the facts say, and the stored snapshot (the last
         // continuous report) is kept.
-        return Ok(Some(PostureCheck { result, facts }));
+        return Ok(Some(PostureCheck {
+            result,
+            facts,
+            firewall_changed: false,
+        }));
     }
     let now = Utc::now();
     let hwkey = DeviceHardwareKey::find_by_device(&mut *conn, device_id).await?;
-    let result = evaluate_with_hwkey(&policies, facts.as_ref(), hwkey.as_ref(), now.date_naive());
+    let today = now.date_naive();
+    let result = if location_policies.is_empty() {
+        PostureResult::Pass
+    } else {
+        evaluate_with_hwkey(&location_policies, facts.as_ref(), hwkey.as_ref(), today)
+    };
+    let all_policies = merge_unique_policies(&location_policies, &firewall_policies);
+    let (changed, all_failures) = evaluate_and_record_policy_statuses(
+        &mut *conn,
+        device_id,
+        &all_policies,
+        facts.as_ref(),
+        hwkey.as_ref(),
+        today,
+    )
+    .await?;
+    let snapshot_result = if !location_policies.is_empty() {
+        result.clone()
+    } else if all_failures.is_empty() {
+        PostureResult::Pass
+    } else {
+        PostureResult::Fail(all_failures)
+    };
     save_snapshot(
         &mut *conn,
         location_id,
         device_id,
         now,
-        &result,
+        &snapshot_result,
         facts.as_ref(),
     )
     .await?;
-    Ok(Some(PostureCheck { result, facts }))
+    Ok(Some(PostureCheck {
+        result,
+        facts,
+        firewall_changed: !firewall_policies.is_empty() && changed,
+    }))
 }
 
 /// Checks the stored snapshot of a device right before a session is authorized.
@@ -290,35 +428,66 @@ pub async fn check_stored_snapshot(
     location_id: Id,
     device_id: Id,
 ) -> sqlx::Result<PostureResult> {
-    check_stored_snapshot_with_geoip(conn, location_id, device_id, None, None).await
+    Ok(
+        check_stored_snapshot_with_geoip(conn, location_id, device_id, None, None)
+            .await?
+            .result,
+    )
 }
 
-/// Like [`check_stored_snapshot`], refreshing `geo_ip` against `GeoIpService` when available.
+/// Like [`check_stored_snapshot`], refreshing `geo_ip` against `GeoIpService` when available and
+/// returning both location admission status and whether firewall policy statuses changed.
 pub async fn check_stored_snapshot_with_geoip(
     conn: &mut PgConnection,
     location_id: Id,
     device_id: Id,
     fallback_ip: Option<IpAddr>,
     geoip: Option<&GeoIpService>,
-) -> sqlx::Result<PostureResult> {
-    let policies = DevicePosture::find_for_location(&mut *conn, location_id).await?;
-    if policies.is_empty() {
-        return Ok(PostureResult::Pass);
+) -> sqlx::Result<PostureCheck> {
+    let location_policies = DevicePosture::find_for_location(&mut *conn, location_id).await?;
+    let firewall_policies =
+        DevicePosture::find_for_location_firewall_rules(&mut *conn, location_id).await?;
+    if location_policies.is_empty() && firewall_policies.is_empty() {
+        return Ok(PostureCheck {
+            result: PostureResult::Pass,
+            facts: None,
+            firewall_changed: false,
+        });
     }
-    if let Some(result) = continuous::quarantine_failure(&mut *conn, device_id, location_id).await?
+    if !location_policies.is_empty()
+        && let Some(result) =
+            continuous::quarantine_failure(&mut *conn, device_id, location_id).await?
     {
-        return Ok(result);
+        return Ok(PostureCheck {
+            result,
+            facts: None,
+            firewall_changed: false,
+        });
     }
     let now = Utc::now();
     let Some(snapshot) = PostureSnapshot::find(&mut *conn, device_id).await? else {
-        return Ok(PostureResult::Fail(vec![
-            "no device posture was reported; connect again".into(),
-        ]));
+        return Ok(PostureCheck {
+            result: if location_policies.is_empty() {
+                PostureResult::Pass
+            } else {
+                PostureResult::Fail(vec!["no device posture was reported; connect again".into()])
+            },
+            facts: None,
+            firewall_changed: false,
+        });
     };
     if now.naive_utc() - snapshot.reported_at > SNAPSHOT_MAX_AGE {
-        return Ok(PostureResult::Fail(vec![
-            "the device posture report is too old; connect again".into(),
-        ]));
+        return Ok(PostureCheck {
+            result: if location_policies.is_empty() {
+                PostureResult::Pass
+            } else {
+                PostureResult::Fail(vec![
+                    "the device posture report is too old; connect again".into(),
+                ])
+            },
+            facts: None,
+            firewall_changed: false,
+        });
     }
     let mut facts = PostureFacts::from_json(&snapshot.facts);
     if let (Some(f), Some(geoip)) = (&mut facts, geoip) {
@@ -332,10 +501,39 @@ pub async fn check_stored_snapshot_with_geoip(
         }
     }
     let hwkey = DeviceHardwareKey::find_by_device(&mut *conn, device_id).await?;
-    let result = evaluate_with_hwkey(&policies, facts.as_ref(), hwkey.as_ref(), now.date_naive());
-    if result.is_pass() != snapshot.compliant {
-        PostureSnapshot::set_result(&mut *conn, device_id, result.is_pass(), result.failures())
-            .await?;
+    let today = now.date_naive();
+    let result = if location_policies.is_empty() {
+        PostureResult::Pass
+    } else {
+        evaluate_with_hwkey(&location_policies, facts.as_ref(), hwkey.as_ref(), today)
+    };
+    let all_policies = merge_unique_policies(&location_policies, &firewall_policies);
+    let (changed, all_failures) = evaluate_and_record_policy_statuses(
+        &mut *conn,
+        device_id,
+        &all_policies,
+        facts.as_ref(),
+        hwkey.as_ref(),
+        today,
+    )
+    .await?;
+    let (snapshot_compliant, snapshot_failures) = if !location_policies.is_empty() {
+        (result.is_pass(), result.failures().to_vec())
+    } else {
+        (all_failures.is_empty(), all_failures)
+    };
+    if snapshot_compliant != snapshot.compliant || snapshot_failures != snapshot.failed_checks {
+        PostureSnapshot::set_result(
+            &mut *conn,
+            device_id,
+            snapshot_compliant,
+            &snapshot_failures,
+        )
+        .await?;
     }
-    Ok(result)
+    Ok(PostureCheck {
+        result,
+        facts,
+        firewall_changed: !firewall_policies.is_empty() && changed,
+    })
 }

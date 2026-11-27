@@ -220,6 +220,7 @@ export const DevicePostureContent = ({ deviceId }: OpenDevicePostureModal) => {
 
   const snapshot = data?.snapshot;
   const hwkey = data?.hardware_key;
+  const policyStatuses = data?.policy_statuses ?? [];
   const deviceName = data?.device_name ?? `#${deviceId}`;
   const failedItems = snapshot?.failed_checks.map(failedCheckDetails) ?? [];
 
@@ -278,6 +279,47 @@ export const DevicePostureContent = ({ deviceId }: OpenDevicePostureModal) => {
                       text={formatGeoIpSummary(snapshot.facts.geo_ip)}
                     />
                   )}
+                </div>
+              </div>
+            </>
+          )}
+
+          {policyStatuses.length > 0 && (
+            <>
+              <SizedBox height={ThemeSpacing.Lg} />
+              <div
+                className="policy-statuses-section"
+                data-testid="device-policy-statuses"
+              >
+                <p className="title">{m.posture_device_modal_policy_statuses()}</p>
+                <div className="policy-statuses-list">
+                  {policyStatuses.map((status) => (
+                    <div key={status.posture_id} className="policy-status-row">
+                      <div className="policy-status-header">
+                        <span className="policy-status-name">{status.posture_name}</span>
+                        <Badge
+                          size="compact"
+                          variant={status.compliant ? 'success' : 'critical'}
+                          showIcon
+                          icon={status.compliant ? 'check-filled' : 'cancel'}
+                          text={
+                            status.compliant
+                              ? m.posture_device_modal_compliant()
+                              : m.posture_device_modal_not_compliant()
+                          }
+                        />
+                      </div>
+                      {!status.compliant && status.failed_checks.length > 0 && (
+                        <div className="policy-status-failures">
+                          {status.failed_checks.map((code) => (
+                            <span key={code} className="policy-status-failure-item">
+                              {failedCheckDetails(code).label}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  ))}
                 </div>
               </div>
             </>

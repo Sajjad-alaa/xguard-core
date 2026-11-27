@@ -53,8 +53,8 @@ use xguard_common::db::{
         Device, User, WireguardNetwork,
         device_hardware_key::DeviceHardwareKey,
         device_posture::{
-            DevicePosture, LocationScanSettings, MonitoredSession, PostureAction,
-            PostureQuarantine, PostureSnapshot,
+            DevicePosture, DevicePosturePolicyStatus, LocationPostures, LocationScanSettings,
+            MonitoredSession, PostureAction, PostureQuarantine, PostureSnapshot,
         },
         polling_token::polling_token_digest,
     },
@@ -697,10 +697,14 @@ impl ContinuousPosture {
                 );
             }
         }
-        let policies = DevicePosture::find_for_location(&mut conn, location_id)
+        let location_policies = DevicePosture::find_for_location(&mut conn, location_id)
             .await
             .map_err(|err| internal(&err))?;
-        if policies.is_empty() {
+        let firewall_policies =
+            DevicePosture::find_for_location_firewall_rules(&mut conn, location_id)
+                .await
+                .map_err(|err| internal(&err))?;
+        if location_policies.is_empty() && firewall_policies.is_empty() {
             // The policies were removed: nothing to monitor any more.
             self.store().remove(&key);
             return Ok(PostureReportResponse {
@@ -710,19 +714,35 @@ impl ContinuousPosture {
                 ..Default::default()
             });
         }
-        let result = evaluate_with_hwkey(
-            &policies,
+        let today = Utc::now().date_naive();
+        let result = if location_policies.is_empty() {
+            PostureResult::Pass
+        } else {
+            evaluate_with_hwkey(&location_policies, Some(&facts), hwkey.as_ref(), today)
+        };
+        let all_policies = super::merge_unique_policies(&location_policies, &firewall_policies);
+        let (firewall_changed, all_failures) = super::evaluate_and_record_policy_statuses(
+            &mut conn,
+            device_id,
+            &all_policies,
             Some(&facts),
             hwkey.as_ref(),
-            Utc::now().date_naive(),
-        );
+            today,
+        )
+        .await
+        .map_err(|err| internal(&err))?;
+        let (snapshot_compliant, snapshot_failures) = if !location_policies.is_empty() {
+            (result.is_pass(), result.failures().to_vec())
+        } else {
+            (all_failures.is_empty(), all_failures)
+        };
         PostureSnapshot {
             device_id,
             facts: facts.to_json(),
             reported_at: Utc::now().naive_utc(),
             location_id: Some(location_id),
-            compliant: result.is_pass(),
-            failed_checks: result.failures().to_vec(),
+            compliant: snapshot_compliant,
+            failed_checks: snapshot_failures,
         }
         .upsert(&mut *conn)
         .await
@@ -731,6 +751,10 @@ impl ContinuousPosture {
             .await
             .map_err(|err| internal(&err))?;
         drop(conn);
+
+        if !firewall_policies.is_empty() && firewall_changed {
+            channels.send_gateway_command(crate::grpc::GatewayCommand::FirewallRulesChanged);
+        }
 
         let active_hwkey_pair = hwkey
             .as_ref()
@@ -972,6 +996,38 @@ impl ContinuousPosture {
                     state.and_then(|s| s.last_ip),
                 )
             };
+            match DevicePosturePolicyStatus::mark_all_failed_for_device(
+                pool,
+                device_id,
+                state::REPORTS_STOPPED,
+            )
+            .await
+            {
+                Ok(true) => {
+                    channels
+                        .send_gateway_command(crate::grpc::GatewayCommand::FirewallRulesChanged);
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    error!(
+                        "Continuous posture: failed to mark policy statuses failed for device {device_id}: {err}"
+                    );
+                }
+            }
+            let has_location_policy = !LocationPostures::find(pool, location_id)
+                .await
+                .unwrap_or_default()
+                .is_empty();
+            if !has_location_policy {
+                // Firewall-only location: revoke posture-gated firewall rules above without
+                // disconnecting or quarantining the base VPN tunnel.
+                warn!(
+                    "Device {device_id} in firewall-only posture location {location_id} stopped reporting; revoked posture-gated firewall rules"
+                );
+                self.store().commit_failure(&entry.key, false, false);
+                enforced += 1;
+                continue;
+            }
             match enforce::failed(
                 pool,
                 channels,

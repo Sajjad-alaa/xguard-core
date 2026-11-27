@@ -9,10 +9,14 @@ use axum::{
     http::StatusCode,
 };
 use serde_json::json;
+use sqlx::PgConnection;
 use xguard_common::{
     db::{
         Id,
-        models::{WireguardNetwork, gateway_firewall_status::GatewayFirewallStatus},
+        models::{
+            WireguardNetwork, device_posture::LocationPostures,
+            gateway_firewall_status::GatewayFirewallStatus,
+        },
     },
     firewall::{self, FirewallRule, FirewallRuleInput, SnatBinding, SnatBindingInput},
     gateway_event::GatewayCommand,
@@ -26,7 +30,60 @@ use crate::{
     auth::{AdminRole, SessionInfo},
     error::WebError,
     events::{ApiEvent, ApiEventType, ApiRequestContext},
+    location_management::allowed_peers::get_location_allowed_peers,
 };
+
+async fn affected_locations_for_rules(
+    conn: &mut PgConnection,
+    all_locations: bool,
+    location_lists: &[&[Id]],
+) -> Result<Vec<Id>, WebError> {
+    if all_locations {
+        let ids: Vec<Id> = sqlx::query_scalar(
+            "SELECT id FROM wireguard_network \
+             WHERE acl_enabled AND service_location_mode = 'disabled' ORDER BY id",
+        )
+        .fetch_all(&mut *conn)
+        .await?;
+        return Ok(ids);
+    }
+    let mut ids: Vec<Id> = location_lists
+        .iter()
+        .flat_map(|list| list.iter().copied())
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    Ok(ids)
+}
+
+async fn posture_gateway_updates(
+    conn: &mut PgConnection,
+    affected: &[Id],
+    before: &[Id],
+) -> Result<Vec<GatewayCommand>, WebError> {
+    let after = LocationPostures::with_postures(&mut *conn, affected).await?;
+    let mut commands = Vec::new();
+    for location_id in affected {
+        if before.contains(location_id) == after.contains(location_id) {
+            continue;
+        }
+        let Some(location) = WireguardNetwork::find_by_id(&mut *conn, *location_id).await? else {
+            continue;
+        };
+        if location.mfa_enabled {
+            continue;
+        }
+        let peers = get_location_allowed_peers(&location, &mut *conn).await?;
+        commands.push(GatewayCommand::NetworkModified(location, peers));
+    }
+    Ok(commands)
+}
+
+async fn find_rule_with(conn: &mut PgConnection, id: Id) -> Result<FirewallRule, WebError> {
+    FirewallRule::find_by_id(conn, id)
+        .await?
+        .ok_or_else(|| WebError::ObjectNotFound(format!("Firewall rule {id} not found")))
+}
 
 async fn find_rule(appstate: &AppState, id: Id) -> Result<FirewallRule, WebError> {
     FirewallRule::find_by_id(&appstate.pool, id)
@@ -92,15 +149,36 @@ pub async fn create_firewall_rule(
     Json(input): Json<FirewallRuleInput>,
 ) -> ApiResult {
     let input = input.validate()?;
+    let touches_postures = !input.postures.is_empty();
     let mut transaction = appstate.pool.begin().await?;
+    let affected = if touches_postures {
+        affected_locations_for_rules(&mut transaction, input.all_locations, &[&input.locations])
+            .await?
+    } else {
+        Vec::new()
+    };
+    let before_postures = if touches_postures {
+        LocationPostures::with_postures(&mut *transaction, &affected).await?
+    } else {
+        Vec::new()
+    };
     let id = FirewallRule::create(&mut transaction, &input).await?;
+    let mut gateway_commands = if touches_postures {
+        posture_gateway_updates(&mut transaction, &affected, &before_postures).await?
+    } else {
+        Vec::new()
+    };
+    let rule = find_rule_with(&mut transaction, id).await?;
     transaction.commit().await?;
-    let rule = find_rule(&appstate, id).await?;
     info!(
         "User {} added firewall rule {} ({id})",
         session.user.username, rule.name
     );
-    appstate.send_gateway_command(GatewayCommand::FirewallRulesChanged);
+    gateway_commands.push(GatewayCommand::FirewallRulesChanged);
+    appstate.send_multiple_gateway_commands(gateway_commands);
+    if touches_postures {
+        crate::posture::worker::policies_changed(affected);
+    }
     appstate.emit_event(ApiEvent {
         context,
         event: Box::new(ApiEventType::FirewallRuleAdded { rule: rule.clone() }),
@@ -131,16 +209,41 @@ pub async fn update_firewall_rule(
     Json(input): Json<FirewallRuleInput>,
 ) -> ApiResult {
     let input = input.validate()?;
-    let before = find_rule(&appstate, id).await?;
     let mut transaction = appstate.pool.begin().await?;
+    let before = find_rule_with(&mut transaction, id).await?;
+    let touches_postures = !before.postures.is_empty() || !input.postures.is_empty();
+    let affected = if touches_postures {
+        affected_locations_for_rules(
+            &mut transaction,
+            before.all_locations || input.all_locations,
+            &[&before.locations, &input.locations],
+        )
+        .await?
+    } else {
+        Vec::new()
+    };
+    let before_postures = if touches_postures {
+        LocationPostures::with_postures(&mut *transaction, &affected).await?
+    } else {
+        Vec::new()
+    };
     FirewallRule::update(&mut transaction, id, &input).await?;
+    let mut gateway_commands = if touches_postures {
+        posture_gateway_updates(&mut transaction, &affected, &before_postures).await?
+    } else {
+        Vec::new()
+    };
+    let after = find_rule_with(&mut transaction, id).await?;
     transaction.commit().await?;
-    let after = find_rule(&appstate, id).await?;
     info!(
         "User {} modified firewall rule {} ({id})",
         session.user.username, after.name
     );
-    appstate.send_gateway_command(GatewayCommand::FirewallRulesChanged);
+    gateway_commands.push(GatewayCommand::FirewallRulesChanged);
+    appstate.send_multiple_gateway_commands(gateway_commands);
+    if touches_postures {
+        crate::posture::worker::policies_changed(affected);
+    }
     appstate.emit_event(ApiEvent {
         context,
         event: Box::new(ApiEventType::FirewallRuleModified {
@@ -170,13 +273,36 @@ pub async fn delete_firewall_rule(
     State(appstate): State<AppState>,
     Path(id): Path<Id>,
 ) -> ApiResult {
-    let rule = find_rule(&appstate, id).await?;
-    FirewallRule::delete(&appstate.pool, id).await?;
+    let mut transaction = appstate.pool.begin().await?;
+    let rule = find_rule_with(&mut transaction, id).await?;
+    let touches_postures = !rule.postures.is_empty();
+    let affected = if touches_postures {
+        affected_locations_for_rules(&mut transaction, rule.all_locations, &[&rule.locations])
+            .await?
+    } else {
+        Vec::new()
+    };
+    let before_postures = if touches_postures {
+        LocationPostures::with_postures(&mut *transaction, &affected).await?
+    } else {
+        Vec::new()
+    };
+    FirewallRule::delete(&mut *transaction, id).await?;
+    let mut gateway_commands = if touches_postures {
+        posture_gateway_updates(&mut transaction, &affected, &before_postures).await?
+    } else {
+        Vec::new()
+    };
+    transaction.commit().await?;
     info!(
         "User {} removed firewall rule {} ({id})",
         session.user.username, rule.name
     );
-    appstate.send_gateway_command(GatewayCommand::FirewallRulesChanged);
+    gateway_commands.push(GatewayCommand::FirewallRulesChanged);
+    appstate.send_multiple_gateway_commands(gateway_commands);
+    if touches_postures {
+        crate::posture::worker::policies_changed(affected);
+    }
     appstate.emit_event(ApiEvent {
         context,
         event: Box::new(ApiEventType::FirewallRuleRemoved { rule }),
