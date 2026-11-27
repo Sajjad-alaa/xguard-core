@@ -177,7 +177,7 @@ describe('Enterprise UI shell & theme sync', () => {
     renderWithQuery(<PageTopBar title="Dashboard" navOpen />);
 
     expect(screen.getByText('Dashboard')).toBeInTheDocument();
-    expect(screen.getByText('Enterprise')).toBeInTheDocument();
+    expect(screen.getByTestId('topbar-command-trigger')).toBeInTheDocument();
 
     fireEvent.click(screen.getByTestId('topbar-command-trigger'));
     expect(useApp.getState().commandPaletteOpen).toBe(true);

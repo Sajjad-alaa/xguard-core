@@ -4,7 +4,9 @@
   align-items: center;
   justify-content: flex-start;
   column-gap: var(--spacing-md);
-  padding-top: var(--spacing-2xl);
+  padding-top: var(--spacing-xl);
+  margin-top: var(--spacing-lg);
+  border-top: 1px solid var(--border-subtle);
   width: 100%;
 
   &__actions {
