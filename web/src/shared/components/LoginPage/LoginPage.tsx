@@ -1,27 +1,101 @@
 import './style.scss';
 import dayjs from 'dayjs';
 import type { PropsWithChildren } from 'react';
-import loginImage from './assets/login.png';
+import { TopBarTheme } from '../PageTopBar/components/TopBarTheme/TopBarTheme';
 import { LoginPageLogo } from './LoginPageLogo';
+
+const CAPABILITIES = [
+  {
+    title: 'Hardware-Verified Device Identity',
+    desc: 'TPM 2.0, Apple App Attest, and Secure Enclave keys pinned per device.',
+  },
+  {
+    title: 'Continuous Zero-Trust Posture',
+    desc: 'Real-time EDR, Geo-IP, OS update age, and firewall rule compliance.',
+  },
+  {
+    title: 'Adaptive WireGuard Access',
+    desc: 'Dynamic peer enforcement and hardware FIDO2 authentication on every tunnel.',
+  },
+] as const;
 
 export const LoginPage = ({ children, id }: PropsWithChildren & { id?: string }) => {
   return (
     <div id="login-page">
-      <aside>
-        <img src={loginImage} loading="eager" decoding="async" width={844} height={999} />
-      </aside>
-      <div className="main-track">
-        <main id={id}>
-          <LoginPageLogo />
-          {children}
-          <footer>
+      <aside className="login-showcase" aria-label="XGuard Enterprise Zero Trust">
+        <div className="showcase-grid" aria-hidden="true" />
+        <div className="showcase-glow showcase-glow-teal" aria-hidden="true" />
+        <div className="showcase-glow showcase-glow-indigo" aria-hidden="true" />
+
+        <div className="showcase-inner">
+          <div className="showcase-badge">
+            <span className="showcase-dot" aria-hidden="true" />
+            <span>XGuard Zero Trust • Enterprise Edition</span>
+          </div>
+
+          <div className="showcase-hero">
+            <h2>Zero-Trust Network Access, Hardware-Verified.</h2>
             <p>
-              Copyright © {dayjs().year()}{' '}
-              <a href="https://xguard.local" target="_blank" rel="noopener">
-                XGuard
-              </a>{' '}
-              Sp. z o.o.
+              Protect private networks with hardware-backed device identity, continuous
+              endpoint posture verification, and identity-aware WireGuard policy
+              enforcement.
             </p>
+          </div>
+
+          <div className="showcase-visual" aria-hidden="true">
+            <svg viewBox="0 0 360 156" fill="none" xmlns="http://www.w3.org/2000/svg">
+              <rect x="14" y="26" width="92" height="48" rx="10" className="vis-node" />
+              <rect x="14" y="88" width="92" height="48" rx="10" className="vis-node" />
+              <rect x="254" y="56" width="92" height="50" rx="10" className="vis-node" />
+              <path
+                d="M106 50 L150 50 L166 78 M106 112 L150 112 L166 84 M206 81 L254 81"
+                className="vis-link"
+              />
+              <polygon
+                points="186,44 218,62 218,98 186,116 154,98 154,62"
+                className="vis-shield"
+              />
+              <path
+                d="M177 80 L184 87 L197 72"
+                className="vis-check"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
+          </div>
+
+          <ul className="showcase-capabilities">
+            {CAPABILITIES.map((cap) => (
+              <li key={cap.title}>
+                <span className="cap-indicator" aria-hidden="true" />
+                <div>
+                  <p className="cap-title">{cap.title}</p>
+                  <p className="cap-desc">{cap.desc}</p>
+                </div>
+              </li>
+            ))}
+          </ul>
+
+          <div className="showcase-footer">
+            <span>TLS 1.3 Control Plane</span>
+            <span>•</span>
+            <span>FIDO2 + TOTP + OIDC MFA</span>
+          </div>
+        </div>
+      </aside>
+
+      <div className="main-track">
+        <div className="login-top-controls">
+          <TopBarTheme />
+        </div>
+        <main id={id}>
+          <div className="login-brand-row">
+            <LoginPageLogo />
+            <span className="login-edition-chip">Console</span>
+          </div>
+          <div className="login-panel-body">{children}</div>
+          <footer>
+            <p>© {dayjs().year()} XGuard Enterprise • Zero-Trust Access Control</p>
           </footer>
         </main>
       </div>

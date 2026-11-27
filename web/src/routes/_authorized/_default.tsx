@@ -1,4 +1,5 @@
 import { createFileRoute, Outlet } from '@tanstack/react-router';
+import { CommandPalette } from '../../shared/components/CommandPalette/CommandPalette';
 import { Navigation } from '../../shared/components/Navigation/Navigation';
 import { VideoSupportWidget } from '../../shared/video-tutorials/VideoSupportWidget';
 import { VideoTutorialsModal } from '../../shared/video-tutorials/VideoTutorialsModal';
@@ -12,6 +13,7 @@ function RouteComponent() {
     <>
       <Outlet />
       <Navigation />
+      <CommandPalette />
       <VideoSupportWidget />
       <VideoTutorialsModal />
     </>

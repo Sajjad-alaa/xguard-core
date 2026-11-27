@@ -15,12 +15,14 @@ interface Props extends HtmlHTMLAttributes<HTMLDivElement>, PropsWithChildren {
 export const Page = ({ title, children, className, ...containerProps }: Props) => {
   const isMatched = useMatch({ from: '/_authorized' });
   const isNavOpen = useApp((s) => s.navigationOpen && isPresent(isMatched));
+  const isNavCollapsed = useApp((s) => s.navigationCollapsed);
   const isAdmin = useAuth((s) => s.isAdmin);
 
   return (
     <div
       className={clsx('page', className, {
         nav: isNavOpen && isAdmin,
+        'nav-collapsed': isNavOpen && isAdmin && isNavCollapsed,
       })}
       {...containerProps}
     >

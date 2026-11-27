@@ -1,16 +1,37 @@
+/* stylelint-disable no-descending-specificity */
 #top-bar-profile {
   display: flex;
   flex-flow: row nowrap;
   align-items: center;
   justify-content: flex-end;
-  min-height: 24px;
+  min-height: 34px;
+  padding: 3px 10px 3px 4px;
+  border-radius: 999px;
+  border: 1px solid var(--border-default);
+  background-color: var(--bg-surface-primary);
   cursor: pointer;
   user-select: none;
+  transition:
+    border-color 150ms ease,
+    background-color 150ms ease;
+
+  &:hover {
+    border-color: var(--border-hover);
+    background-color: var(--bg-surface-secondary);
+  }
 
   & > p {
-    font: var(--t-body-sm-400);
-    color: var(--fg-neutral);
+    font: var(--t-body-xs-500);
+    color: var(--fg-primary);
     padding-left: var(--spacing-sm);
     padding-right: var(--spacing-xs);
+    max-width: 180px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+
+    @media (width <= 760px) {
+      display: none;
+    }
   }
 }

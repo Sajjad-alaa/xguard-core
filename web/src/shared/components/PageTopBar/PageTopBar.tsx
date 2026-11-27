@@ -1,10 +1,8 @@
-import { Divider } from '../../xguard-ui/components/Divider/Divider';
 import './style.scss';
-import { useApp } from '../../hooks/useApp';
+import { setCommandPaletteOpen, useApp } from '../../hooks/useApp';
 import { useAuth } from '../../hooks/useAuth';
+import { Icon } from '../../xguard-ui/components/Icon';
 import { IconButton } from '../../xguard-ui/components/IconButton/IconButton';
-import { SizedBox } from '../../xguard-ui/components/SizedBox/SizedBox';
-import { ThemeSpacing } from '../../xguard-ui/types';
 import { TopBarProfile } from './components/TopBarProfile/TopBarProfile';
 import { TopBarTheme } from './components/TopBarTheme/TopBarTheme';
 
@@ -16,9 +14,9 @@ type Props = {
 export const PageTopBar = ({ title, navOpen }: Props) => {
   const isAdmin = useAuth((s) => s.isAdmin);
   return (
-    <div className="page-top-bar">
+    <header className="page-top-bar">
       {!navOpen && isAdmin && (
-        <>
+        <div className="topbar-menu-trigger">
           <IconButton
             onClick={() => {
               useApp.setState({
@@ -27,16 +25,29 @@ export const PageTopBar = ({ title, navOpen }: Props) => {
             }}
             icon="hamburger"
           />
-          <SizedBox height={1} width={ThemeSpacing.Xl} />
-        </>
+        </div>
       )}
-      <p className="page-title">{title}</p>
-      <div className="right">
-        <Divider orientation="vertical" />
-        <TopBarProfile />
-        <Divider orientation="vertical" />
-        <TopBarTheme />
+      <div className="page-title-cluster">
+        <p className="page-title">{title}</p>
+        {isAdmin && <span className="enterprise-tag">Enterprise</span>}
       </div>
-    </div>
+      <div className="right">
+        {isAdmin && (
+          <button
+            type="button"
+            className="topbar-command-trigger"
+            data-testid="topbar-command-trigger"
+            aria-label="Open command palette"
+            onClick={() => setCommandPaletteOpen(true)}
+          >
+            <Icon icon="search" size={16} />
+            <span className="command-placeholder">Search or jump to...</span>
+            <kbd>⌘K</kbd>
+          </button>
+        )}
+        <TopBarTheme />
+        <TopBarProfile />
+      </div>
+    </header>
   );
 };

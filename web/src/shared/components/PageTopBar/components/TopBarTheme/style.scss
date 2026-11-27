@@ -1,0 +1,33 @@
+/* stylelint-disable no-descending-specificity */
+.top-bar-theme {
+  display: inline-flex;
+  align-items: center;
+
+  .theme-toggle-btn {
+    width: 34px;
+    height: 34px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border-default);
+    background-color: var(--bg-surface-primary);
+    color: var(--fg-secondary);
+    cursor: pointer;
+    padding: 0;
+    transition:
+      background-color 150ms ease,
+      border-color 150ms ease,
+      color 150ms ease;
+
+    &:hover {
+      background-color: var(--bg-surface-secondary);
+      border-color: var(--border-hover);
+      color: var(--fg-action);
+    }
+
+    .icon path {
+      fill: currentcolor;
+    }
+  }
+}

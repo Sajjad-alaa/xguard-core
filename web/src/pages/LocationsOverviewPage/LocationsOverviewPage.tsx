@@ -79,9 +79,15 @@ export const LocationsOverviewPage = () => {
 
   return (
     <Page title={m.cmp_nav_item_overview()} id="locations-overview-page">
-      <SizedBox height={ThemeSpacing.Xl3} />
+      <SizedBox height={ThemeSpacing.Xl2} />
       <div className="top">
-        <p>{m.locations_overview_dashboard()}</p>
+        <div className="fleet-heading">
+          <p>{m.locations_overview_dashboard()}</p>
+          <span className="live-telemetry-pill">
+            <span className="telemetry-dot" aria-hidden="true" />
+            <span>Live telemetry</span>
+          </span>
+        </div>
         <div className="right">
           <OverviewPeriodSelect
             onChange={(value) => {
@@ -98,10 +104,12 @@ export const LocationsOverviewPage = () => {
       </div>
       <SizedBox height={ThemeSpacing.Xl} />
       <div className="fleet-kpi-strip" data-testid="fleet-kpi-strip">
-        <div className="kpi-card">
+        <div className="kpi-card kpi-accent-teal">
           <div className="kpi-label-row">
             <span className="kpi-label">{m.locations_overview_kpi_locations()}</span>
-            <Icon icon="location" size={16} />
+            <span className="kpi-icon-badge kpi-tone-teal">
+              <Icon icon="location" size={16} />
+            </span>
           </div>
           <div className="kpi-value">{fleet.totalLocations}</div>
           <div className="kpi-meta">
@@ -113,10 +121,12 @@ export const LocationsOverviewPage = () => {
           </div>
         </div>
 
-        <div className="kpi-card">
+        <div className="kpi-card kpi-accent-emerald">
           <div className="kpi-label-row">
             <span className="kpi-label">{m.locations_overview_kpi_gateways()}</span>
-            <Icon icon="servers" size={16} />
+            <span className="kpi-icon-badge kpi-tone-emerald">
+              <Icon icon="servers" size={16} />
+            </span>
           </div>
           <div className="kpi-value">
             {fleet.onlineGateways}
@@ -136,12 +146,14 @@ export const LocationsOverviewPage = () => {
           </div>
         </div>
 
-        <div className="kpi-card">
+        <div className="kpi-card kpi-accent-indigo">
           <div className="kpi-label-row">
             <span className="kpi-label">
               {m.locations_overview_kpi_active_sessions()}
             </span>
-            <Icon icon="connected-devices" size={16} />
+            <span className="kpi-icon-badge kpi-tone-indigo">
+              <Icon icon="connected-devices" size={16} />
+            </span>
           </div>
           <div className="kpi-value">{activeDevices}</div>
           <div className="kpi-meta">
@@ -154,10 +166,12 @@ export const LocationsOverviewPage = () => {
           </div>
         </div>
 
-        <div className="kpi-card">
+        <div className="kpi-card kpi-accent-amber">
           <div className="kpi-label-row">
             <span className="kpi-label">{m.locations_overview_kpi_zero_trust()}</span>
-            <Icon icon="activity" size={16} />
+            <span className="kpi-icon-badge kpi-tone-amber">
+              <Icon icon="protection" size={16} />
+            </span>
           </div>
           <div className="kpi-value">{fleet.aclCount + fleet.postureCount}</div>
           <div className="kpi-meta">
