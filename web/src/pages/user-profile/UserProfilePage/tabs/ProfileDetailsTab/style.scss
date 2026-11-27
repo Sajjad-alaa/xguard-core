@@ -1,17 +1,24 @@
 #profile-details {
   box-sizing: border-box;
-  padding: var(--spacing-3xl) var(--spacing-xl);
+  padding: var(--spacing-xl) var(--spacing-xl) var(--spacing-3xl);
   align-items: start;
 
   & > .left {
-    grid-column: 1 / 7;
+    grid-column: 1 / 8;
     display: flex;
     flex-flow: column;
     flex: none;
-    row-gap: var(--spacing-4xl);
+    row-gap: var(--spacing-2xl);
   }
 
   #profile-auth-card {
-    grid-column: 7 / 11;
+    grid-column: 8 / 13;
+  }
+
+  @media (width <= 1100px) {
+    & > .left,
+    #profile-auth-card {
+      grid-column: 1 / -1;
+    }
   }
 }

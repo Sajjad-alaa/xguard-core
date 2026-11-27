@@ -52,7 +52,6 @@ export const PageTopBar = ({ title, navOpen }: Props) => {
           </span>
         )}
         <p className="page-title">{title}</p>
-        {isAdmin && <span className="enterprise-tag">Enterprise</span>}
       </div>
       <div className="right">
         {isAdmin && (
@@ -64,9 +63,7 @@ export const PageTopBar = ({ title, navOpen }: Props) => {
             onClick={() => setCommandPaletteOpen(true)}
           >
             <Icon icon="search" size={16} />
-            <span className="command-placeholder">
-              Search policies, locations, logs...
-            </span>
+            <span className="command-placeholder">Quick search...</span>
             <kbd>⌘K</kbd>
           </button>
         )}

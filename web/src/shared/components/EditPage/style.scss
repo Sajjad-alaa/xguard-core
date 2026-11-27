@@ -1,26 +1,28 @@
 .edit-page .page-content {
   & > .layout-grid {
-    padding: var(--spacing-3xl) var(--spacing-xl);
+    padding: var(--spacing-xl) var(--spacing-xl) var(--spacing-3xl);
 
     & > .main-content {
-      grid-column: 1 / 7;
+      grid-column: 1 / 13;
       grid-row: 1;
-      max-width: var(--edit-page-max-width, none);
+      max-width: var(--edit-page-max-width, 1160px);
       width: 100%;
 
-      @media (width <= 1100px) {
-        grid-column: 1 / -1;
-      }
-
       & > .edit-header {
-        padding-bottom: var(--spacing-2xl);
+        margin-bottom: var(--spacing-xl);
       }
 
       & > .card {
-        border: var(--border-1) solid var(--border-disabled);
-        border-radius: var(--radius-lg);
+        border: 1px solid var(--border-default);
+        border-radius: var(--radius-xl);
+        background-color: var(--bg-surface-primary);
+        box-shadow: var(--shadow-sm);
         box-sizing: border-box;
-        padding: var(--spacing-xl);
+        padding: var(--spacing-2xl);
+
+        @media (width <= 760px) {
+          padding: var(--spacing-lg);
+        }
       }
     }
   }

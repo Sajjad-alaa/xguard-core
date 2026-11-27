@@ -295,11 +295,37 @@ select:focus-visible {
   background-color: var(--bg-surface-primary);
   border-color: var(--border-default);
 
+  &:hover:not(.disabled) {
+    border-color: var(--border-hover);
+  }
+
   &:not(.disabled, .error):is(:focus-within, .focus) {
     border-color: var(--border-action);
     box-shadow: 0 0 0 3px rgb(13 148 136 / 18%);
     outline-width: 0;
   }
+}
+
+:root[data-theme='dark'] .field-box {
+  background-color: #070b16;
+  border-color: rgb(148 163 184 / 30%);
+
+  &:hover:not(.disabled) {
+    border-color: rgb(148 163 184 / 48%);
+  }
+
+  input,
+  textarea {
+    color: var(--fg-primary);
+
+    &::placeholder {
+      color: var(--fg-muted);
+    }
+  }
+}
+
+.divider {
+  --divider-color: var(--border-subtle);
 }
 
 /* Card & elevated surfaces */
