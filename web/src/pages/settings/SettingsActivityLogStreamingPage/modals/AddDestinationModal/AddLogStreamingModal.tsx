@@ -25,6 +25,7 @@ import { ModalControls } from '../../../../../shared/xguard-ui/components/ModalC
 import { SectionSelect } from '../../../../../shared/xguard-ui/components/SectionSelect/SectionSelect';
 import { SizedBox } from '../../../../../shared/xguard-ui/components/SizedBox/SizedBox';
 import { ThemeSpacing } from '../../../../../shared/xguard-ui/types';
+import { logStreamingPresetSubject } from './logStreamingPreset';
 
 const modalNameValue = ModalName.AddLogStreaming;
 
@@ -79,11 +80,17 @@ export const AddLogStreamingModal = () => {
 
   useEffect(() => {
     const openSub = subscribeOpenModal(modalNameValue, () => {
+      setModalState(defaultState);
+      setOpen(true);
+    });
+    const presetSub = logStreamingPresetSubject.subscribe((destination) => {
+      setModalState({ step: 'form', destination });
       setOpen(true);
     });
     const closeSub = subscribeCloseModal(modalNameValue, () => setOpen(false));
     return () => {
       openSub.unsubscribe();
+      presetSub.unsubscribe();
       closeSub.unsubscribe();
     };
   }, []);

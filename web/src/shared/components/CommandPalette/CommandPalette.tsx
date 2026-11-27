@@ -2,6 +2,7 @@ import './style.scss';
 import { useNavigate } from '@tanstack/react-router';
 import clsx from 'clsx';
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { useTheme } from '../../hooks/theme/useTheme';
 import {
   setCommandPaletteOpen,
@@ -96,7 +97,7 @@ export const CommandPalette = () => {
         label: isNavCollapsed ? 'Expand Navigation Sidebar' : 'Collapse Sidebar to Rail',
         category: 'Workspace',
         keywords: 'sidebar navigation rail collapse expand',
-        icon: isNavCollapsed ? 'navigation-uncollapse' : 'navigation-collapse',
+        icon: 'menu',
         perform: closeAnd(() => {
           toggleNavigationCollapsed();
         }),
@@ -150,7 +151,9 @@ export const CommandPalette = () => {
 
   if (!isOpen) return null;
 
-  return (
+  const portalTarget = document.getElementById('modals-root') ?? document.body;
+
+  return createPortal(
     <div
       className="command-palette-backdrop"
       data-testid="command-palette-backdrop"
@@ -243,6 +246,7 @@ export const CommandPalette = () => {
           </span>
         </div>
       </div>
-    </div>
+    </div>,
+    portalTarget,
   );
 };

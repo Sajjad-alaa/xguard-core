@@ -2,9 +2,9 @@
 .command-palette-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 60;
-  background-color: rgb(2 6 23 / 64%);
-  backdrop-filter: blur(6px);
+  z-index: 80;
+  background-color: rgb(2 6 23 / 68%);
+  backdrop-filter: blur(8px);
   display: flex;
   align-items: flex-start;
   justify-content: center;

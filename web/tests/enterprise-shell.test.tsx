@@ -135,15 +135,15 @@ describe('Enterprise UI shell & theme sync', () => {
     expect(screen.getByText('v2.2.0')).toBeInTheDocument();
 
     const toggle = screen.getByTestId('nav-collapse-toggle');
+    expect(toggle.querySelector('svg')).not.toBeNull();
     expect(toggle).toHaveAttribute('aria-label', 'Collapse sidebar');
     fireEvent.click(toggle);
 
     expect(useApp.getState().navigationCollapsed).toBe(true);
     expect(localStorage.getItem(NAV_COLLAPSED_STORAGE_KEY)).toBe('1');
-    expect(screen.getByTestId('nav-collapse-toggle')).toHaveAttribute(
-      'aria-label',
-      'Expand sidebar',
-    );
+    const expandedToggle = screen.getByTestId('nav-collapse-toggle');
+    expect(expandedToggle).toHaveAttribute('aria-label', 'Expand sidebar');
+    expect(expandedToggle.querySelector('svg')).not.toBeNull();
     expect(screen.queryByText('Enterprise')).not.toBeInTheDocument();
 
     useAuth.setState({ isAdmin: false });
