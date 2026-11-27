@@ -1,12 +1,11 @@
 import { useMemo, useState } from 'react';
 import { m } from '../../paraglide/messages';
+import { EnterpriseHeroHeader } from '../../shared/components/EnterpriseHeroHeader/EnterpriseHeroHeader';
 import { Page } from '../../shared/components/Page/Page';
 import './style.scss';
 import { TablePageLayout } from '../../shared/layout/TablePageLayout/TablePageLayout';
-import { SizedBox } from '../../shared/xguard-ui/components/SizedBox/SizedBox';
 import { Tabs } from '../../shared/xguard-ui/components/Tabs/Tabs';
 import type { TabsItem } from '../../shared/xguard-ui/components/Tabs/types';
-import { ThemeSpacing } from '../../shared/xguard-ui/types';
 import { GatewaysTab } from './tabs/GatewaysTab';
 import { LocationsTab } from './tabs/LocationsTab';
 
@@ -45,9 +44,17 @@ export const LocationsPage = () => {
 
   return (
     <Page title={m.cmp_nav_item_locations()} id="locations-page">
-      <SizedBox height={ThemeSpacing.Md} />
+      <EnterpriseHeroHeader
+        icon="location-tracking"
+        title={m.cmp_nav_item_locations()}
+        subtitle="Manage multi-region WireGuard locations, gateway nodes, split-tunnel routes, and baseline posture enforcement."
+        badgeProps={{
+          text: 'Network Topology',
+          variant: 'additional',
+          size: 'compact',
+        }}
+      />
       <Tabs items={tabs} />
-      <SizedBox height={ThemeSpacing.Xl2} />
       <TablePageLayout>
         {activeTab === LocationsPageTab.Locations && <LocationsTab />}
         {activeTab === LocationsPageTab.Gateways && <GatewaysTab />}

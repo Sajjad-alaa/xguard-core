@@ -1,11 +1,10 @@
 import { useMemo, useState } from 'react';
 import './style.scss';
 import { m } from '../../paraglide/messages';
+import { EnterpriseHeroHeader } from '../../shared/components/EnterpriseHeroHeader/EnterpriseHeroHeader';
 import { Page } from '../../shared/components/Page/Page';
-import { SizedBox } from '../../shared/xguard-ui/components/SizedBox/SizedBox';
 import { Tabs } from '../../shared/xguard-ui/components/Tabs/Tabs';
 import type { TabsItem } from '../../shared/xguard-ui/components/Tabs/types';
-import { ThemeSpacing } from '../../shared/xguard-ui/types';
 import { GeneralTab } from './tabs/GeneralTab';
 import { MessageTemplatesTab } from './tabs/MessageTemplatesTab';
 
@@ -43,7 +42,16 @@ export const EnrollmentPage = () => {
 
   return (
     <Page id="enrollment-page" title={m.settings_enrollment_page_title()}>
-      <SizedBox height={ThemeSpacing.Md} />
+      <EnterpriseHeroHeader
+        icon="key"
+        title={m.settings_enrollment_page_title()}
+        subtitle="Control device onboarding tokens, self-enrollment workflows, and custom invitation message templates."
+        badgeProps={{
+          text: 'Onboarding Policy',
+          variant: 'additional',
+          size: 'compact',
+        }}
+      />
       <Tabs items={tabs} />
       {activeTab === EnrollmentPageTab.General && <GeneralTab />}
       {activeTab === EnrollmentPageTab.MessageTemplates && <MessageTemplatesTab />}

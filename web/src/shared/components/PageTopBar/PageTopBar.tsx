@@ -63,7 +63,7 @@ export const PageTopBar = ({ title, navOpen }: Props) => {
             onClick={() => setCommandPaletteOpen(true)}
           >
             <Icon icon="search" size={16} />
-            <span className="command-placeholder">Quick search...</span>
+            <span className="command-placeholder">Quick search</span>
             <kbd>⌘K</kbd>
           </button>
         )}

@@ -1,5 +1,6 @@
 import { useSuspenseQuery } from '@tanstack/react-query';
 import { m } from '../../paraglide/messages';
+import { EnterpriseHeroHeader } from '../../shared/components/EnterpriseHeroHeader/EnterpriseHeroHeader';
 import { Page } from '../../shared/components/Page/Page';
 import { TablePageLayout } from '../../shared/layout/TablePageLayout/TablePageLayout';
 import {
@@ -8,8 +9,6 @@ import {
   getLocationsQueryOptions,
   getUsersOverviewQueryOptions,
 } from '../../shared/query';
-import { SizedBox } from '../../shared/xguard-ui/components/SizedBox/SizedBox';
-import { ThemeSpacing } from '../../shared/xguard-ui/types';
 import { GroupsTable } from './components/GroupsTable/GroupsTable';
 import { CEGroupModal } from './modals/CEGroupModal/CEGroupModal';
 
@@ -26,8 +25,37 @@ export const GroupsPage = () => {
   return (
     <>
       <Page id="groups-page" title={m.groups_title()}>
-        <SizedBox height={ThemeSpacing.Xl3} />
         <TablePageLayout>
+          <EnterpriseHeroHeader
+            icon="groups"
+            title={m.groups_title()}
+            subtitle="Organize directory identities into policy groups for scoped gateway access, client traffic steering, and firewall rules."
+            badgeProps={{
+              text: `${groups.length} Group${groups.length === 1 ? '' : 's'}`,
+              variant: 'additional',
+              size: 'compact',
+            }}
+            metrics={[
+              {
+                label: 'Directory Groups',
+                value: groups.length,
+                meta: 'Local & LDAP-synchronized groups',
+                tone: 'teal',
+              },
+              {
+                label: 'Identity Members',
+                value: users.length,
+                meta: 'Provisioned user accounts',
+                tone: 'indigo',
+              },
+              {
+                label: 'Target Locations',
+                value: locations.length,
+                meta: 'Available VPN access zones',
+                tone: 'emerald',
+              },
+            ]}
+          />
           <GroupsTable
             groups={groups}
             groupClientTrafficPolicies={groupClientTrafficPolicies}

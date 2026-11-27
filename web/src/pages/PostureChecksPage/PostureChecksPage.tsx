@@ -65,13 +65,15 @@ export const PostureChecksPage = () => {
   return (
     <>
       <Page id="posture-checks-page" title={m.posture_checks_page_title()}>
-        <SizedBox height={ThemeSpacing.Xl2} />
+        <SizedBox height={ThemeSpacing.Xl} />
         <TablePageLayout>
           <div className="posture-kpi-strip" data-testid="posture-kpi-strip">
-            <div className="kpi-card">
+            <div className="kpi-card kpi-accent-teal">
               <div className="kpi-label-row">
                 <span className="kpi-label">{m.posture_checks_kpi_total_policies()}</span>
-                <Icon icon="connected-devices" size={16} />
+                <span className="kpi-icon-badge kpi-tone-teal" aria-hidden="true">
+                  <Icon icon="connected-devices" size={16} />
+                </span>
               </div>
               <div className="kpi-value">{kpis.total}</div>
               <div className="kpi-meta">
@@ -84,12 +86,14 @@ export const PostureChecksPage = () => {
               </div>
             </div>
 
-            <div className="kpi-card">
+            <div className="kpi-card kpi-accent-indigo">
               <div className="kpi-label-row">
                 <span className="kpi-label">
                   {m.posture_checks_kpi_assigned_locations()}
                 </span>
-                <Icon icon="location" size={16} />
+                <span className="kpi-icon-badge kpi-tone-indigo" aria-hidden="true">
+                  <Icon icon="location" size={16} />
+                </span>
               </div>
               <div className="kpi-value">{kpis.assignedLocations}</div>
               <div className="kpi-meta">
@@ -101,12 +105,14 @@ export const PostureChecksPage = () => {
               </div>
             </div>
 
-            <div className="kpi-card">
+            <div className="kpi-card kpi-accent-emerald">
               <div className="kpi-label-row">
                 <span className="kpi-label">
                   {m.posture_checks_kpi_continuous_enforcement()}
                 </span>
-                <Icon icon="protection" size={16} />
+                <span className="kpi-icon-badge kpi-tone-emerald" aria-hidden="true">
+                  <Icon icon="protection" size={16} />
+                </span>
               </div>
               <div className="kpi-value">{kpis.strictCount}</div>
               <div className="kpi-meta">
@@ -119,10 +125,12 @@ export const PostureChecksPage = () => {
               </div>
             </div>
 
-            <div className="kpi-card">
+            <div className="kpi-card kpi-accent-amber">
               <div className="kpi-label-row">
                 <span className="kpi-label">{m.posture_checks_kpi_geoip_status()}</span>
-                <Icon icon="globe" size={16} />
+                <span className="kpi-icon-badge kpi-tone-amber" aria-hidden="true">
+                  <Icon icon="globe" size={16} />
+                </span>
               </div>
               <div className="kpi-badges">
                 <Badge
@@ -161,11 +169,14 @@ export const PostureChecksPage = () => {
             </div>
           </div>
 
-          <SizedBox height={ThemeSpacing.Xl} />
-          <p className="posture-checks-description">
-            {m.posture_checks_page_description()}
-          </p>
-          <SizedBox height={ThemeSpacing.Xl} />
+          <div className="posture-checks-banner">
+            <span className="banner-icon" aria-hidden="true">
+              <Icon icon="protection" size={18} />
+            </span>
+            <p className="posture-checks-description">
+              {m.posture_checks_page_description()}
+            </p>
+          </div>
           <PostureChecksTable
             postures={postures}
             locationNames={locationNames}

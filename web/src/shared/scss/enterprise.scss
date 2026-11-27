@@ -238,7 +238,7 @@ select:focus-visible {
 }
 
 /* Modern button hierarchy with WCAG AA+ dark/light contrast */
-.btn {
+:is(#root, #modals-root) .btn {
   border-radius: var(--radius-md);
   font-weight: 500;
 
@@ -291,7 +291,7 @@ select:focus-visible {
 }
 
 /* Input boxes */
-.field-box {
+:is(#root, #modals-root) .field-box {
   background-color: var(--bg-surface-primary);
   border-color: var(--border-default);
 
@@ -306,7 +306,7 @@ select:focus-visible {
   }
 }
 
-:root[data-theme='dark'] .field-box {
+:root[data-theme='dark'] :is(#root, #modals-root) .field-box {
   background-color: #070b16;
   border-color: rgb(148 163 184 / 30%);
 
@@ -328,20 +328,25 @@ select:focus-visible {
   --divider-color: var(--border-subtle);
 }
 
-/* Card & elevated surfaces */
-.settings-card,
-.edit-page .page-content > .layout-grid > .main-content > .card,
-.location-overview-card,
-.fleet-kpi-strip .kpi-card,
-.device-limits-card,
-.card {
+/* Hero headers positioned directly inside Page before Tabs */
+#root .page > .page-content > .enterprise-hero-header {
+  margin: var(--spacing-xl) var(--spacing-xl) var(--spacing-md);
+}
+
+/* Card & elevated surfaces (#root scope ensures priority over lazy route chunks) */
+#root .settings-card,
+#root .edit-page .page-content > .layout-grid > .main-content > .card,
+#root .location-overview-card,
+#root .fleet-kpi-strip .kpi-card,
+#root .device-limits-card,
+#root .card {
   background-color: var(--bg-surface-primary);
   border-color: var(--border-default);
   border-radius: var(--radius-xl);
   box-shadow: var(--shadow-sm);
 }
 
-.action-card {
+#root .action-card {
   background-color: var(--bg-surface-primary);
   border: 1px solid var(--border-default);
   border-radius: var(--radius-xl);
@@ -349,7 +354,7 @@ select:focus-visible {
 }
 
 /* Interactive SectionSelect Enterprise Modules */
-.section-select {
+#root .section-select {
   border: 1px solid var(--border-default);
   border-radius: var(--radius-xl);
   background-color: var(--bg-surface-primary);
@@ -378,8 +383,8 @@ select:focus-visible {
   }
 }
 
-/* Segmented Pill Control Tabs */
-.tabs {
+/* Segmented Pill Control Tabs (#root specificity defeats lazy Tabs/style.scss) */
+#root .tabs {
   box-sizing: border-box;
 
   & > .track {
@@ -391,7 +396,7 @@ select:focus-visible {
     border-radius: var(--radius-lg);
     background-color: var(--bg-surface-secondary);
     border: 1px solid var(--border-default);
-    box-shadow: inset 0 1px 2px rgb(0 0 0 / 8%);
+    box-shadow: inset 0 1px 2px rgb(0 0 0 / 10%);
 
     & > .line,
     & > div:not(.tab) {
@@ -436,15 +441,25 @@ select:focus-visible {
   }
 }
 
-.page > .page-content > .tabs {
+#root .page > .page-content > .tabs {
   padding: 0 var(--spacing-xl);
 }
 
+/* Remove vertical chasm from EmptyStateFlexible viewport inline min-height */
+#root .flexible-empty-state {
+  /* stylelint-disable-next-line declaration-no-important */
+  min-height: 0 !important;
+  height: auto;
+  justify-content: flex-start;
+  padding: 0;
+  width: 100%;
+}
+
 /* Framed Enterprise Empty State Spotlight */
-.empty-state {
+#root .empty-state {
   width: 100%;
   box-sizing: border-box;
-  padding: 48px 32px;
+  padding: 40px 28px;
   border-radius: var(--radius-xl);
   border: 1px solid var(--border-default);
   background:
@@ -478,7 +493,7 @@ select:focus-visible {
 }
 
 /* Modern data tables */
-.table {
+#root .table {
   .table-header {
     height: 44px;
     background-color: transparent;
@@ -539,7 +554,7 @@ select:focus-visible {
 }
 
 /* Badges */
-.badge {
+:is(#root, #modals-root) .badge {
   border-radius: 999px;
   letter-spacing: 0.01em;
 
@@ -550,7 +565,7 @@ select:focus-visible {
 }
 
 /* Menus — elevated above sticky topbar and tables */
-.menu {
+:is(#root, #modals-root) .menu {
   z-index: 40;
   background-color: var(--bg-surface-primary);
   border-color: var(--border-default);
