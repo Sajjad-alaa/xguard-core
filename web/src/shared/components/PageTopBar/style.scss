@@ -89,8 +89,9 @@
       align-items: center;
       gap: var(--spacing-sm);
       height: 36px;
-      min-width: 210px;
-      padding: 0 12px;
+      min-width: 224px;
+      flex: none;
+      padding: 0 10px 0 12px;
       border-radius: var(--radius-md);
       border: 1px solid var(--border-default);
       background-color: var(--bg-surface-secondary);

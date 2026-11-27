@@ -1,6 +1,7 @@
 import { Page } from '../../shared/components/Page/Page';
 import './style.scss';
 import { m } from '../../paraglide/messages';
+import { EnterpriseHeroHeader } from '../../shared/components/EnterpriseHeroHeader/EnterpriseHeroHeader';
 import { AddAuthKeyModal } from '../../shared/components/modals/AddAuthKeyModal/AddAuthKeyModal';
 import { AssignUserDeviceIPModal } from '../../shared/components/modals/AssignUserDeviceIPModal/AssignUserDeviceIPModal';
 import { ChangePasswordModal } from '../../shared/components/modals/ChangePasswordModal/ChangePasswordModal';
@@ -20,6 +21,16 @@ export const UsersOverviewPage = () => {
     <>
       <Page title={m.users_title()} id="users-overview-page">
         <TablePageLayout>
+          <EnterpriseHeroHeader
+            icon="users"
+            title={m.users_title()}
+            subtitle="Manage workforce identities, enrolled user devices, hardware FIDO2 posture compliance, and static IP allocations."
+            badgeProps={{
+              text: 'Identity Directory',
+              variant: 'additional',
+              size: 'compact',
+            }}
+          />
           <UsersTable />
         </TablePageLayout>
       </Page>

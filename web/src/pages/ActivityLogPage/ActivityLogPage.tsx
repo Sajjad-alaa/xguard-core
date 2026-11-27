@@ -8,12 +8,11 @@ import type {
 } from '../../shared/api/activity-log-types';
 import api from '../../shared/api/api';
 import type { ActivityLogEvent, ActivityLogSortKey } from '../../shared/api/types';
+import { EnterpriseHeroHeader } from '../../shared/components/EnterpriseHeroHeader/EnterpriseHeroHeader';
 import { Page } from '../../shared/components/Page/Page';
 import { TablePageLayout } from '../../shared/layout/TablePageLayout/TablePageLayout';
 import { getLocationsQueryOptions } from '../../shared/query';
 import type { DateRange } from '../../shared/xguard-ui/components/DateInput/types';
-import { SizedBox } from '../../shared/xguard-ui/components/SizedBox/SizedBox';
-import { ThemeSpacing } from '../../shared/xguard-ui/types';
 import { isPresent } from '../../shared/xguard-ui/utils/isPresent';
 import { ActivityLogTable } from './ActivityLogTable';
 import { LogDetailsDrawer } from './LogDetailsDrawer/LogDetailsDrawer';
@@ -99,8 +98,17 @@ export const ActivityLogPage = () => {
 
   return (
     <Page id="activity-log-page" title={m.cmp_nav_item_activity_log()}>
-      <SizedBox height={ThemeSpacing.Xl3} />
       <TablePageLayout>
+        <EnterpriseHeroHeader
+          icon="activity"
+          title={m.cmp_nav_item_activity_log()}
+          subtitle="Real-time immutable audit trail of VPN sessions, firewall decisions, hardware attestation, and device posture checks."
+          badgeProps={{
+            text: 'Audit Stream',
+            variant: 'success',
+            size: 'compact',
+          }}
+        />
         {isPresent(flatData) && isPresent(pagination) && (
           <ActivityLogTable
             data={flatData}
