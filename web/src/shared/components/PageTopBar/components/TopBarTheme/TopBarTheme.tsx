@@ -1,48 +1,25 @@
-import { useMemo } from 'react';
 import { useTheme } from '../../../../hooks/theme/useTheme';
-import { IconKind } from '../../../../xguard-ui/components/Icon';
-import { IconButtonMenu } from '../../../../xguard-ui/components/IconButtonMenu/IconButtonMenu';
-import type { MenuItemsGroup } from '../../../../xguard-ui/components/Menu/types';
+import { Icon } from '../../../../xguard-ui/components/Icon';
+import './style.scss';
 
 export const TopBarTheme = () => {
   const { theme, changeTheme } = useTheme();
-
-  const currentIcon = useMemo(() => {
-    switch (theme) {
-      case 'dark':
-        return IconKind.DarkTheme;
-      case 'light':
-        return IconKind.LightTheme;
-    }
-  }, [theme]);
-
-  const menu = useMemo(
-    (): MenuItemsGroup[] => [
-      {
-        items: [
-          {
-            text: 'Light',
-            icon: 'light-theme',
-            onClick: () => {
-              changeTheme('light');
-            },
-          },
-          {
-            text: 'Dark',
-            icon: 'dark-theme',
-            onClick: () => {
-              changeTheme('dark');
-            },
-          },
-        ],
-      },
-    ],
-    [changeTheme],
-  );
+  const isDark = theme === 'dark';
+  const nextTheme = isDark ? 'light' : 'dark';
+  const label = isDark ? 'Switch to light theme' : 'Switch to dark theme';
 
   return (
     <div className="top-bar-theme">
-      <IconButtonMenu icon={currentIcon} menuItems={menu} />
+      <button
+        type="button"
+        className="theme-toggle-btn"
+        data-testid="topbar-theme-toggle"
+        aria-label={label}
+        title={label}
+        onClick={() => changeTheme(nextTheme)}
+      >
+        <Icon icon={isDark ? 'light-theme' : 'dark-theme'} size={18} />
+      </button>
     </div>
   );
 };
