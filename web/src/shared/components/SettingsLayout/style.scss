@@ -1,19 +1,50 @@
 .settings-layout {
   & > .layout-grid {
     box-sizing: border-box;
-    padding: var(--spacing-3xl) var(--spacing-xl);
+    padding: var(--spacing-xl) var(--spacing-xl) var(--spacing-3xl);
 
     & > .main {
-      grid-column: 1 / 7;
+      grid-column: 1 / -1;
       grid-row: 1;
+      width: 100%;
+      max-width: 1120px;
+      min-width: 0;
     }
 
-    & > .helpers {
-      grid-row: 1;
-      grid-column: 7 / 10;
-      justify-self: start;
-      width: 100%;
-      max-width: 373px;
+    &:has(> .helpers > .contextual-help) {
+      & > .main {
+        grid-column: 1 / 8;
+        max-width: none;
+      }
+
+      & > .helpers {
+        grid-row: 1;
+        grid-column: 8 / 13;
+        justify-self: start;
+        width: 100%;
+        max-width: 380px;
+      }
+    }
+
+    & > .helpers:empty {
+      display: none;
+    }
+
+    @media (width <= 1100px) {
+      gap: var(--spacing-xl);
+
+      &:has(> .helpers > .contextual-help) > .main,
+      & > .main {
+        grid-column: 1 / -1;
+        grid-row: 1;
+        max-width: none;
+      }
+
+      &:has(> .helpers > .contextual-help) > .helpers {
+        grid-column: 1 / -1;
+        grid-row: 2;
+        max-width: none;
+      }
     }
   }
 }

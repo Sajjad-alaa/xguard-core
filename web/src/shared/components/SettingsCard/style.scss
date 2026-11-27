@@ -1,8 +1,10 @@
 .settings-card {
-  border-radius: var(--radius-lg);
-  border: var(--border-1) solid var(--border-disabled);
-  padding: var(--spacing-xl);
+  border-radius: var(--radius-xl);
+  border: 1px solid var(--border-default);
+  background-color: var(--bg-surface-primary);
+  padding: var(--spacing-2xl);
   box-sizing: border-box;
+  box-shadow: var(--shadow-xs);
 
   .controls {
     padding-top: var(--spacing-2xl);

@@ -3,31 +3,47 @@
   display: inline-flex;
   align-items: center;
 
-  .theme-toggle-btn {
-    width: 34px;
-    height: 34px;
+  .theme-toggle-pill {
     display: inline-flex;
     align-items: center;
-    justify-content: center;
-    border-radius: var(--radius-md);
+    gap: 2px;
+    height: 36px;
+    padding: 3px;
+    border-radius: 999px;
     border: 1px solid var(--border-default);
-    background-color: var(--bg-surface-primary);
-    color: var(--fg-secondary);
+    background-color: var(--bg-surface-secondary);
     cursor: pointer;
-    padding: 0;
+    box-sizing: border-box;
     transition:
-      background-color 150ms ease,
       border-color 150ms ease,
-      color 150ms ease;
+      background-color 150ms ease;
 
     &:hover {
-      background-color: var(--bg-surface-secondary);
       border-color: var(--border-hover);
-      color: var(--fg-action);
     }
 
-    .icon path {
-      fill: currentcolor;
+    .theme-chip {
+      width: 28px;
+      height: 28px;
+      border-radius: 999px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--fg-muted);
+      transition:
+        background-color 150ms ease,
+        color 150ms ease,
+        box-shadow 150ms ease;
+
+      &.active {
+        background-color: var(--bg-surface-primary);
+        color: var(--fg-action);
+        box-shadow: var(--shadow-xs);
+      }
+
+      .icon path {
+        fill: currentcolor;
+      }
     }
   }
 }

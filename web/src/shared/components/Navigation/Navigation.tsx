@@ -1,11 +1,7 @@
 import { Link } from '@tanstack/react-router';
 import clsx from 'clsx';
 import { useState } from 'react';
-import {
-  setCommandPaletteOpen,
-  toggleNavigationCollapsed,
-  useApp,
-} from '../../hooks/useApp';
+import { toggleNavigationCollapsed, useApp } from '../../hooks/useApp';
 import { useAuth } from '../../hooks/useAuth';
 import { NavTutorialsButton } from '../../video-tutorials/components/widget/NavTutorialsButton/NavTutorialsButton';
 import { useVideoTutorialsSections } from '../../video-tutorials/resolved';
@@ -20,6 +16,45 @@ import {
   type NavItemConfig,
 } from './navConfig';
 import './style.scss';
+
+const SidebarRailIcon = ({ collapsed }: { collapsed: boolean }) => (
+  <svg
+    width="16"
+    height="16"
+    viewBox="0 0 16 16"
+    fill="none"
+    aria-hidden="true"
+    className="nav-rail-svg"
+  >
+    <rect
+      x="1.75"
+      y="2.25"
+      width="12.5"
+      height="11.5"
+      rx="2.25"
+      stroke="currentColor"
+      strokeWidth="1.4"
+    />
+    <path d="M5.75 2.5V13.5" stroke="currentColor" strokeWidth="1.4" />
+    {collapsed ? (
+      <path
+        d="M8.75 6L10.75 8L8.75 10"
+        stroke="currentColor"
+        strokeWidth="1.4"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    ) : (
+      <path
+        d="M10.75 6L8.75 8L10.75 10"
+        stroke="currentColor"
+        strokeWidth="1.4"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    )}
+  </svg>
+);
 
 export const Navigation = () => {
   const isAdmin = useAuth((s) => s.isAdmin);
@@ -64,10 +99,7 @@ export const Navigation = () => {
               title={isCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
               onClick={toggleNavigationCollapsed}
             >
-              <Icon
-                icon={isCollapsed ? 'navigation-uncollapse' : 'navigation-collapse'}
-                size={18}
-              />
+              <SidebarRailIcon collapsed={isCollapsed} />
             </button>
             <button
               type="button"
@@ -83,24 +115,6 @@ export const Navigation = () => {
               <Icon icon="close" size={18} />
             </button>
           </div>
-        </div>
-
-        <div className="nav-command-wrap">
-          <button
-            type="button"
-            className="nav-command-btn"
-            aria-label="Open quick command palette"
-            title={isCollapsed ? 'Quick jump (Ctrl+K)' : undefined}
-            onClick={() => setCommandPaletteOpen(true)}
-          >
-            <Icon icon="search" size={16} />
-            {!isCollapsed && (
-              <>
-                <span className="nav-command-label">Quick jump...</span>
-                <kbd className="nav-command-kbd">⌘K</kbd>
-              </>
-            )}
-          </button>
         </div>
 
         <nav className="groups">
@@ -124,7 +138,10 @@ export const Navigation = () => {
             <span className="status-dot" aria-hidden="true" />
             {!isCollapsed && (
               <>
-                <span className="status-label">Control Plane</span>
+                <div className="status-copy">
+                  <span className="status-label">Control Plane</span>
+                  <span className="status-sublabel">Zero-Trust Active</span>
+                </div>
                 {semverVersion && <span className="version-badge">v{semverVersion}</span>}
               </>
             )}
@@ -167,8 +184,8 @@ const NavGroup = ({
           setIsOpen((s) => !s);
         }}
       >
-        <Icon icon="arrow-small" rotationDirection={isOpen ? 'down' : 'right'} />
         <p>{group.label}</p>
+        <Icon icon="arrow-small" rotationDirection={isOpen ? 'down' : 'right'} />
       </button>
       <Fold open={isOpen}>
         <div className="items">
