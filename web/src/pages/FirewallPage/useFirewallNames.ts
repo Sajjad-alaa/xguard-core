@@ -1,6 +1,7 @@
 import { useSuspenseQuery } from '@tanstack/react-query';
 import { useMemo } from 'react';
 import {
+  getDevicePosturesQueryOptions,
   getGroupsInfoQueryOptions,
   getLocationsQueryOptions,
   getNetworkDevicesQueryOptions,
@@ -15,6 +16,7 @@ export type FirewallNames = {
   users: NamedItem[];
   groups: NamedItem[];
   devices: NamedItem[];
+  postures?: NamedItem[];
 };
 
 export const useFirewallNames = (): FirewallNames => {
@@ -22,6 +24,7 @@ export const useFirewallNames = (): FirewallNames => {
   const { data: users } = useSuspenseQuery(getUsersQueryOptions);
   const { data: groups } = useSuspenseQuery(getGroupsInfoQueryOptions);
   const { data: devices } = useSuspenseQuery(getNetworkDevicesQueryOptions);
+  const { data: postures } = useSuspenseQuery(getDevicePosturesQueryOptions);
 
   return useMemo(
     () => ({
@@ -32,7 +35,10 @@ export const useFirewallNames = (): FirewallNames => {
       })),
       groups: groups.map((g) => ({ id: g.id, label: g.name })),
       devices: devices.map((d) => ({ id: d.id, label: d.name })),
+      postures: [...postures]
+        .sort((a, b) => a.name.localeCompare(b.name))
+        .map((p) => ({ id: p.id, label: p.name })),
     }),
-    [locations, users, groups, devices],
+    [locations, users, groups, devices, postures],
   );
 };

@@ -1,7 +1,7 @@
 //! Compiles the rules for one location into the policy its gateways enforce.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     net::IpAddr,
     ops::RangeInclusive,
 };
@@ -200,20 +200,75 @@ pub(crate) async fn rule_source_devices(
     .await
 }
 
-/// VPN addresses at `location_id` of the devices each rule selects.
-async fn rule_sources(
+/// VPN addresses at `location_id` of each active device selected by each rule.
+async fn rule_source_device_map(
     conn: &mut PgConnection,
     location_id: Id,
     rule_ids: &[Id],
-) -> Result<HashMap<Id, Vec<AddressRange>>, sqlx::Error> {
-    let mut sources: HashMap<Id, Vec<AddressRange>> = HashMap::new();
-    for (rule_id, _, addresses) in rule_source_devices(conn, location_id, rule_ids, None).await? {
+) -> Result<HashMap<Id, Vec<(Id, Vec<IpNetwork>)>>, sqlx::Error> {
+    let mut sources: HashMap<Id, Vec<(Id, Vec<IpNetwork>)>> = HashMap::new();
+    for (rule_id, device_id, addresses) in
+        rule_source_devices(conn, location_id, rule_ids, None).await?
+    {
         sources
             .entry(rule_id)
             .or_default()
-            .extend(host_ranges(&addresses));
+            .push((device_id, addresses));
     }
     Ok(sources)
+}
+
+/// Active devices at `location_id` (network devices plus active users' devices) with their VPN IPs.
+async fn location_active_devices(
+    conn: &mut PgConnection,
+    location_id: Id,
+) -> Result<Vec<(Id, Vec<IpNetwork>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT d.id, wnd.wireguard_ips \
+         FROM wireguard_network_device wnd \
+         JOIN device d ON d.id = wnd.device_id \
+         JOIN \"user\" u ON u.id = d.user_id \
+         WHERE wnd.wireguard_network_id = $1 \
+         AND (d.device_type = 'network' OR u.is_active)",
+    )
+    .bind(location_id)
+    .fetch_all(&mut *conn)
+    .await
+}
+
+/// For each requested `posture_id`, the set of device IDs currently recorded as compliant.
+async fn compliant_devices_by_posture(
+    conn: &mut PgConnection,
+    posture_ids: &[Id],
+) -> Result<HashMap<Id, HashSet<Id>>, sqlx::Error> {
+    if posture_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows: Vec<(Id, Id)> = sqlx::query_as(
+        "SELECT posture_id, device_id \
+         FROM device_posture_policy_status \
+         WHERE posture_id = ANY($1) AND compliant = TRUE",
+    )
+    .bind(posture_ids)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut map: HashMap<Id, HashSet<Id>> = HashMap::new();
+    for (posture_id, device_id) in rows {
+        map.entry(posture_id).or_default().insert(device_id);
+    }
+    Ok(map)
+}
+
+fn device_complies(
+    device_id: Id,
+    required_postures: &[Id],
+    compliant_by_posture: &HashMap<Id, HashSet<Id>>,
+) -> bool {
+    required_postures.iter().all(|posture_id| {
+        compliant_by_posture
+            .get(posture_id)
+            .is_some_and(|devices| devices.contains(&device_id))
+    })
 }
 
 /// SNAT bindings at `location_id`: each active user's device addresses and their public IP.
@@ -267,17 +322,67 @@ pub async fn compile(
     if default_action.is_some() {
         let stored =
             FirewallRule::active_for_location(conn, location.id, Utc::now().naive_utc()).await?;
-        let ids: Vec<Id> = stored.iter().map(|r| r.id).collect();
-        let mut sources = rule_sources(conn, location.id, &ids).await?;
+        let selective_ids: Vec<Id> = stored
+            .iter()
+            .filter(|r| !r.any_source)
+            .map(|r| r.id)
+            .collect();
+        let mut sources = if selective_ids.is_empty() {
+            HashMap::new()
+        } else {
+            rule_source_device_map(conn, location.id, &selective_ids).await?
+        };
+        let mut posture_ids: Vec<Id> = stored
+            .iter()
+            .flat_map(|r| r.postures.iter().copied())
+            .collect();
+        posture_ids.sort_unstable();
+        posture_ids.dedup();
+        let compliant_by_posture = compliant_devices_by_posture(conn, &posture_ids).await?;
+        let any_source_active = if stored
+            .iter()
+            .any(|r| r.any_source && !r.postures.is_empty())
+        {
+            location_active_devices(conn, location.id).await?
+        } else {
+            Vec::new()
+        };
 
         for rule in stored {
             let source = if rule.any_source {
-                None
+                if rule.postures.is_empty() {
+                    None
+                } else {
+                    let ranges: Vec<AddressRange> = any_source_active
+                        .iter()
+                        .filter(|(dev_id, _)| {
+                            device_complies(*dev_id, &rule.postures, &compliant_by_posture)
+                        })
+                        .flat_map(|(_, addrs)| host_ranges(addrs))
+                        .collect();
+                    if ranges.is_empty() {
+                        continue;
+                    }
+                    Some(sets.intern(ranges))
+                }
             } else {
                 match sources.remove(&rule.id) {
-                    Some(ranges) if !ranges.is_empty() => Some(sets.intern(ranges)),
+                    Some(devs) => {
+                        let mut ranges = Vec::new();
+                        for (dev_id, addrs) in devs {
+                            if rule.postures.is_empty()
+                                || device_complies(dev_id, &rule.postures, &compliant_by_posture)
+                            {
+                                ranges.extend(host_ranges(&addrs));
+                            }
+                        }
+                        if ranges.is_empty() {
+                            continue;
+                        }
+                        Some(sets.intern(ranges))
+                    }
                     // Nobody it selects has a device here: the rule cannot match.
-                    _ => continue,
+                    None => continue,
                 }
             };
             let (Some(destination), Some(ports)) = (rule_destination(&rule), rule_ports(&rule))

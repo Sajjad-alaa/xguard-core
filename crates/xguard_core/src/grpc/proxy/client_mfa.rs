@@ -941,7 +941,15 @@ impl ClientMfaServer {
 
         let context =
             BidiRequestContext::new(user.id, user.username.clone(), ip, device.name.clone());
-        let PostureCheck { result, facts } = check;
+        let PostureCheck {
+            result,
+            facts,
+            firewall_changed,
+        } = check;
+        if firewall_changed {
+            self.channels
+                .send_gateway_command(GatewayCommand::FirewallRulesChanged);
+        }
         match result {
             PostureResult::Pass => {
                 info!("Device {device} passed the posture check for location {location}");

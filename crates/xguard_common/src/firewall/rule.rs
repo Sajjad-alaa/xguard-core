@@ -11,6 +11,7 @@ use crate::db::Id;
 pub const MAX_DESTINATIONS: usize = 1000;
 pub const MAX_PORTS: usize = 256;
 pub const MAX_MEMBERS: usize = 10_000;
+pub const MAX_POSTURES_PER_RULE: usize = 32;
 
 const TCP: i16 = 6;
 const UDP: i16 = 17;
@@ -76,6 +77,9 @@ pub struct FirewallRuleInput {
     /// Destination ports, `443` or `8000-8080`; empty means any. Need TCP, UDP or SCTP.
     #[serde(default)]
     pub ports: Vec<String>,
+    /// Required posture policy IDs (all must pass for a device to match this Allow rule).
+    #[serde(default)]
+    pub postures: Vec<Id>,
     #[serde(default)]
     pub expires_at: Option<NaiveDateTime>,
 }
@@ -102,6 +106,7 @@ pub struct FirewallRule {
     pub destinations: Vec<String>,
     pub protocols: Vec<i16>,
     pub ports: Vec<String>,
+    pub postures: Vec<Id>,
     pub expires_at: Option<NaiveDateTime>,
     pub created_at: NaiveDateTime,
     pub updated_at: NaiveDateTime,
@@ -113,7 +118,7 @@ pub enum FirewallRuleError {
     Invalid(String),
     #[error("firewall rule not found")]
     NotFound,
-    #[error("a selected location, user, group or device does not exist")]
+    #[error("a selected location, user, group, device or posture policy does not exist")]
     UnknownReference,
     #[error(transparent)]
     Database(sqlx::Error),
@@ -228,6 +233,17 @@ impl FirewallRuleInput {
         self.users = sorted_unique(std::mem::take(&mut self.users));
         self.groups = sorted_unique(std::mem::take(&mut self.groups));
         self.devices = sorted_unique(std::mem::take(&mut self.devices));
+        if self.postures.len() > MAX_POSTURES_PER_RULE {
+            return Err(invalid(format!(
+                "At most {MAX_POSTURES_PER_RULE} posture policies per rule."
+            )));
+        }
+        self.postures = sorted_unique(std::mem::take(&mut self.postures));
+        if !self.postures.is_empty() && self.action != FirewallRuleAction::Allow {
+            return Err(invalid(
+                "Posture policies can only be attached to Allow rules.",
+            ));
+        }
         Ok(self)
     }
 }
@@ -255,6 +271,7 @@ struct RuleRow {
     users: Vec<Id>,
     groups: Vec<Id>,
     devices: Vec<Id>,
+    postures: Vec<Id>,
 }
 
 impl From<RuleRow> for FirewallRule {
@@ -278,6 +295,7 @@ impl From<RuleRow> for FirewallRule {
             destinations: row.destinations,
             protocols: row.protocols,
             ports: row.ports,
+            postures: row.postures,
             expires_at: row.expires_at,
             created_at: row.created_at,
             updated_at: row.updated_at,
@@ -295,7 +313,8 @@ macro_rules! select_rules {
     ARRAY(SELECT location_id FROM firewall_rule_location WHERE rule_id = r.id ORDER BY 1) locations, \
     ARRAY(SELECT user_id FROM firewall_rule_user WHERE rule_id = r.id ORDER BY 1) users, \
     ARRAY(SELECT group_id FROM firewall_rule_group WHERE rule_id = r.id ORDER BY 1) groups, \
-    ARRAY(SELECT device_id FROM firewall_rule_device WHERE rule_id = r.id ORDER BY 1) devices \
+    ARRAY(SELECT device_id FROM firewall_rule_device WHERE rule_id = r.id ORDER BY 1) devices, \
+    ARRAY(SELECT posture_id FROM firewall_rule_posture WHERE rule_id = r.id ORDER BY 1) postures \
     FROM firewall_rule r"
     };
 }
@@ -389,6 +408,7 @@ impl FirewallRule {
             "DELETE FROM firewall_rule_user WHERE rule_id = $1",
             "DELETE FROM firewall_rule_group WHERE rule_id = $1",
             "DELETE FROM firewall_rule_device WHERE rule_id = $1",
+            "DELETE FROM firewall_rule_posture WHERE rule_id = $1",
         ] {
             sqlx::query(statement)
                 .bind(id)
@@ -473,6 +493,11 @@ async fn insert_members(
             "INSERT INTO firewall_rule_device (rule_id, device_id) \
             SELECT $1, unnest($2::bigint[])",
             &input.devices,
+        ),
+        (
+            "INSERT INTO firewall_rule_posture (rule_id, posture_id) \
+            SELECT $1, unnest($2::bigint[])",
+            &input.postures,
         ),
     ];
     for (statement, members) in lists {

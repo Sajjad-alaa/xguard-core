@@ -340,6 +340,7 @@ Errors are returned as a JSON object with a `msg` field and, for some of them, a
             xguard_common::db::models::device_posture::OsType,
             xguard_common::db::models::device_posture::PostureAction,
             xguard_common::db::models::device_posture::PostureQuarantine,
+            xguard_common::db::models::device_posture::DevicePosturePolicyStatusView,
             device_posture::AssignLocations, device_posture::DevicePostureView,
             xguard_common::db::models::device_hardware_key::DeviceHardwareKeyView,
             xguard_common::db::models::device_hardware_key::HardwareKeyBacking,

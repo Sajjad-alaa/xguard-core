@@ -1,6 +1,7 @@
 import { createFileRoute, notFound } from '@tanstack/react-router';
 import { FirewallRulePage } from '../../../../../pages/FirewallPage/rule/FirewallRulePage';
 import {
+  getDevicePosturesQueryOptions,
   getFirewallRulesQueryOptions,
   getGroupsInfoQueryOptions,
   getLocationsQueryOptions,
@@ -14,6 +15,7 @@ export const Route = createFileRoute('/_authorized/_default/firewall/$ruleId/edi
     if (!Number.isSafeInteger(id) || id <= 0) throw notFound();
     await Promise.all([
       context.queryClient.fetchQuery(getFirewallRulesQueryOptions),
+      context.queryClient.fetchQuery(getDevicePosturesQueryOptions),
       context.queryClient.fetchQuery(getLocationsQueryOptions),
       context.queryClient.fetchQuery(getUsersQueryOptions),
       context.queryClient.fetchQuery(getGroupsInfoQueryOptions),

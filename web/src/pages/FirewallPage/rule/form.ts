@@ -39,6 +39,7 @@ export const formSchema = z
     destinations: z.string().nullable(),
     protocols: z.set(z.number()),
     ports: z.string().nullable(),
+    postures: z.array(z.number()),
   })
   .superRefine((v, ctx) => {
     const hasSource =
@@ -68,6 +69,13 @@ export const formSchema = z
         message: m.firewall_error_no_location(),
       });
     }
+    if (v.postures.length > 0 && v.action !== FirewallRuleAction.Allow) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['postures'],
+        message: m.firewall_error_postures_allow_only(),
+      });
+    }
   });
 
 export type FormFields = z.infer<typeof formSchema>;
@@ -90,6 +98,7 @@ export const emptyForm = (): FormFields => ({
   destinations: null,
   protocols: new Set(),
   ports: null,
+  postures: [],
 });
 
 export const ruleToForm = (rule: FirewallRule): FormFields => ({
@@ -110,6 +119,7 @@ export const ruleToForm = (rule: FirewallRule): FormFields => ({
   destinations: rule.destinations.join(', ') || null,
   protocols: new Set(rule.protocols),
   ports: rule.ports.join(', ') || null,
+  postures: rule.postures ?? [],
 });
 
 export const duplicateRuleToForm = (rule: FirewallRule): FormFields => ({
@@ -140,6 +150,7 @@ export const formToInput = (
   destinations: value.any_destination ? [] : splitList(value.destinations),
   protocols: [...value.protocols].sort((a, b) => a - b),
   ports: splitList(value.ports),
+  postures: value.action === FirewallRuleAction.Allow ? value.postures : [],
   expires_at: expiresAt,
 });
 

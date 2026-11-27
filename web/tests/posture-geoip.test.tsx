@@ -509,6 +509,53 @@ describe('DevicePostureModal Geo-IP facts and DrawerModal upgrades', () => {
     expect(screen.getByText('Geo-IP location policy')).toBeInTheDocument();
   });
 
+  it('renders per-policy compliance breakdown for location and firewall-rule posture policies', async () => {
+    const view: DevicePostureView = {
+      device_id: 99,
+      device_name: 'laptop-01',
+      snapshot: {
+        device_id: 99,
+        reported_at: '2026-11-26T22:00:00',
+        location_id: 1,
+        compliant: false,
+        failed_checks: ['edr_agents'],
+        facts: {
+          os_type: 'macos',
+        },
+      },
+      policy_statuses: [
+        {
+          posture_id: 1,
+          posture_name: 'Minimal Baseline',
+          compliant: true,
+          failed_checks: [],
+          evaluated_at: '2026-11-26T22:00:00Z',
+        },
+        {
+          posture_id: 2,
+          posture_name: 'Critical DB EDR',
+          compliant: false,
+          failed_checks: ['edr_agents'],
+          evaluated_at: '2026-11-26T22:00:00Z',
+        },
+      ],
+    };
+    vi.spyOn(api.devicePosture, 'getDeviceSnapshot').mockResolvedValue({
+      data: view,
+    } as never);
+
+    const qc = makeQueryClient();
+    render(
+      <QueryClientProvider client={qc}>
+        <DevicePostureContent deviceId={99} />
+      </QueryClientProvider>,
+    );
+
+    const section = await screen.findByTestId('device-policy-statuses');
+    expect(section).toHaveTextContent('Minimal Baseline');
+    expect(section).toHaveTextContent('Critical DB EDR');
+  });
+
   it('opens DevicePostureModal, CEGroupModal, CeOpenIdClientModal, and CeWebhookModal as slide-over drawers', async () => {
     vi.spyOn(api.devicePosture, 'getDeviceSnapshot').mockResolvedValue({
       data: { device_id: 5, device_name: 'mac', snapshot: null },
@@ -558,7 +605,7 @@ describe('PostureChecksTable Geo-IP column and router-safe callbacks', () => {
     render(
       <QueryClientProvider client={qc}>
         <PostureChecksTable
-          postures={[basePosture]}
+          postures={[{ ...basePosture, firewall_rules: [101, 102] }]}
           locationNames={new Map([[1, 'HQ']])}
           onAddPolicy={onAddPolicy}
           onEditPolicy={onEditPolicy}
@@ -569,6 +616,7 @@ describe('PostureChecksTable Geo-IP column and router-safe callbacks', () => {
 
     expect(screen.getByText('+US')).toBeInTheDocument();
     expect(screen.getByText('-RU')).toBeInTheDocument();
+    expect(screen.getByText('2 rule(s)')).toBeInTheDocument();
 
     fireEvent.click(screen.getByTestId('add-posture-check'));
     expect(onAddPolicy).toHaveBeenCalledTimes(1);

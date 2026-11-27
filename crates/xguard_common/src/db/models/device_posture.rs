@@ -431,12 +431,13 @@ pub struct PostureProbeLists {
     pub collect_windows_av_status: bool,
 }
 
-/// A policy together with its rules and the locations it is attached to.
+/// A policy together with its rules, assigned locations, and attached firewall rules.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct DevicePostureWithRules {
     pub posture: DevicePosture<Id>,
     pub os_rules: Vec<DevicePostureOsRule>,
     pub locations: Vec<Id>,
+    pub firewall_rules: Vec<Id>,
 }
 
 /// Columns of `device_posture`, shared by the select queries below.
@@ -554,8 +555,63 @@ impl DevicePosture<Id> {
         Self::attach(conn, postures, &ids).await
     }
 
+    /// Posture policies referenced by active (enabled, unexpired) firewall rules targeting
+    /// `location_id`, when the location has its firewall enabled and service mode disabled.
+    pub async fn find_for_location_firewall_rules(
+        conn: &mut PgConnection,
+        location_id: Id,
+    ) -> sqlx::Result<Vec<DevicePostureWithRules>> {
+        let postures: Vec<DevicePosture<Id>> = query_as(concat!(
+            "SELECT DISTINCT ON (p.id) ",
+            posture_columns!("p."),
+            " FROM device_posture p \
+             JOIN firewall_rule_posture frp ON frp.posture_id = p.id \
+             JOIN firewall_rule r ON r.id = frp.rule_id \
+             JOIN wireguard_network w ON w.id = $1 \
+             WHERE w.acl_enabled AND w.service_location_mode = 'disabled' \
+             AND r.enabled AND (r.expires_at IS NULL OR r.expires_at > timezone('UTC', now())) \
+             AND (r.all_locations OR EXISTS ( \
+                 SELECT 1 FROM firewall_rule_location fl \
+                 WHERE fl.rule_id = r.id AND fl.location_id = w.id \
+             )) \
+             ORDER BY p.id"
+        ))
+        .bind(location_id)
+        .fetch_all(&mut *conn)
+        .await?;
+        let ids: Vec<Id> = postures.iter().map(|p| p.id).collect();
+        Self::attach(conn, postures, &ids).await
+    }
+
+    /// Every location affected by `posture_id`: directly attached or reached through active
+    /// firewall rules where the location's firewall is enabled.
+    pub async fn affected_locations<'e, E: PgExecutor<'e>>(
+        executor: E,
+        posture_id: Id,
+    ) -> sqlx::Result<Vec<Id>> {
+        query_scalar(
+            "SELECT location_id FROM device_posture_location WHERE posture_id = $1 \
+             UNION \
+             SELECT w.id AS location_id \
+             FROM wireguard_network w \
+             JOIN firewall_rule r ON r.enabled \
+                 AND (r.expires_at IS NULL OR r.expires_at > timezone('UTC', now())) \
+                 AND (r.all_locations OR EXISTS ( \
+                     SELECT 1 FROM firewall_rule_location fl \
+                     WHERE fl.rule_id = r.id AND fl.location_id = w.id \
+                 )) \
+             JOIN firewall_rule_posture frp ON frp.rule_id = r.id \
+             WHERE frp.posture_id = $1 AND w.acl_enabled AND w.service_location_mode = 'disabled' \
+             ORDER BY 1",
+        )
+        .bind(posture_id)
+        .fetch_all(executor)
+        .await
+    }
+
     /// The merged probe lists of a location's policies (one query). Also tells whether the
-    /// location has any policy, so building a device configuration needs no extra query.
+    /// location has any policy (direct or via active firewall rules), so building a device
+    /// configuration needs no extra query.
     pub async fn probe_lists_for_location<'e, E: PgExecutor<'e>>(
         executor: E,
         location_id: Id,
@@ -571,14 +627,27 @@ impl DevicePosture<Id> {
             Option<i32>,
             Option<sqlx::types::Json<Vec<CustomCheckGroup>>>,
         )> = query_as(
-            "SELECT p.forbidden_processes, p.trusted_root_sha256, \
+            "WITH policy_ids AS ( \
+                 SELECT posture_id FROM device_posture_location WHERE location_id = $1 \
+                 UNION \
+                 SELECT frp.posture_id \
+                 FROM wireguard_network w \
+                 JOIN firewall_rule r ON r.enabled \
+                     AND (r.expires_at IS NULL OR r.expires_at > timezone('UTC', now())) \
+                     AND (r.all_locations OR EXISTS ( \
+                         SELECT 1 FROM firewall_rule_location fl \
+                         WHERE fl.rule_id = r.id AND fl.location_id = w.id \
+                     )) \
+                 JOIN firewall_rule_posture frp ON frp.rule_id = r.id \
+                 WHERE w.id = $1 AND w.acl_enabled AND w.service_location_mode = 'disabled' \
+             ) \
+             SELECT p.forbidden_processes, p.trusted_root_sha256, \
              r.required_edr_agents, r.edr_match_mode, \
              r.windows_security_center_required, r.defender_realtime_required, \
              r.defender_signature_max_age_days, r.custom_check_groups \
-             FROM device_posture p \
-             JOIN device_posture_location l ON l.posture_id = p.id \
-             LEFT JOIN device_posture_os_rule r ON r.posture_id = p.id \
-             WHERE l.location_id = $1",
+             FROM policy_ids pid \
+             JOIN device_posture p ON p.id = pid.posture_id \
+             LEFT JOIN device_posture_os_rule r ON r.posture_id = p.id",
         )
         .bind(location_id)
         .fetch_all(executor)
@@ -646,22 +715,35 @@ impl DevicePosture<Id> {
         .bind(ids)
         .fetch_all(&mut *conn)
         .await?;
+        let fw_links: Vec<(Id, Id)> = query_as(
+            "SELECT posture_id, rule_id FROM firewall_rule_posture \
+             WHERE posture_id = ANY($1) ORDER BY rule_id",
+        )
+        .bind(ids)
+        .fetch_all(&mut *conn)
+        .await?;
 
-        let mut by_id: HashMap<Id, (Vec<DevicePostureOsRule>, Vec<Id>)> = HashMap::new();
+        #[allow(clippy::type_complexity)]
+        let mut by_id: HashMap<Id, (Vec<DevicePostureOsRule>, Vec<Id>, Vec<Id>)> = HashMap::new();
         for rule in rules {
             by_id.entry(rule.posture_id).or_default().0.push(rule);
         }
         for (posture_id, location_id) in links {
             by_id.entry(posture_id).or_default().1.push(location_id);
         }
+        for (posture_id, rule_id) in fw_links {
+            by_id.entry(posture_id).or_default().2.push(rule_id);
+        }
         Ok(postures
             .into_iter()
             .map(|posture| {
-                let (os_rules, locations) = by_id.remove(&posture.id).unwrap_or_default();
+                let (os_rules, locations, firewall_rules) =
+                    by_id.remove(&posture.id).unwrap_or_default();
                 DevicePostureWithRules {
                     posture,
                     os_rules,
                     locations,
+                    firewall_rules,
                 }
             })
             .collect())
@@ -883,25 +965,47 @@ impl LocationPostures {
         Ok(map)
     }
 
-    /// Which of `locations` have at least one policy.
+    /// Which of `locations` have at least one policy (direct or via active firewall rules).
     pub async fn with_postures<'e, E: PgExecutor<'e>>(
         executor: E,
         locations: &[Id],
     ) -> sqlx::Result<Vec<Id>> {
-        let locations = query_scalar(
-            "SELECT DISTINCT location_id FROM device_posture_location \
-             WHERE location_id = ANY($1) ORDER BY location_id",
+        query_scalar(
+            "SELECT DISTINCT location_id FROM ( \
+                 SELECT location_id FROM device_posture_location \
+                 WHERE location_id = ANY($1) \
+                 UNION \
+                 SELECT w.id AS location_id FROM wireguard_network w \
+                 JOIN firewall_rule r ON r.enabled \
+                     AND (r.expires_at IS NULL OR r.expires_at > timezone('UTC', now())) \
+                     AND (r.all_locations OR EXISTS ( \
+                         SELECT 1 FROM firewall_rule_location fl \
+                         WHERE fl.rule_id = r.id AND fl.location_id = w.id \
+                     )) \
+                 JOIN firewall_rule_posture frp ON frp.rule_id = r.id \
+                 WHERE w.id = ANY($1) AND w.acl_enabled AND w.service_location_mode = 'disabled' \
+             ) locs ORDER BY location_id",
         )
         .bind(locations)
         .fetch_all(executor)
-        .await;
-        locations
+        .await
     }
 
-    /// All locations that have at least one posture policy.
+    /// All locations that have at least one posture policy (direct or via active firewall rules).
     pub async fn all_with_postures<'e, E: PgExecutor<'e>>(executor: E) -> sqlx::Result<Vec<Id>> {
         query_scalar(
-            "SELECT DISTINCT location_id FROM device_posture_location ORDER BY location_id",
+            "SELECT location_id FROM device_posture_location \
+             UNION \
+             SELECT w.id AS location_id FROM wireguard_network w \
+             JOIN firewall_rule r ON r.enabled \
+                 AND (r.expires_at IS NULL OR r.expires_at > timezone('UTC', now())) \
+                 AND (r.all_locations OR EXISTS ( \
+                     SELECT 1 FROM firewall_rule_location fl \
+                     WHERE fl.rule_id = r.id AND fl.location_id = w.id \
+                 )) \
+             JOIN firewall_rule_posture frp ON frp.rule_id = r.id \
+             WHERE w.acl_enabled AND w.service_location_mode = 'disabled' \
+             ORDER BY location_id",
         )
         .fetch_all(executor)
         .await
@@ -1085,29 +1189,70 @@ pub struct LocationScanSettings {
 }
 
 impl LocationScanSettings {
-    /// The settings of one location, `None` when it has no posture policies.
+    /// The settings of one location (direct baseline policies plus active firewall-rule policies),
+    /// `None` when it has neither. Firewall-only locations use `Alert` for tunnel actions so
+    /// strict rule failures never disconnect the base VPN tunnel.
     pub async fn find<'e, E: PgExecutor<'e>>(
         executor: E,
         location_id: Id,
     ) -> sqlx::Result<Option<Self>> {
         query_as(
-            "SELECT l.location_id, min(p.scan_interval) scan_interval, \
-             min(p.grace_reports) grace_reports, max(p.action) action \
-             FROM device_posture p JOIN device_posture_location l ON l.posture_id = p.id \
-             WHERE l.location_id = $1 GROUP BY l.location_id",
+            "WITH location_policies AS ( \
+                 SELECT l.location_id, p.scan_interval, p.grace_reports, p.action, true AS is_location \
+                 FROM device_posture_location l \
+                 JOIN device_posture p ON p.id = l.posture_id \
+                 WHERE l.location_id = $1 \
+                 UNION ALL \
+                 SELECT w.id AS location_id, p.scan_interval, p.grace_reports, p.action, false AS is_location \
+                 FROM wireguard_network w \
+                 JOIN firewall_rule r ON r.enabled \
+                     AND (r.expires_at IS NULL OR r.expires_at > timezone('UTC', now())) \
+                     AND (r.all_locations OR EXISTS ( \
+                         SELECT 1 FROM firewall_rule_location fl \
+                         WHERE fl.rule_id = r.id AND fl.location_id = w.id \
+                     )) \
+                 JOIN firewall_rule_posture frp ON frp.rule_id = r.id \
+                 JOIN device_posture p ON p.id = frp.posture_id \
+                 WHERE w.id = $1 AND w.acl_enabled AND w.service_location_mode = 'disabled' \
+             ) \
+             SELECT location_id, \
+                    min(scan_interval) AS scan_interval, \
+                    min(grace_reports) AS grace_reports, \
+                    COALESCE(max(action) FILTER (WHERE is_location), 'alert'::posture_action) AS action \
+             FROM location_policies \
+             GROUP BY location_id",
         )
         .bind(location_id)
         .fetch_optional(executor)
         .await
     }
 
-    /// The settings of every location with posture policies (one query).
+    /// The settings of every location with direct or firewall-rule posture policies (one query).
     pub async fn all<'e, E: PgExecutor<'e>>(executor: E) -> sqlx::Result<Vec<Self>> {
         query_as(
-            "SELECT l.location_id, min(p.scan_interval) scan_interval, \
-             min(p.grace_reports) grace_reports, max(p.action) action \
-             FROM device_posture p JOIN device_posture_location l ON l.posture_id = p.id \
-             GROUP BY l.location_id ORDER BY l.location_id",
+            "WITH location_policies AS ( \
+                 SELECT l.location_id, p.scan_interval, p.grace_reports, p.action, true AS is_location \
+                 FROM device_posture_location l \
+                 JOIN device_posture p ON p.id = l.posture_id \
+                 UNION ALL \
+                 SELECT w.id AS location_id, p.scan_interval, p.grace_reports, p.action, false AS is_location \
+                 FROM wireguard_network w \
+                 JOIN firewall_rule r ON r.enabled \
+                     AND (r.expires_at IS NULL OR r.expires_at > timezone('UTC', now())) \
+                     AND (r.all_locations OR EXISTS ( \
+                         SELECT 1 FROM firewall_rule_location fl \
+                         WHERE fl.rule_id = r.id AND fl.location_id = w.id \
+                     )) \
+                 JOIN firewall_rule_posture frp ON frp.rule_id = r.id \
+                 JOIN device_posture p ON p.id = frp.posture_id \
+                 WHERE w.acl_enabled AND w.service_location_mode = 'disabled' \
+             ) \
+             SELECT location_id, \
+                    min(scan_interval) AS scan_interval, \
+                    min(grace_reports) AS grace_reports, \
+                    COALESCE(max(action) FILTER (WHERE is_location), 'alert'::posture_action) AS action \
+             FROM location_policies \
+             GROUP BY location_id ORDER BY location_id",
         )
         .fetch_all(executor)
         .await
@@ -1130,8 +1275,19 @@ impl MonitoredSession {
         query_as(
             "SELECT DISTINCT ON (vs.device_id, vs.location_id) vs.id session_id, vs.device_id, \
              vs.location_id, vs.created_at FROM vpn_client_session vs \
-             WHERE vs.state IN ('new', 'connected') AND vs.location_id IN \
-             (SELECT location_id FROM device_posture_location) \
+             WHERE vs.state IN ('new', 'connected') AND vs.location_id IN ( \
+                 SELECT location_id FROM device_posture_location \
+                 UNION \
+                 SELECT w.id FROM wireguard_network w \
+                 JOIN firewall_rule r ON r.enabled \
+                     AND (r.expires_at IS NULL OR r.expires_at > timezone('UTC', now())) \
+                     AND (r.all_locations OR EXISTS ( \
+                         SELECT 1 FROM firewall_rule_location fl \
+                         WHERE fl.rule_id = r.id AND fl.location_id = w.id \
+                     )) \
+                 JOIN firewall_rule_posture frp ON frp.rule_id = r.id \
+                 WHERE w.acl_enabled AND w.service_location_mode = 'disabled' \
+             ) \
              ORDER BY vs.device_id, vs.location_id, vs.created_at DESC, vs.id DESC",
         )
         .fetch_all(executor)
@@ -1334,5 +1490,110 @@ impl GeoIpDatabaseRecord {
             .execute(executor)
             .await?;
         Ok(result.rows_affected() > 0)
+    }
+}
+
+/// Per-(device, posture policy) evaluation status used by the firewall compiler.
+#[derive(Clone, Debug, Deserialize, FromRow, PartialEq, Eq, Serialize)]
+pub struct DevicePosturePolicyStatus {
+    pub device_id: Id,
+    pub posture_id: Id,
+    pub compliant: bool,
+    pub failed_checks: Vec<String>,
+    pub evaluated_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// Device posture status broken down per policy, joined with policy name for the API.
+#[derive(Clone, Debug, Deserialize, FromRow, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct DevicePosturePolicyStatusView {
+    pub posture_id: Id,
+    pub posture_name: String,
+    pub compliant: bool,
+    pub failed_checks: Vec<String>,
+    pub evaluated_at: chrono::DateTime<chrono::Utc>,
+}
+
+impl DevicePosturePolicyStatus {
+    /// Upserts evaluation outcomes for `(device_id, posture_id)` and returns `true` when any
+    /// policy's effective compliance state for firewall matching changed.
+    pub async fn upsert_many(
+        conn: &mut PgConnection,
+        device_id: Id,
+        results: &[(Id, bool, Vec<String>)],
+    ) -> sqlx::Result<bool> {
+        if results.is_empty() {
+            return Ok(false);
+        }
+        let posture_ids: Vec<Id> = results.iter().map(|(pid, _, _)| *pid).collect();
+        let existing: Vec<(Id, bool)> = query_as(
+            "SELECT posture_id, compliant FROM device_posture_policy_status \
+             WHERE device_id = $1 AND posture_id = ANY($2)",
+        )
+        .bind(device_id)
+        .bind(&posture_ids)
+        .fetch_all(&mut *conn)
+        .await?;
+        let existing_map: HashMap<Id, bool> = existing.into_iter().collect();
+
+        let mut changed = false;
+        for (posture_id, compliant, failed_checks) in results {
+            let prev = existing_map.get(posture_id).copied();
+            if prev.unwrap_or(false) != *compliant {
+                changed = true;
+            }
+            query(
+                "INSERT INTO device_posture_policy_status \
+                 (device_id, posture_id, compliant, failed_checks, evaluated_at) \
+                 VALUES ($1, $2, $3, $4, now()) \
+                 ON CONFLICT (device_id, posture_id) DO UPDATE SET \
+                     compliant = EXCLUDED.compliant, \
+                     failed_checks = EXCLUDED.failed_checks, \
+                     evaluated_at = now()",
+            )
+            .bind(device_id)
+            .bind(*posture_id)
+            .bind(*compliant)
+            .bind(failed_checks)
+            .execute(&mut *conn)
+            .await?;
+        }
+        Ok(changed)
+    }
+
+    /// Marks every currently-compliant policy status for `device_id` as failed (e.g. when
+    /// continuous posture reports stop). Returns `true` if any policy flipped from compliant.
+    pub async fn mark_all_failed_for_device<'e, E: PgExecutor<'e>>(
+        executor: E,
+        device_id: Id,
+        reason: &str,
+    ) -> sqlx::Result<bool> {
+        let result = query(
+            "UPDATE device_posture_policy_status \
+             SET compliant = FALSE, failed_checks = ARRAY[$2::text], evaluated_at = now() \
+             WHERE device_id = $1 AND compliant = TRUE",
+        )
+        .bind(device_id)
+        .bind(reason)
+        .execute(executor)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Returns per-policy compliance rows for `device_id`, ordered by policy name.
+    pub async fn for_device_view<'e, E: PgExecutor<'e>>(
+        executor: E,
+        device_id: Id,
+    ) -> sqlx::Result<Vec<DevicePosturePolicyStatusView>> {
+        query_as(
+            "SELECT s.posture_id, p.name AS posture_name, s.compliant, s.failed_checks, s.evaluated_at \
+             FROM device_posture_policy_status s \
+             JOIN device_posture p ON p.id = s.posture_id \
+             WHERE s.device_id = $1 \
+             ORDER BY lower(p.name), p.id",
+        )
+        .bind(device_id)
+        .fetch_all(executor)
+        .await
     }
 }

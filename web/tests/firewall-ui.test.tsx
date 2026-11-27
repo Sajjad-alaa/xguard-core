@@ -56,6 +56,7 @@ const names: FirewallNames = {
   users: [{ id: 1, label: 'Alice (alice)' }],
   groups: [{ id: 2, label: 'Engineering' }],
   devices: [],
+  postures: [{ id: 5, label: 'Strict Prod' }],
 };
 
 const makeRule = (overrides: Partial<FirewallRule> = {}): FirewallRule => ({
@@ -132,7 +133,7 @@ describe('FirewallRulesTable', () => {
       error: false,
     };
     const rules = [
-      makeRule({ id: 10, name: 'Allow HTTPS', ports: ['443'] }),
+      makeRule({ id: 10, name: 'Allow HTTPS', ports: ['443'], postures: [5] }),
       makeRule({
         id: 11,
         name: 'Block SSH',
@@ -147,6 +148,7 @@ describe('FirewallRulesTable', () => {
     );
 
     expect(screen.getByText('Allow HTTPS')).toBeInTheDocument();
+    expect(screen.getByText('Strict Prod')).toBeInTheDocument();
     expect(screen.getByText('Block SSH')).toBeInTheDocument();
     expect(screen.getByText('Active in 1')).toBeInTheDocument();
     expect(screen.getByText('Not enforced')).toBeInTheDocument();

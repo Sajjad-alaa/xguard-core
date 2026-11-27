@@ -323,6 +323,9 @@ pub struct ApiDevicePosture {
     pub os_rules: Vec<ApiOsRule>,
     /// IDs of the locations this policy is attached to.
     pub locations: Vec<Id>,
+    /// IDs of the firewall rules requiring this policy.
+    #[serde(default)]
+    pub firewall_rules: Vec<Id>,
     /// Continuous checking: minutes between scans of a connected device (1, 5 or 15).
     pub scan_interval: i32,
     /// Continuous checking: consecutive reports a connected device may miss (1-10).
@@ -1125,6 +1128,7 @@ impl From<DevicePostureWithRules> for ApiDevicePosture {
             posture,
             os_rules,
             locations,
+            firewall_rules,
         } = value;
         Self {
             id: posture.id,
@@ -1137,6 +1141,7 @@ impl From<DevicePostureWithRules> for ApiDevicePosture {
             trusted_root_sha256: posture.trusted_root_sha256,
             os_rules: os_rules.iter().map(ApiOsRule::from_db_rule).collect(),
             locations,
+            firewall_rules,
             scan_interval: posture.scan_interval,
             grace_reports: posture.grace_reports,
             action: posture.action,
@@ -1715,6 +1720,7 @@ mod tests {
             posture: db_posture,
             os_rules: Vec::new(),
             locations: vec![7],
+            firewall_rules: Vec::new(),
         });
         assert_eq!(api.geo_allowed_countries, ["DE", "US"]);
         assert_eq!(api.geo_blocked_countries, ["RU"]);

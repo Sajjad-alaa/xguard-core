@@ -173,6 +173,21 @@ export const locationItems = (
   }));
 };
 
+export const postureItems = (
+  rule: FirewallRule,
+  names: FirewallNames,
+): TableBadgeItem[] => {
+  const postureIds = rule.postures ?? [];
+  if (postureIds.length === 0) return [];
+  const postures = byId(names.postures ?? []);
+  return postureIds.map((id) => ({
+    key: `posture-${id}`,
+    label: postures.get(id) ?? `#${id}`,
+    icon: 'protection',
+    variant: 'plan',
+  }));
+};
+
 export const actionVariant = (action: FirewallRuleActionValue): BadgeVariantValue =>
   action === 'allow' ? 'success' : 'critical';
 
@@ -207,6 +222,7 @@ export const ruleSearchText = (rule: FirewallRule, names: FirewallNames) =>
     rule.name,
     rule.description,
     ...sourceItems(rule, names).map((item) => item.label),
+    ...postureItems(rule, names).map((item) => item.label),
     ...rule.destinations,
     ...rule.ports,
     ...rule.protocols.map(protocolName),

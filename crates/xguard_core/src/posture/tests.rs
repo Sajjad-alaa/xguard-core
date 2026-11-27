@@ -33,6 +33,7 @@ fn policy(name: &str, rules: Vec<DevicePostureOsRule>) -> DevicePostureWithRules
         },
         os_rules: rules,
         locations: vec![1],
+        firewall_rules: Vec::new(),
     }
 }
 

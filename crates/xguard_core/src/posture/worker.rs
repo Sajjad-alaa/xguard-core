@@ -148,10 +148,13 @@ pub async fn reevaluate_location_with_geoip(
     let Some(location) = WireguardNetwork::find_by_id(&mut *conn, location_id).await? else {
         return Ok(0);
     };
-    let policies = DevicePosture::find_for_location(&mut conn, location_id).await?;
-    if policies.is_empty() {
+    let location_policies = DevicePosture::find_for_location(&mut conn, location_id).await?;
+    let firewall_policies =
+        DevicePosture::find_for_location_firewall_rules(&mut conn, location_id).await?;
+    if location_policies.is_empty() && firewall_policies.is_empty() {
         return Ok(0);
     }
+    let all_policies = super::merge_unique_policies(&location_policies, &firewall_policies);
     let sessions = ActiveSessionPosture::for_location(&mut *conn, location_id).await?;
     let device_ids: Vec<Id> = sessions.iter().map(|s| s.device_id).collect();
     let hwkeys = DeviceHardwareKey::find_by_devices(&mut *conn, &device_ids).await?;
@@ -165,12 +168,11 @@ pub async fn reevaluate_location_with_geoip(
         Option<IpAddr>,
     );
     let mut failing: Vec<FailingEntry> = Vec::new();
-    let mut refreshed_passing: Vec<(Id, serde_json::Value)> = Vec::new();
+    let mut refreshed_snapshots: Vec<(Id, serde_json::Value, bool, Vec<String>)> = Vec::new();
+    let mut evaluated_devices = BTreeSet::new();
+    let mut any_firewall_changed = false;
     for session in sessions {
-        if failing
-            .iter()
-            .any(|(device, _, _, _, _)| *device == session.device_id)
-        {
+        if !evaluated_devices.insert(session.device_id) {
             continue;
         }
         let orig_facts = session.facts.as_ref().and_then(PostureFacts::from_json);
@@ -187,27 +189,73 @@ pub async fn reevaluate_location_with_geoip(
             f.stamp_geoip(Some(ip), geoip);
         }
         let hwkey = hwkeys.get(&session.device_id);
-        match evaluate_with_hwkey(&policies, facts.as_ref(), hwkey, today) {
-            PostureResult::Fail(failures) => {
-                let fp = hwkey
-                    .filter(|k| k.is_active())
-                    .map(|k| k.fingerprint.clone());
-                failing.push((session.device_id, facts, failures, fp, effective_ip));
-            }
-            PostureResult::Pass => {
-                if let (Some(orig), Some(updated)) = (&orig_facts, &facts)
-                    && orig != updated
-                {
-                    refreshed_passing.push((session.device_id, updated.to_json()));
+        let (fw_changed, all_failures) = super::evaluate_and_record_policy_statuses(
+            &mut conn,
+            session.device_id,
+            &all_policies,
+            facts.as_ref(),
+            hwkey,
+            today,
+        )
+        .await?;
+        if !firewall_policies.is_empty() && fw_changed {
+            any_firewall_changed = true;
+        }
+        if !location_policies.is_empty() {
+            match evaluate_with_hwkey(&location_policies, facts.as_ref(), hwkey, today) {
+                PostureResult::Fail(failures) => {
+                    let fp = hwkey
+                        .filter(|k| k.is_active())
+                        .map(|k| k.fingerprint.clone());
+                    failing.push((session.device_id, facts, failures, fp, effective_ip));
                 }
+                PostureResult::Pass => {
+                    if let (Some(orig), Some(updated)) = (&orig_facts, &facts)
+                        && orig != updated
+                    {
+                        refreshed_snapshots.push((
+                            session.device_id,
+                            updated.to_json(),
+                            true,
+                            Vec::new(),
+                        ));
+                    }
+                }
+            }
+        } else if let Some(updated) = &facts {
+            let compliant = all_failures.is_empty();
+            if orig_facts.as_ref() != Some(updated) {
+                refreshed_snapshots.push((
+                    session.device_id,
+                    updated.to_json(),
+                    compliant,
+                    all_failures,
+                ));
+            } else {
+                PostureSnapshot::set_result(
+                    &mut *conn,
+                    session.device_id,
+                    compliant,
+                    &all_failures,
+                )
+                .await?;
             }
         }
     }
-    for (device_id, facts_json) in refreshed_passing {
-        PostureSnapshot::set_facts_and_result(&mut *conn, device_id, &facts_json, true, &[])
-            .await?;
+    for (device_id, facts_json, compliant, failed_checks) in refreshed_snapshots {
+        PostureSnapshot::set_facts_and_result(
+            &mut *conn,
+            device_id,
+            &facts_json,
+            compliant,
+            &failed_checks,
+        )
+        .await?;
     }
     drop(conn);
+    if any_firewall_changed {
+        channels.send_gateway_command(GatewayCommand::FirewallRulesChanged);
+    }
 
     let mut disconnected = 0;
     for (device_id, facts, failures, hardware_key_fingerprint, effective_ip) in failing {

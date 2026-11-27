@@ -695,6 +695,8 @@ pub(crate) async fn modify_network(
                 posture_ids,
             }),
         })?;
+    } else if !before.acl_enabled && network.acl_enabled {
+        crate::posture::worker::policies_changed([network.id]);
     }
     if mfa_assignments_updated {
         appstate.emit_event(ApiEvent {

@@ -39,6 +39,7 @@ import {
   actionVariant,
   destinationItems,
   locationItems,
+  postureItems,
   RuleStatus,
   type RuleStatusValue,
   ruleSearchText,
@@ -265,6 +266,18 @@ export const FirewallRulesTable = ({ rules, names, policies }: Props) => {
         minSize: 160,
         cell: (info) => (
           <TableBadgesCell items={locationItems(info.row.original, names)} />
+        ),
+      }),
+      columnHelper.display({
+        id: 'posture',
+        header: m.firewall_col_posture(),
+        size: 200,
+        minSize: 160,
+        cell: (info) => (
+          <TableBadgesCell
+            items={postureItems(info.row.original, names)}
+            emptyText={m.firewall_posture_none()}
+          />
         ),
       }),
       columnHelper.display({

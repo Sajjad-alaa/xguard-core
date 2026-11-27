@@ -174,6 +174,7 @@ mod firewall_refresh {
             destinations: Vec::new(),
             protocols: Vec::new(),
             ports: Vec::new(),
+            postures: Vec::new(),
             expires_at: Some((Utc::now() + expires_in).naive_utc()),
         }
     }

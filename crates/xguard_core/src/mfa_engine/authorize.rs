@@ -69,6 +69,13 @@ impl EventChannels {
     pub fn emit_event(&self, event: BidiStreamEvent) -> Result<(), ClientMfaServerError> {
         Ok(self.bidi_event_tx.send(event)?)
     }
+
+    /// Sends a gateway command without failing the caller if the channel closed during shutdown.
+    pub fn send_gateway_command(&self, command: GatewayCommand) {
+        if let Err(err) = self.gateway_tx.send(command) {
+            tracing::warn!("Failed to send gateway command: {err}");
+        }
+    }
 }
 
 #[must_use]

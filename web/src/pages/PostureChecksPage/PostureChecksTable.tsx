@@ -16,6 +16,7 @@ import type { SelectionOption } from '../../shared/components/SelectionSection/t
 import { TableBadgesCell } from '../../shared/components/TableBadgesCell/TableBadgesCell';
 import { openModal } from '../../shared/hooks/modalControls/modalsSubjects';
 import { ModalName } from '../../shared/hooks/modalControls/modalTypes';
+import { Badge } from '../../shared/xguard-ui/components/Badge/Badge';
 import { Button } from '../../shared/xguard-ui/components/Button/Button';
 import type { ButtonProps } from '../../shared/xguard-ui/components/Button/types';
 import { EmptyStateFlexible } from '../../shared/xguard-ui/components/EmptyStateFlexible/EmptyStateFlexible';
@@ -177,6 +178,29 @@ export const PostureChecksTable = ({
             emptyText={m.posture_checks_no_locations()}
           />
         ),
+      }),
+      columnHelper.display({
+        id: 'firewall_rules',
+        header: m.posture_checks_col_firewall_rules(),
+        size: 160,
+        minSize: 140,
+        cell: (info) => {
+          const count = info.row.original.firewall_rules?.length ?? 0;
+          return (
+            <TableCell>
+              {count > 0 ? (
+                <Badge
+                  variant="additional"
+                  showIcon
+                  icon="rules"
+                  text={m.posture_checks_count_firewall_rules({ count })}
+                />
+              ) : (
+                <span className="muted">{m.posture_checks_no_firewall_rules()}</span>
+              )}
+            </TableCell>
+          );
+        },
       }),
       columnHelper.display({
         id: 'edit',

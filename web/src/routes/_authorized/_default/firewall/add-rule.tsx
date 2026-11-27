@@ -2,6 +2,7 @@ import { createFileRoute } from '@tanstack/react-router';
 import z from 'zod';
 import { FirewallRulePage } from '../../../../pages/FirewallPage/rule/FirewallRulePage';
 import {
+  getDevicePosturesQueryOptions,
   getFirewallRulesQueryOptions,
   getGroupsInfoQueryOptions,
   getLocationsQueryOptions,
@@ -19,6 +20,7 @@ export const Route = createFileRoute('/_authorized/_default/firewall/add-rule')(
   loader: ({ context }) =>
     Promise.all([
       context.queryClient.fetchQuery(getFirewallRulesQueryOptions),
+      context.queryClient.fetchQuery(getDevicePosturesQueryOptions),
       context.queryClient.fetchQuery(getLocationsQueryOptions),
       context.queryClient.fetchQuery(getUsersQueryOptions),
       context.queryClient.fetchQuery(getGroupsInfoQueryOptions),

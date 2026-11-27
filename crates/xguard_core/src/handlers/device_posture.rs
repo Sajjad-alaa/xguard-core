@@ -23,8 +23,8 @@ use xguard_common::db::{
         Device, User, WireguardNetwork,
         device_hardware_key::{DeviceHardwareKey, DeviceHardwareKeyView},
         device_posture::{
-            DevicePosture, GeoIpDatabaseRecord, LocationPostures, PostureQuarantine,
-            PostureSnapshot,
+            DevicePosture, DevicePosturePolicyStatus, DevicePosturePolicyStatusView,
+            GeoIpDatabaseRecord, LocationPostures, PostureQuarantine, PostureSnapshot,
         },
     },
 };
@@ -248,7 +248,8 @@ pub async fn update_device_posture(
         return Ok(ApiResponse::json(after, StatusCode::OK));
     }
     info!("Updated posture policy {} ({id})", after.name);
-    policies_changed(after.locations.iter().copied());
+    let affected = DevicePosture::affected_locations(&appstate.pool, id).await?;
+    policies_changed(affected);
     appstate.emit_event(ApiEvent {
         context,
         event: Box::new(ApiEventType::DevicePostureUpdated {
@@ -279,12 +280,17 @@ pub async fn delete_device_posture(
 ) -> ApiResult {
     let mut transaction = appstate.pool.begin().await?;
     let deleted = find_posture(&mut transaction, id).await?;
-    let before = LocationPostures::with_postures(&mut *transaction, &deleted.locations).await?;
+    let affected = DevicePosture::affected_locations(&mut *transaction, id).await?;
+    let before = LocationPostures::with_postures(&mut *transaction, &affected).await?;
+    let had_firewall_rules = !deleted.firewall_rules.is_empty();
     let posture = DevicePosture::find_by_id(&mut *transaction, id)
         .await?
         .ok_or_else(|| WebError::ObjectNotFound(format!("Posture policy {id} not found")))?;
     posture.delete(&mut transaction).await?;
-    let commands = gateway_updates(&mut transaction, &deleted.locations, &before).await?;
+    let mut commands = gateway_updates(&mut transaction, &affected, &before).await?;
+    if had_firewall_rules {
+        commands.push(GatewayCommand::FirewallRulesChanged);
+    }
     transaction.commit().await?;
     appstate.send_multiple_gateway_commands(commands);
     // Removing a policy can only relax the remaining ones; nothing to re-evaluate.
@@ -464,6 +470,8 @@ pub struct DevicePostureView {
     pub quarantines: Vec<PostureQuarantine>,
     /// Registered hardware-bound identity key for this device, if enrolled.
     pub hardware_key: Option<DeviceHardwareKeyView>,
+    /// Compliance breakdown per evaluated posture policy (location baseline and firewall rules).
+    pub policy_statuses: Vec<DevicePosturePolicyStatusView>,
 }
 
 /// Get the last posture report of a device
@@ -493,6 +501,8 @@ pub async fn get_device_posture_snapshot(
     let hardware_key = DeviceHardwareKey::find_by_device(&appstate.pool, device_id)
         .await?
         .map(DeviceHardwareKeyView::from);
+    let policy_statuses =
+        DevicePosturePolicyStatus::for_device_view(&appstate.pool, device_id).await?;
     Ok(ApiResponse::json(
         DevicePostureView {
             device_id,
@@ -500,6 +510,7 @@ pub async fn get_device_posture_snapshot(
             snapshot,
             quarantines,
             hardware_key,
+            policy_statuses,
         },
         StatusCode::OK,
     ))
