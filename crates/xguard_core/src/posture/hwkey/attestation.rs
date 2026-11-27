@@ -1,34 +1,28 @@
-//! Platform hardware key attestation parsing and verification (Wave B).
+//! Platform hardware key attestation parsing and verification (Wave B + Cross-OS).
 //!
-//! - Android Key Attestation (`android_key_attestation`), verified as a whole:
-//!   - the chain: validity windows, issuer names and signatures up to a self-signed root whose
-//!     SPKI is pinned to Google's Hardware Attestation Roots
-//!     (`android.googleapis.com/attestation/root`);
-//!   - every certificate but the leaf is a CA (basicConstraints `cA`, keyUsage `keyCertSign`,
-//!     path length respected), and the leaf is not, so an attested non-CA key cannot sign a fake
-//!     leaf;
-//!   - the KeyDescription extension (`1.3.6.1.4.1.11129.2.1.17`) is on the leaf only, and the
-//!     leaf's public key is the registered key;
-//!   - the KeyDescription: the challenge is the registration nonce, both security levels equal
-//!     the claimed backing (`TEE` = 1, `StrongBox` = 2), and the hardware-enforced list says the
-//!     key was generated in the secure hardware (`origin` = `GENERATED`, not imported) for
-//!     signing (`purpose` includes `SIGN`);
-//!   - no certificate of the chain is on Google's revocation status list ([`revocation`]), when
-//!     the list is loaded.
-//! - TPM EK certificates (`tpm_ek_cert`) and Apple App Attest (`apple_app_attest`): parsed and
-//!   recorded cleanly with status `Reported` until vendor CA roots are enabled.
+//! - Android Key Attestation (`android_key_attestation`): X.509 chain to pinned Google Hardware
+//!   Attestation Roots, KeyDescription (`1.3.6.1.4.1.11129.2.1.17`) challenge/level/origin/purpose,
+//!   hardware-enforced RootOfTrust (locked bootloader + Verified boot), app ID, and revocation list.
+//! - Apple App Attest (`apple_app_attest`): CBOR attestation object verified against Apple's App
+//!   Attestation Root CA, leaf nonce extension (`1.2.840.113635.100.8.2`), `authData.rpIdHash`,
+//!   production/dev AAGUID, and `credentialId == SHA-256(0x04 || X || Y)`.
+//! - TPM 2.0 Certify (`tpm2_certify`): X.509 AK/EK chain to configured TPM CA roots, `TPMT_PUBLIC`
+//!   non-exportable P-256 signing key, `TPMS_ATTEST` challenge/Name binding, and `TPMT_SIGNATURE`
+//!   (ECDSA-SHA256 / RSASSA-SHA256 / RSAPSS-SHA256).
+//! - TPM EK certificates (`tpm_ek_cert`): parsed and recorded cleanly with status `Reported` until
+//!   `TPM2_Certify` + trusted roots are presented.
 
+pub mod apple;
 pub mod revocation;
 #[cfg(test)]
 mod tests;
+pub mod tpm;
 
-use std::collections::BTreeMap;
+use std::collections::HashSet;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use p256::{PublicKey, pkcs8::DecodePublicKey};
-use serde_cbor::Value as CborValue;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use x509_parser::{
     der_parser::oid::Oid,
     prelude::{ASN1Time, FromDer, X509Certificate},
@@ -41,11 +35,11 @@ use xguard_proto::client_types::HardwareKeyAttestation;
 use super::{HwKeyError, hex_lower, spki_fingerprint};
 use crate::sso::constant_time_eq;
 
-const MAX_ATTESTATION_CERTS: usize = 8;
-const MAX_CERT_DER_LEN: usize = 16 * 1024;
+pub(crate) const MAX_ATTESTATION_CERTS: usize = 8;
+pub(crate) const MAX_CERT_DER_LEN: usize = 16 * 1024;
 const MAX_CERT_B64_LEN: usize = 24 * 1024;
-const MAX_ATTEST_OBJ_B64_LEN: usize = 48 * 1024;
-const MAX_ATTEST_OBJ_LEN: usize = 32 * 1024;
+pub(crate) const MAX_ATTEST_OBJ_B64_LEN: usize = 48 * 1024;
+pub(crate) const MAX_ATTEST_OBJ_LEN: usize = 32 * 1024;
 
 /// OID `1.3.6.1.4.1.11129.2.1.17` (Android Key Attestation extension).
 const ANDROID_KEY_ATTESTATION_OID: &[u64] = &[1, 3, 6, 1, 4, 1, 11129, 2, 1, 17];
@@ -156,8 +150,20 @@ pub fn verify_attestation_with_app_ids(
             status_list,
             expected_app_ids,
         ),
-        "tpm_ek_cert" => parse_tpm_ek_cert(&att.certificate_chain_b64),
-        "apple_app_attest" => parse_apple_app_attest(att.attestation_object_b64.as_deref()),
+        "apple_app_attest" => apple::verify_apple_app_attest(
+            spki_der,
+            nonce,
+            backing,
+            att.attestation_object_b64.as_deref(),
+        ),
+        "tpm2_certify" => tpm::verify_tpm2_certify(
+            spki_der,
+            nonce,
+            backing,
+            &att.certificate_chain_b64,
+            att.attestation_object_b64.as_deref(),
+        ),
+        "tpm_ek_cert" => tpm::parse_tpm_ek_cert(&att.certificate_chain_b64),
         "" => Err(HwKeyError::InvalidAttestation(
             "attestation format must not be empty".into(),
         )),
@@ -167,7 +173,7 @@ pub fn verify_attestation_with_app_ids(
     }
 }
 
-fn decode_cert_chain(certs_b64: &[String]) -> Result<Vec<Vec<u8>>, HwKeyError> {
+pub(crate) fn decode_cert_chain(certs_b64: &[String]) -> Result<Vec<Vec<u8>>, HwKeyError> {
     if certs_b64.is_empty() || certs_b64.len() > MAX_ATTESTATION_CERTS {
         return Err(HwKeyError::InvalidAttestation(
             "certificate chain length out of range".into(),
@@ -193,8 +199,120 @@ fn decode_cert_chain(certs_b64: &[String]) -> Result<Vec<Vec<u8>>, HwKeyError> {
     Ok(ders)
 }
 
-fn invalid(message: impl Into<String>) -> HwKeyError {
+pub(crate) fn invalid(message: impl Into<String>) -> HwKeyError {
     HwKeyError::InvalidAttestation(message.into())
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct VerifiedChain {
+    pub root_spki_sha256: String,
+    pub cert_serials: Vec<String>,
+}
+
+/// Validates an X.509 certificate chain (leaf at index 0, intermediates/optional root after),
+/// verifying validity windows, CA constraints, issuer signatures, and anchoring either via a
+/// self-signed root in `trusted_root_spkis` / `trusted_root_ders` or via a trusted anchor
+/// certificate in `trusted_root_ders` that signed the last presented certificate.
+pub(crate) fn verify_x509_chain(
+    ders: &[Vec<u8>],
+    trusted_root_spkis: &[String],
+    trusted_root_ders: &[Vec<u8>],
+    check_not_ca_leaf: bool,
+) -> Result<VerifiedChain, HwKeyError> {
+    if ders.is_empty() || ders.len() > MAX_ATTESTATION_CERTS {
+        return Err(invalid("certificate chain length out of range"));
+    }
+    let mut parsed: Vec<X509Certificate<'_>> = Vec::with_capacity(ders.len());
+    for der in ders {
+        let (rest, cert) =
+            X509Certificate::from_der(der).map_err(|_| invalid("malformed X.509 certificate"))?;
+        if !rest.is_empty() {
+            return Err(invalid("trailing data after an X.509 certificate"));
+        }
+        parsed.push(cert);
+    }
+
+    let now = ASN1Time::now();
+    for (idx, cert) in parsed.iter().enumerate() {
+        if !cert.validity().is_valid_at(now) {
+            return Err(invalid(format!(
+                "certificate {idx} is expired or not yet valid"
+            )));
+        }
+        if idx + 1 < parsed.len() {
+            let issuer = &parsed[idx + 1];
+            if cert.issuer() != issuer.subject() {
+                return Err(invalid(format!(
+                    "certificate {idx} issuer does not match parent subject"
+                )));
+            }
+            cert.verify_signature(Some(issuer.public_key()))
+                .map_err(|_| invalid(format!("certificate {idx} signature verification failed")))?;
+        }
+        if idx == 0 {
+            if check_not_ca_leaf
+                && cert
+                    .basic_constraints()
+                    .map_err(|_| invalid("certificate 0 has malformed basic constraints"))?
+                    .is_some_and(|constraints| constraints.value.ca)
+            {
+                return Err(invalid("the attested leaf certificate must not be a CA"));
+            }
+        } else {
+            require_ca(cert, idx, idx - 1)?;
+        }
+    }
+
+    let mut anchor_pins: HashSet<String> = trusted_root_spkis
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut parsed_anchors: Vec<X509Certificate<'_>> = Vec::with_capacity(trusted_root_ders.len());
+    for der in trusted_root_ders {
+        if let Ok((rest, cert)) = X509Certificate::from_der(der)
+            && rest.is_empty()
+        {
+            anchor_pins.insert(spki_fingerprint(cert.public_key().raw));
+            parsed_anchors.push(cert);
+        }
+    }
+
+    let last = parsed.last().expect("non-empty chain");
+    let root_spki_sha256 = if last.issuer() == last.subject() && ders.len() >= 2 {
+        last.verify_signature(Some(last.public_key()))
+            .map_err(|_| invalid("root self-signature verification failed"))?;
+        let root_fp = spki_fingerprint(last.public_key().raw);
+        let pinned = anchor_pins
+            .iter()
+            .any(|pin| constant_time_eq(pin.as_bytes(), root_fp.as_bytes()));
+        if !pinned {
+            return Err(invalid(format!("untrusted attestation root {root_fp}")));
+        }
+        root_fp
+    } else if let Some(anchor) = parsed_anchors.iter().find(|anchor| {
+        anchor.subject() == last.issuer()
+            && anchor.validity().is_valid_at(now)
+            && require_ca(anchor, ders.len(), ders.len() - 1).is_ok()
+            && last.verify_signature(Some(anchor.public_key())).is_ok()
+    }) {
+        spki_fingerprint(anchor.public_key().raw)
+    } else {
+        let candidate_fp = spki_fingerprint(last.public_key().raw);
+        return Err(invalid(format!(
+            "untrusted attestation root {candidate_fp}"
+        )));
+    };
+
+    let cert_serials: Vec<String> = parsed
+        .iter()
+        .map(|cert| revocation::serial_from_bytes(cert.raw_serial()))
+        .collect();
+
+    Ok(VerifiedChain {
+        root_spki_sha256,
+        cert_serials,
+    })
 }
 
 /// KeyMaster / KeyMint security levels.
@@ -212,7 +330,11 @@ fn has_attestation_extension(cert: &X509Certificate<'_>, oid: &Oid<'_>) -> bool 
 
 /// An issuing certificate must be a CA allowed to sign certificates. `cas_below` is the number
 /// of CA certificates between it and the leaf (for the path length constraint).
-fn require_ca(cert: &X509Certificate<'_>, idx: usize, cas_below: usize) -> Result<(), HwKeyError> {
+pub(crate) fn require_ca(
+    cert: &X509Certificate<'_>,
+    idx: usize,
+    cas_below: usize,
+) -> Result<(), HwKeyError> {
     let constraints = cert
         .basic_constraints()
         .map_err(|_| invalid(format!("certificate {idx} has malformed basic constraints")))?
@@ -242,7 +364,7 @@ fn require_ca(cert: &X509Certificate<'_>, idx: usize, cas_below: usize) -> Resul
 }
 
 /// Whether two SPKI encodings hold the same P-256 public key.
-fn same_p256_key(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn same_p256_key(a: &[u8], b: &[u8]) -> bool {
     match (
         PublicKey::from_public_key_der(a),
         PublicKey::from_public_key_der(b),
@@ -451,83 +573,6 @@ fn verify_android_attestation(
     })
 }
 
-fn parse_tpm_ek_cert(certs_b64: &[String]) -> Result<AttestationOutcome, HwKeyError> {
-    let ders = decode_cert_chain(certs_b64)?;
-    let (_, leaf) = X509Certificate::from_der(&ders[0])
-        .map_err(|_| HwKeyError::InvalidAttestation("malformed TPM EK certificate".into()))?;
-    let cert_sha256 = hex_lower(&Sha256::digest(&ders[0]));
-    Ok(AttestationOutcome {
-        status: HardwareKeyAttestationStatus::Reported,
-        format: Some("tpm_ek_cert".into()),
-        details: Some(json!({
-            "subject": leaf.subject().to_string(),
-            "issuer": leaf.issuer().to_string(),
-            "serial_hex": leaf.raw_serial_as_string(),
-            "cert_sha256": cert_sha256,
-            "chain_length": ders.len(),
-            "verified": false,
-            "unverified_reason": "platform attestation verification not yet implemented; backing is self-reported",
-        })),
-    })
-}
-
-fn parse_apple_app_attest(obj_b64: Option<&str>) -> Result<AttestationOutcome, HwKeyError> {
-    let Some(obj_b64) = obj_b64 else {
-        return Err(HwKeyError::InvalidAttestation(
-            "apple_app_attest requires attestation_object_b64".into(),
-        ));
-    };
-    if obj_b64.is_empty() || obj_b64.len() > MAX_ATTEST_OBJ_B64_LEN {
-        return Err(HwKeyError::InvalidAttestation(
-            "attestation object size out of range".into(),
-        ));
-    }
-    let raw = BASE64
-        .decode(obj_b64.trim())
-        .map_err(|_| HwKeyError::InvalidAttestation("invalid attestation object base64".into()))?;
-    if raw.len() > MAX_ATTEST_OBJ_LEN {
-        return Err(HwKeyError::InvalidAttestation(
-            "attestation object exceeds 32 KiB".into(),
-        ));
-    }
-    let cbor: CborValue = serde_cbor::from_slice(&raw)
-        .map_err(|_| HwKeyError::InvalidAttestation("malformed Apple App Attest CBOR".into()))?;
-    let CborValue::Map(map) = cbor else {
-        return Err(HwKeyError::InvalidAttestation(
-            "Apple App Attest object must be a CBOR map".into(),
-        ));
-    };
-    let mut fields = BTreeMap::new();
-    for (k, v) in &map {
-        if let CborValue::Text(key) = k {
-            fields.insert(key.as_str(), v);
-        }
-    }
-    let fmt = match fields.get("fmt") {
-        Some(CborValue::Text(s)) => s.clone(),
-        _ => {
-            return Err(HwKeyError::InvalidAttestation(
-                "Apple App Attest missing fmt".into(),
-            ));
-        }
-    };
-    if !fields.contains_key("attStmt") || !fields.contains_key("authData") {
-        return Err(HwKeyError::InvalidAttestation(
-            "Apple App Attest missing attStmt or authData".into(),
-        ));
-    }
-    Ok(AttestationOutcome {
-        status: HardwareKeyAttestationStatus::Reported,
-        format: Some("apple_app_attest".into()),
-        details: Some(json!({
-            "fmt": fmt,
-            "object_sha256": hex_lower(&Sha256::digest(&raw)),
-            "verified": false,
-            "unverified_reason": "platform attestation verification not yet implemented; backing is self-reported",
-        })),
-    })
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AndroidRootOfTrust {
     device_locked: bool,
@@ -565,14 +610,14 @@ struct AndroidKeyDescription {
 
 /// One DER element: the identifier octet's class and constructed bits, the tag number (also
 /// in the high-tag-number form, as Android uses for tags above 30), the value and the rest.
-struct Element<'a> {
-    class_bits: u8,
-    tag: u32,
-    value: &'a [u8],
-    rest: &'a [u8],
+pub(crate) struct Element<'a> {
+    pub(crate) class_bits: u8,
+    pub(crate) tag: u32,
+    pub(crate) value: &'a [u8],
+    pub(crate) rest: &'a [u8],
 }
 
-fn read_element(input: &[u8]) -> Result<Element<'_>, HwKeyError> {
+pub(crate) fn read_element(input: &[u8]) -> Result<Element<'_>, HwKeyError> {
     let (&first, mut rest) = input
         .split_first()
         .ok_or_else(|| invalid("truncated DER element"))?;
@@ -623,7 +668,7 @@ fn read_element(input: &[u8]) -> Result<Element<'_>, HwKeyError> {
 }
 
 /// Reads one universal element with identifier octet `expected`.
-fn read_universal<'a>(
+pub(crate) fn read_universal<'a>(
     input: &'a [u8],
     expected: u8,
     what: &str,

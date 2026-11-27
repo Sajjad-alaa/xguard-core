@@ -99,10 +99,8 @@ describe('hardware key attestation controls in the posture modal', () => {
     );
     // Linux has no minimum backing: no attestation option.
     expect(screen.queryByTestId('field-linux_hardware_key_attested')).toBeNull();
-    // The help text says what is verified and what is only reported.
+    // The help text explains verification support per OS accurately.
     expect(screen.getByText(/Core verifies Android Key Attestation/)).toBeInTheDocument();
-    expect(
-      screen.getByText(/Core does not verify TPM or Apple attestations yet/),
-    ).toBeInTheDocument();
+    expect(screen.getByText(/Core verifies TPM 2.0 TPM2_Certify/)).toBeInTheDocument();
   });
 });

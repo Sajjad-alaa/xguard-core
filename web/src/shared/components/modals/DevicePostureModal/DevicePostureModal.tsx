@@ -152,6 +152,14 @@ const HardwareIdentitySection = ({
               />
             </div>
           </div>
+          {hwkey.attestation_format && (
+            <div className="hardware-row">
+              <span className="hardware-label">
+                {m.posture_device_hwkey_attestation_format()}
+              </span>
+              <code>{hwkey.attestation_format}</code>
+            </div>
+          )}
           <div className="hardware-row">
             <span className="hardware-label">{m.posture_device_hwkey_registered()}</span>
             <span>

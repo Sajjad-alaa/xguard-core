@@ -156,6 +156,15 @@ struct Nonce {
     expires: Instant,
 }
 
+/// Cached active hardware key material for verifying continuous posture heartbeats.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CachedHardwareKey {
+    pub public_key_spki: Vec<u8>,
+    pub fingerprint: String,
+    pub attestation_format: Option<String>,
+    pub attestation_details: Option<serde_json::Value>,
+}
+
 /// One monitored session (or a quarantined device without a session).
 #[derive(Clone, Debug)]
 pub struct SessionState {
@@ -164,8 +173,9 @@ pub struct SessionState {
     pub settings: Settings,
     /// Digests of the device's polling tokens, once a challenge authenticated the device.
     token_digests: Vec<String>,
-    /// Active hardware-bound P-256 public key SPKI DER and SHA-256 hex fingerprint, if enrolled.
-    pub(crate) hardware_key: Option<(Vec<u8>, String)>,
+    /// Active hardware-bound P-256 public key SPKI DER, SHA-256 hex fingerprint, and attestation
+    /// metadata, if enrolled.
+    pub(crate) hardware_key: Option<CachedHardwareKey>,
     nonce: Option<Nonce>,
     pub last_sequence: u64,
     /// Digest of the facts last evaluated.
@@ -467,8 +477,8 @@ impl Store {
         }
     }
 
-    /// Stores or clears the cached active hardware key `(spki_der, fingerprint)` for `key`.
-    pub fn set_hardware_key(&mut self, key: &Key, hardware_key: Option<(Vec<u8>, String)>) {
+    /// Stores or clears the cached active hardware key material for `key`.
+    pub fn set_hardware_key(&mut self, key: &Key, hardware_key: Option<CachedHardwareKey>) {
         if let Some(state) = self.sessions.get_mut(key) {
             state.hardware_key = hardware_key;
         }

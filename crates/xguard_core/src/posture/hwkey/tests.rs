@@ -9,7 +9,8 @@ use super::{
     CHALLENGE_TTL, HwKeyChallengeStore, HwKeyError, MAX_SIGN_CHALLENGES_PER_DEVICE,
     SIGN_CHALLENGE_TTL, SIGN_CHALLENGE_WINDOW, SIGN_CHALLENGES_PER_WINDOW,
     SIGNATURE_FAILURE_LOG_INTERVAL, SignPurpose, connect_message, mfa_start_message,
-    parse_spki_p256, register_message, report_message, rotate_message, verify_signature,
+    parse_spki_p256, register_message, report_message, rotate_message,
+    verify_apple_app_attest_assertion, verify_device_signature, verify_signature,
 };
 
 #[test]
@@ -263,4 +264,98 @@ fn signature_failures_are_logged_on_change_only() {
     // A valid signature ends the failing state: the next failure is a change again.
     store.signature_succeeded(1);
     assert_eq!(store.should_log_signature_failure(1, "bad", t0), Some(0));
+}
+
+#[test]
+fn apple_app_attest_cbor_assertion_verifies_and_rejects_mismatches() {
+    use sha2::{Digest, Sha256};
+
+    let sk = SigningKey::random(&mut OsRng);
+    let spki_der = p256::pkcs8::EncodePublicKey::to_public_key_der(sk.verifying_key())
+        .unwrap()
+        .as_bytes()
+        .to_vec();
+    let app_id = "82GZ7KN29J.local.xguard.mobile";
+    let rp_id_hash = Sha256::digest(app_id.as_bytes());
+    let rp_id_hash_hex = super::hex_lower(rp_id_hash.as_slice());
+    let msg = report_message(5, "wg-pub", &"a".repeat(64), 3, &"b".repeat(64));
+
+    let make_assertion = |rp_hash: &[u8], counter: u32, payload: &[u8]| {
+        let mut auth_data = Vec::with_capacity(37);
+        auth_data.extend_from_slice(rp_hash);
+        auth_data.push(0x01); // UP flag
+        auth_data.extend_from_slice(&counter.to_be_bytes());
+        let client_data_hash = Sha256::digest(payload);
+        let mut signed = Vec::with_capacity(auth_data.len() + 32);
+        signed.extend_from_slice(&auth_data);
+        signed.extend_from_slice(&client_data_hash);
+        let sig: p256::ecdsa::DerSignature = sk.sign(&signed);
+        let mut map = std::collections::BTreeMap::new();
+        map.insert(
+            serde_cbor::Value::Text("authenticatorData".into()),
+            serde_cbor::Value::Bytes(auth_data),
+        );
+        map.insert(
+            serde_cbor::Value::Text("signature".into()),
+            serde_cbor::Value::Bytes(sig.as_bytes().to_vec()),
+        );
+        BASE64.encode(serde_cbor::to_vec(&serde_cbor::Value::Map(map)).unwrap())
+    };
+
+    let good_b64 = make_assertion(rp_id_hash.as_slice(), 1, &msg);
+    verify_apple_app_attest_assertion(&spki_der, &rp_id_hash_hex, &msg, &good_b64).unwrap();
+    let details = serde_json::json!({ "rp_id_hash": rp_id_hash_hex });
+    verify_device_signature(
+        &spki_der,
+        Some("apple_app_attest"),
+        Some(&details),
+        &msg,
+        &good_b64,
+    )
+    .unwrap();
+
+    // Non-AppAttest key must refuse CBOR assertions.
+    assert!(
+        verify_device_signature(&spki_der, Some("tpm2_certify"), Some(&details), &msg, &good_b64)
+            .is_err()
+    );
+
+    // Wrong rpIdHash fails.
+    let bad_rp = make_assertion(&[0x99; 32], 1, &msg);
+    assert!(
+        verify_device_signature(
+            &spki_der,
+            Some("apple_app_attest"),
+            Some(&details),
+            &msg,
+            &bad_rp,
+        )
+        .is_err()
+    );
+
+    // Zero counter fails for assertions.
+    let zero_ctr = make_assertion(rp_id_hash.as_slice(), 0, &msg);
+    assert!(
+        verify_device_signature(
+            &spki_der,
+            Some("apple_app_attest"),
+            Some(&details),
+            &msg,
+            &zero_ctr,
+        )
+        .is_err()
+    );
+
+    // Tampered message fails.
+    let tampered = report_message(5, "wg-pub", &"a".repeat(64), 4, &"b".repeat(64));
+    assert!(
+        verify_device_signature(
+            &spki_der,
+            Some("apple_app_attest"),
+            Some(&details),
+            &tampered,
+            &good_b64,
+        )
+        .is_err()
+    );
 }

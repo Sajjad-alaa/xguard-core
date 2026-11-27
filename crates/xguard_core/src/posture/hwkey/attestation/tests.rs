@@ -769,36 +769,505 @@ fn root_of_trust_and_app_id_are_enforced() {
         "allowed XGuard Android app",
     );
 
-    // Apple App Attest and TPM EK certs are recorded as Reported and explicitly labeled unverified.
-    let mut cbor_map = std::collections::BTreeMap::new();
-    cbor_map.insert(
-        serde_cbor::Value::Text("fmt".into()),
-        serde_cbor::Value::Text("apple-appattest".into()),
-    );
-    cbor_map.insert(
-        serde_cbor::Value::Text("attStmt".into()),
-        serde_cbor::Value::Map(Default::default()),
-    );
-    cbor_map.insert(
-        serde_cbor::Value::Text("authData".into()),
-        serde_cbor::Value::Bytes(vec![1, 2, 3]),
-    );
-    let app_att = HardwareKeyAttestation {
-        format: "apple_app_attest".into(),
-        certificate_chain_b64: vec![],
-        attestation_object_b64: Some(
-            BASE64.encode(serde_cbor::to_vec(&serde_cbor::Value::Map(cbor_map)).unwrap()),
-        ),
+    // TPM EK certificates continue to record Reported with verified: false until paired with
+    // TPM2_Certify + configured TPM CA roots.
+    let ek_root = Signer::root();
+    let ek_leaf = ek_root.sign(params("TPM EK", None, false));
+    let ek_att = HardwareKeyAttestation {
+        format: "tpm_ek_cert".into(),
+        certificate_chain_b64: vec![BASE64.encode(ek_leaf.cert.der())],
+        attestation_object_b64: None,
     };
-    let apple_out = verify_attestation_with_status(
+    let ek_out = verify_attestation_with_status(
         &[],
         &challenge(),
-        HardwareKeyBacking::SecureEnclave,
-        Some(&app_att),
+        HardwareKeyBacking::Tpm,
+        Some(&ek_att),
         &[],
         None,
     )
     .unwrap();
-    assert_eq!(apple_out.status, HardwareKeyAttestationStatus::Reported);
-    assert_eq!(apple_out.details.unwrap()["verified"], false);
+    assert_eq!(ek_out.status, HardwareKeyAttestationStatus::Reported);
+    assert_eq!(ek_out.details.unwrap()["verified"], false);
+}
+
+#[test]
+fn embedded_apple_root_pem_decodes_cleanly() {
+    let der = super::apple::apple_root_der();
+    let (_, cert) = x509_parser::parse_x509_certificate(der).unwrap();
+    assert_eq!(
+        spki_fingerprint(cert.public_key().raw),
+        "1ae751fd29896d0f1f13fe226c063f445d40d8938acc6245c251ecc0679330bd"
+    );
+}
+
+fn build_apple_auth_data(
+    app_id: &str,
+    flags: u8,
+    sign_count: u32,
+    aaguid: &[u8; 16],
+    cred_id: &[u8],
+) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+
+    let mut out = Vec::new();
+    out.extend_from_slice(&Sha256::digest(app_id.as_bytes()));
+    out.push(flags);
+    out.extend_from_slice(&sign_count.to_be_bytes());
+    out.extend_from_slice(aaguid);
+    out.extend_from_slice(&(cred_id.len() as u16).to_be_bytes());
+    out.extend_from_slice(cred_id);
+    out
+}
+
+fn build_apple_attestation_object(
+    fmt: &str,
+    auth_data: &[u8],
+    certs: &[&Signer],
+) -> String {
+    let mut att_stmt = std::collections::BTreeMap::new();
+    att_stmt.insert(
+        serde_cbor::Value::Text("x5c".into()),
+        serde_cbor::Value::Array(
+            certs
+                .iter()
+                .map(|s| serde_cbor::Value::Bytes(s.cert.der().to_vec()))
+                .collect(),
+        ),
+    );
+    let mut map = std::collections::BTreeMap::new();
+    map.insert(
+        serde_cbor::Value::Text("fmt".into()),
+        serde_cbor::Value::Text(fmt.into()),
+    );
+    map.insert(
+        serde_cbor::Value::Text("attStmt".into()),
+        serde_cbor::Value::Map(att_stmt),
+    );
+    map.insert(
+        serde_cbor::Value::Text("authData".into()),
+        serde_cbor::Value::Bytes(auth_data.to_vec()),
+    );
+    BASE64.encode(serde_cbor::to_vec(&serde_cbor::Value::Map(map)).unwrap())
+}
+
+fn apple_leaf_with_nonce(issuer: &Signer, nonce_digest: &[u8]) -> Signer {
+    let mut leaf_params = params("Apple App Attest Key", None, false);
+    // ASN.1 SEQUENCE { [1] EXPLICIT OCTET STRING(32) }
+    let ext_der = der_tlv(0x30, &explicit(1, &der_tlv(0x04, nonce_digest)));
+    leaf_params
+        .custom_extensions
+        .push(CustomExtension::from_oid_content(
+            &[1, 2, 840, 113635, 100, 8, 2],
+            ext_der,
+        ));
+    issuer.sign(leaf_params)
+}
+
+#[test]
+fn apple_app_attest_verifies_root_omitted_chain_and_rejects_forgeries() {
+    use sha2::{Digest, Sha256};
+
+    let root = Signer::root();
+    let intermediate = root.sign(params(
+        "Apple App Attestation CA 1",
+        Some(BasicConstraints::Unconstrained),
+        true,
+    ));
+    let app_id = "82GZ7KN29J.local.xguard.mobile";
+    let nonce = challenge();
+    let client_data_hash = Sha256::digest(nonce.as_bytes());
+    let nonce_digest = |auth_data: &[u8]| -> [u8; 32] {
+        let mut combined = Vec::with_capacity(auth_data.len() + 32);
+        combined.extend_from_slice(auth_data);
+        combined.extend_from_slice(&client_data_hash);
+        Sha256::digest(&combined).into()
+    };
+
+    // Derive target leaf SPKI from a leaf cert signed over matching nonce: wait — in Apple App
+    // Attest, credId = SHA256(uncompressed_point) AND nonce_digest includes authData (which
+    // includes credId), so compute leaf key first? Notice `Signer::sign` generates a fresh
+    // KeyPair inside `Signer::sign`, so construct leaf with explicit keypair so credId & SPKI match!
+    let leaf_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+    let leaf_tmp = params("tmp", None, false).self_signed(&leaf_key).unwrap();
+    let (_, parsed_spki_key) = x509_parser::parse_x509_certificate(leaf_tmp.der()).unwrap();
+    let leaf_spki = parsed_spki_key.public_key().raw.to_vec();
+    let cred_id = Sha256::digest(&leaf_spki[26..91]);
+
+    let prod_aaguid = *b"appattest\x00\x00\x00\x00\x00\x00\x00";
+    let auth_data = build_apple_auth_data(app_id, 0x41, 0, &prod_aaguid, cred_id.as_slice());
+    let expected_nonce = nonce_digest(&auth_data);
+
+    let mut leaf_params = params("Apple App Attest Key", None, false);
+    leaf_params
+        .custom_extensions
+        .push(CustomExtension::from_oid_content(
+            &[1, 2, 840, 113635, 100, 8, 2],
+            der_tlv(0x30, &explicit(1, &der_tlv(0x04, &expected_nonce))),
+        ));
+    let issuer = Issuer::new(intermediate.params.clone(), &intermediate.key);
+    let leaf_cert = leaf_params.signed_by(&leaf_key, &issuer).unwrap();
+    let leaf = Signer {
+        cert: leaf_cert,
+        params: leaf_params,
+        key: leaf_key,
+    };
+
+    // Genuine 2-cert x5c [credCert, intermediate] anchored by out-of-band Apple root DER.
+    let obj_b64 = build_apple_attestation_object("apple-appattest", &auth_data, &[&leaf, &intermediate]);
+    let root_der = vec![root.cert.der().to_vec()];
+    let allowed = vec![app_id.to_owned()];
+
+    let out = super::apple::verify_apple_app_attest_with_config(
+        &leaf_spki,
+        &nonce,
+        HardwareKeyBacking::SecureEnclave,
+        Some(&obj_b64),
+        &root_der,
+        &allowed,
+        false,
+    )
+    .unwrap();
+    assert_eq!(out.status, HardwareKeyAttestationStatus::Verified);
+    assert_eq!(out.format.as_deref(), Some("apple_app_attest"));
+    let details = out.details.unwrap();
+    assert_eq!(details["verified"], true);
+    assert_eq!(details["environment"], "production");
+    assert_eq!(details["app_id"], app_id);
+    assert_eq!(details["root_spki_sha256"], root_pin(&root));
+
+    // Wrong backing is rejected.
+    assert_refused(
+        super::apple::verify_apple_app_attest_with_config(
+            &leaf_spki,
+            &nonce,
+            HardwareKeyBacking::Tpm,
+            Some(&obj_b64),
+            &root_der,
+            &allowed,
+            false,
+        ),
+        "secure_enclave",
+    );
+
+    // Wrong nonce is rejected.
+    assert_refused(
+        super::apple::verify_apple_app_attest_with_config(
+            &leaf_spki,
+            &"b".repeat(64),
+            HardwareKeyBacking::SecureEnclave,
+            Some(&obj_b64),
+            &root_der,
+            &allowed,
+            false,
+        ),
+        "nonce mismatch",
+    );
+
+    // Wrong App ID is rejected.
+    assert_refused(
+        super::apple::verify_apple_app_attest_with_config(
+            &leaf_spki,
+            &nonce,
+            HardwareKeyBacking::SecureEnclave,
+            Some(&obj_b64),
+            &root_der,
+            &["TEAM.other.app".to_owned()],
+            false,
+        ),
+        "rpIdHash",
+    );
+
+    // Untrusted root is rejected.
+    let other_root = Signer::root();
+    assert_refused(
+        super::apple::verify_apple_app_attest_with_config(
+            &leaf_spki,
+            &nonce,
+            HardwareKeyBacking::SecureEnclave,
+            Some(&obj_b64),
+            &[other_root.cert.der().to_vec()],
+            &allowed,
+            false,
+        ),
+        "untrusted attestation root",
+    );
+
+    // Non-zero signCount is rejected.
+    let bad_ctr_auth = build_apple_auth_data(app_id, 0x41, 1, &prod_aaguid, cred_id.as_slice());
+    let bad_ctr_leaf = apple_leaf_with_nonce(&intermediate, &nonce_digest(&bad_ctr_auth));
+    let bad_ctr_spki = bad_ctr_leaf.spki();
+    let bad_ctr_obj =
+        build_apple_attestation_object("apple-appattest", &bad_ctr_auth, &[&bad_ctr_leaf, &intermediate]);
+    assert_refused(
+        super::apple::verify_apple_app_attest_with_config(
+            &bad_ctr_spki,
+            &nonce,
+            HardwareKeyBacking::SecureEnclave,
+            Some(&bad_ctr_obj),
+            &root_der,
+            &allowed,
+            false,
+        ),
+        "signCount",
+    );
+
+    // Development AAGUID rejected unless allow_dev = true.
+    let dev_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+    let dev_tmp = params("tmp2", None, false).self_signed(&dev_key).unwrap();
+    let (_, dev_parsed) = x509_parser::parse_x509_certificate(dev_tmp.der()).unwrap();
+    let dev_spki = dev_parsed.public_key().raw.to_vec();
+    let dev_cred_id = Sha256::digest(&dev_spki[26..91]);
+    let dev_auth = build_apple_auth_data(app_id, 0x41, 0, b"appattestdevelop", dev_cred_id.as_slice());
+    let mut dev_leaf_params = params("Apple Dev Key", None, false);
+    dev_leaf_params
+        .custom_extensions
+        .push(CustomExtension::from_oid_content(
+            &[1, 2, 840, 113635, 100, 8, 2],
+            der_tlv(0x30, &explicit(1, &der_tlv(0x04, &nonce_digest(&dev_auth)))),
+        ));
+    let dev_leaf = Signer {
+        cert: dev_leaf_params.clone().signed_by(&dev_key, &issuer).unwrap(),
+        params: dev_leaf_params,
+        key: dev_key,
+    };
+    let dev_obj = build_apple_attestation_object("apple-appattest", &dev_auth, &[&dev_leaf, &intermediate]);
+    assert_refused(
+        super::apple::verify_apple_app_attest_with_config(
+            &dev_spki,
+            &nonce,
+            HardwareKeyBacking::SecureEnclave,
+            Some(&dev_obj),
+            &root_der,
+            &allowed,
+            false,
+        ),
+        "development environment",
+    );
+    let dev_out = super::apple::verify_apple_app_attest_with_config(
+        &dev_spki,
+        &nonce,
+        HardwareKeyBacking::SecureEnclave,
+        Some(&dev_obj),
+        &root_der,
+        &allowed,
+        true,
+    )
+    .unwrap();
+    assert_eq!(dev_out.details.unwrap()["environment"], "development");
+}
+
+fn build_tpm_pub_area(attrs: u32, x: &[u8], y: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&0x0023u16.to_be_bytes()); // TPM_ALG_ECC
+    out.extend_from_slice(&0x000Bu16.to_be_bytes()); // TPM_ALG_SHA256
+    out.extend_from_slice(&attrs.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes()); // authPolicy empty
+    out.extend_from_slice(&0x0010u16.to_be_bytes()); // NULL symmetric
+    out.extend_from_slice(&0x0018u16.to_be_bytes()); // ECDSA
+    out.extend_from_slice(&0x000Bu16.to_be_bytes()); // SHA256
+    out.extend_from_slice(&0x0003u16.to_be_bytes()); // NIST P-256
+    out.extend_from_slice(&0x0010u16.to_be_bytes()); // NULL KDF
+    out.extend_from_slice(&(x.len() as u16).to_be_bytes());
+    out.extend_from_slice(x);
+    out.extend_from_slice(&(y.len() as u16).to_be_bytes());
+    out.extend_from_slice(y);
+    out
+}
+
+fn build_tpms_attest_certify(extra_data: &[u8], name: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&0xFF54_4347u32.to_be_bytes()); // TPM_GENERATED_VALUE
+    out.extend_from_slice(&0x8017u16.to_be_bytes()); // TPM_ST_ATTEST_CERTIFY
+    out.extend_from_slice(&4u16.to_be_bytes());
+    out.extend_from_slice(b"akqn");
+    out.extend_from_slice(&(extra_data.len() as u16).to_be_bytes());
+    out.extend_from_slice(extra_data);
+    out.extend_from_slice(&[0u8; 17]); // clockInfo
+    out.extend_from_slice(&0x0001_0002_0003_0004u64.to_be_bytes()); // firmwareVersion
+    out.extend_from_slice(&(name.len() as u16).to_be_bytes());
+    out.extend_from_slice(name);
+    out.extend_from_slice(&4u16.to_be_bytes());
+    out.extend_from_slice(b"objq");
+    out
+}
+
+fn build_tpm_cbor(cert_info: &[u8], sig: &[u8], pub_area: &[u8]) -> String {
+    let mut map = std::collections::BTreeMap::new();
+    map.insert(
+        serde_cbor::Value::Text("ver".into()),
+        serde_cbor::Value::Text("2.0".into()),
+    );
+    map.insert(
+        serde_cbor::Value::Text("certInfo".into()),
+        serde_cbor::Value::Bytes(cert_info.to_vec()),
+    );
+    map.insert(
+        serde_cbor::Value::Text("sig".into()),
+        serde_cbor::Value::Bytes(sig.to_vec()),
+    );
+    map.insert(
+        serde_cbor::Value::Text("pubArea".into()),
+        serde_cbor::Value::Bytes(pub_area.to_vec()),
+    );
+    BASE64.encode(serde_cbor::to_vec(&serde_cbor::Value::Map(map)).unwrap())
+}
+
+#[test]
+fn tpm2_certify_verifies_ecdsa_and_rsa_ak_chains_and_enforces_security_checks() {
+    use p256::ecdsa::signature::Signer as _;
+    use rsa::{
+        Pkcs1v15Sign, Pss, RsaPrivateKey,
+        pkcs8::{EncodePrivateKey, LineEnding},
+        sha2::Digest as _,
+    };
+    use sha2::{Digest, Sha256};
+
+    let root = Signer::root();
+    let ak_ec = root.sign(params("TPM ECDSA AK", None, false));
+
+    let attested_sk = p256::ecdsa::SigningKey::random(&mut rand::rngs::OsRng);
+    let attested_spki = p256::pkcs8::EncodePublicKey::to_public_key_der(attested_sk.verifying_key())
+        .unwrap()
+        .as_bytes()
+        .to_vec();
+    let attrs = (1 << 1) | (1 << 4) | (1 << 5) | (1 << 18); // FIXED_TPM | FIXED_PARENT | SENSITIVE_DATA_ORIGIN | SIGN_ENCRYPT
+    let pub_area = build_tpm_pub_area(attrs, &attested_spki[27..59], &attested_spki[59..91]);
+    let mut name = vec![0x00, 0x0B];
+    name.extend_from_slice(&Sha256::digest(&pub_area));
+
+    let nonce = challenge();
+    let extra_data = Sha256::digest(nonce.as_bytes());
+    let cert_info = build_tpms_attest_certify(extra_data.as_slice(), &name);
+
+    // Sign certInfo with ak_ec's P-256 key.
+    let ak_sk = p256::SecretKey::from_sec1_pem(&ak_ec.key.serialize_pem())
+        .or_else(|_| p256::pkcs8::DecodePrivateKey::from_pkcs8_pem(&ak_ec.key.serialize_pem()))
+        .unwrap();
+    let ak_signing = p256::ecdsa::SigningKey::from(ak_sk);
+    let sig_fixed: p256::ecdsa::Signature = ak_signing.sign(&cert_info);
+    let sig_bytes_raw = sig_fixed.to_bytes();
+    let mut tpm_sig_ec = Vec::new();
+    tpm_sig_ec.extend_from_slice(&0x0018u16.to_be_bytes());
+    tpm_sig_ec.extend_from_slice(&0x000Bu16.to_be_bytes());
+    tpm_sig_ec.extend_from_slice(&32u16.to_be_bytes());
+    tpm_sig_ec.extend_from_slice(&sig_bytes_raw[..32]);
+    tpm_sig_ec.extend_from_slice(&32u16.to_be_bytes());
+    tpm_sig_ec.extend_from_slice(&sig_bytes_raw[32..64]);
+
+    let store = super::tpm::TpmTrustStore {
+        root_ders: vec![root.cert.der().to_vec()],
+        root_spki_sha256: vec![root_pin(&root)],
+    };
+    let certs_b64 = vec![
+        BASE64.encode(ak_ec.cert.der()),
+        BASE64.encode(root.cert.der()),
+    ];
+    let obj_b64 = build_tpm_cbor(&cert_info, &tpm_sig_ec, &pub_area);
+
+    let out = super::tpm::verify_tpm2_certify_with_store(
+        &attested_spki,
+        &nonce,
+        HardwareKeyBacking::Tpm,
+        &certs_b64,
+        Some(&obj_b64),
+        &store,
+    )
+    .unwrap();
+    assert_eq!(out.status, HardwareKeyAttestationStatus::Verified);
+    assert_eq!(out.format.as_deref(), Some("tpm2_certify"));
+    assert_eq!(out.details.unwrap()["verified"], true);
+
+    // PEM parser extracts root CA cleanly.
+    let pem_certs = super::tpm::parse_pem_certs(&root.cert.pem()).unwrap();
+    assert_eq!(pem_certs, vec![root.cert.der().to_vec()]);
+
+    // Unconfigured TPM store fails closed.
+    assert_refused(
+        super::tpm::verify_tpm2_certify_with_store(
+            &attested_spki,
+            &nonce,
+            HardwareKeyBacking::Tpm,
+            &certs_b64,
+            Some(&obj_b64),
+            &super::tpm::TpmTrustStore::default(),
+        ),
+        "no trusted TPM",
+    );
+
+    // Exportable / missing FIXED_TPM attribute fails.
+    let weak_pub = build_tpm_pub_area(1 << 18, &attested_spki[27..59], &attested_spki[59..91]);
+    let mut weak_name = vec![0x00, 0x0B];
+    weak_name.extend_from_slice(&Sha256::digest(&weak_pub));
+    let weak_cert_info = build_tpms_attest_certify(extra_data.as_slice(), &weak_name);
+    let weak_sig: p256::ecdsa::Signature = ak_signing.sign(&weak_cert_info);
+    let weak_raw = weak_sig.to_bytes();
+    let mut weak_tpm_sig = vec![0x00, 0x18, 0x00, 0x0B, 0x00, 32];
+    weak_tpm_sig.extend_from_slice(&weak_raw[..32]);
+    weak_tpm_sig.extend_from_slice(&[0x00, 32]);
+    weak_tpm_sig.extend_from_slice(&weak_raw[32..64]);
+    let weak_obj = build_tpm_cbor(&weak_cert_info, &weak_tpm_sig, &weak_pub);
+    assert_refused(
+        super::tpm::verify_tpm2_certify_with_store(
+            &attested_spki,
+            &nonce,
+            HardwareKeyBacking::Tpm,
+            &certs_b64,
+            Some(&weak_obj),
+            &store,
+        ),
+        "attributes",
+    );
+
+    // RSASSA and RSAPSS AK certs also verify cleanly.
+    let rsa_priv = RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048).unwrap();
+    let rsa_pem = rsa_priv.to_pkcs8_pem(LineEnding::LF).unwrap();
+    let rsa_kp = KeyPair::from_pem(rsa_pem.as_str()).unwrap();
+    let ak_rsa_params = params("TPM RSA AK", None, false);
+    let root_issuer = Issuer::new(root.params.clone(), &root.key);
+    let ak_rsa_cert = ak_rsa_params.signed_by(&rsa_kp, &root_issuer).unwrap();
+    let rsa_certs = vec![BASE64.encode(ak_rsa_cert.der())];
+    let cert_info_digest = rsa::sha2::Sha256::digest(&cert_info);
+
+    let rsassa_sig = rsa_priv
+        .sign_with_rng(
+            &mut rand::rngs::OsRng,
+            Pkcs1v15Sign::new::<rsa::sha2::Sha256>(),
+            cert_info_digest.as_slice(),
+        )
+        .unwrap();
+    let mut tpm_sig_rsassa = vec![0x00, 0x14, 0x00, 0x0B];
+    tpm_sig_rsassa.extend_from_slice(&(rsassa_sig.len() as u16).to_be_bytes());
+    tpm_sig_rsassa.extend_from_slice(&rsassa_sig);
+    let obj_rsassa = build_tpm_cbor(&cert_info, &tpm_sig_rsassa, &pub_area);
+    super::tpm::verify_tpm2_certify_with_store(
+        &attested_spki,
+        &nonce,
+        HardwareKeyBacking::Tpm,
+        &rsa_certs,
+        Some(&obj_rsassa),
+        &store,
+    )
+    .unwrap();
+
+    let rsapss_sig = rsa_priv
+        .sign_with_rng(
+            &mut rand::rngs::OsRng,
+            Pss::new::<rsa::sha2::Sha256>(),
+            cert_info_digest.as_slice(),
+        )
+        .unwrap();
+    let mut tpm_sig_rsapss = vec![0x00, 0x16, 0x00, 0x0B];
+    tpm_sig_rsapss.extend_from_slice(&(rsapss_sig.len() as u16).to_be_bytes());
+    tpm_sig_rsapss.extend_from_slice(&rsapss_sig);
+    let obj_rsapss = build_tpm_cbor(&cert_info, &tpm_sig_rsapss, &pub_area);
+    super::tpm::verify_tpm2_certify_with_store(
+        &attested_spki,
+        &nonce,
+        HardwareKeyBacking::Tpm,
+        &rsa_certs,
+        Some(&obj_rsapss),
+        &store,
+    )
+    .unwrap();
 }

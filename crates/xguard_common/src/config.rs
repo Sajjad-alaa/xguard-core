@@ -248,6 +248,33 @@ pub struct XGuardConfig {
     )]
     pub android_attestation_status_url: String,
 
+    /// Permitted Apple App Attest App IDs (`<TeamID>.<BundleID>`) verified against `rpIdHash`.
+    #[arg(
+        long,
+        env = "XGUARD_APPLE_ATTESTATION_APP_IDS",
+        value_delimiter = ',',
+        default_values_t = ["82GZ7KN29J.local.xguard.mobile".to_string()]
+    )]
+    pub apple_attestation_app_ids: Vec<String>,
+
+    /// Allow Apple App Attest development-environment (`appattestdevelop`) attestations.
+    #[arg(long, env = "XGUARD_APPLE_ATTESTATION_ALLOW_DEV", default_value_t = false)]
+    pub apple_attestation_allow_dev: bool,
+
+    /// Optional PEM bundle path of trusted TPM 2.0 Attestation Key / manufacturer root CA
+    /// certificates for verifying `tpm2_certify` device key attestations.
+    #[arg(long, env = "XGUARD_TPM_ATTESTATION_ROOTS_PATH")]
+    #[serde(default)]
+    pub tpm_attestation_roots_path: Option<String>,
+
+    /// Optional SPKI SHA-256 hex fingerprints (64 lowercase hex) of trusted TPM 2.0 root CAs.
+    #[arg(
+        long,
+        env = "XGUARD_TPM_ATTESTATION_ROOT_SPKI_SHA256",
+        value_delimiter = ','
+    )]
+    pub tpm_attestation_root_spki_sha256: Vec<String>,
+
     /// Reverse-proxy IPs or CIDRs trusted to supply `Forwarded` / `X-Forwarded-For` headers.
     /// When empty, only loopback proxy peers (`127.0.0.1` / `::1`) are trusted.
     #[arg(long, env = "XGUARD_TRUSTED_PROXIES", value_delimiter = ',')]
@@ -453,6 +480,10 @@ impl XGuardConfig {
             rate_limit_per_second: 0,
             rate_limit_burst: 0,
             android_attestation_status_url: String::new(),
+            apple_attestation_app_ids: vec!["82GZ7KN29J.local.xguard.mobile".to_owned()],
+            apple_attestation_allow_dev: false,
+            tpm_attestation_roots_path: None,
+            tpm_attestation_root_spki_sha256: Vec::new(),
             trusted_proxies: Vec::new(),
             geoip_db_path: None,
             geoip_overrides_path: None,

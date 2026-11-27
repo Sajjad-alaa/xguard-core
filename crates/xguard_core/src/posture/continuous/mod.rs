@@ -369,9 +369,12 @@ impl ContinuousPosture {
             self.remove_device(device.id);
             return Err(device_revoked_status());
         }
-        let active_hwkey = hwkey
-            .filter(|k| k.is_active())
-            .map(|k| (k.public_key_spki, k.fingerprint));
+        let active_hwkey = hwkey.filter(|k| k.is_active()).map(|k| state::CachedHardwareKey {
+            public_key_spki: k.public_key_spki,
+            fingerprint: k.fingerprint,
+            attestation_format: k.attestation_format,
+            attestation_details: k.attestation_details,
+        });
         let key = (device.id, request.location_id);
         let user = User::find_by_id(pool, device.user_id)
             .await
@@ -517,9 +520,14 @@ impl ContinuousPosture {
                         return Err(device_revoked_status());
                     }
                     Some(row) => {
-                        let pair = (row.public_key_spki, row.fingerprint);
-                        self.store().set_hardware_key(&key, Some(pair.clone()));
-                        Some(pair)
+                        let cached = state::CachedHardwareKey {
+                            public_key_spki: row.public_key_spki,
+                            fingerprint: row.fingerprint,
+                            attestation_format: row.attestation_format,
+                            attestation_details: row.attestation_details,
+                        };
+                        self.store().set_hardware_key(&key, Some(cached.clone()));
+                        Some(cached)
                     }
                     None => None,
                 }
@@ -527,10 +535,12 @@ impl ContinuousPosture {
             None => None,
         };
         let mut cached_verified_fp = None;
-        if let Some((spki, fp)) = hwkey {
+        if let Some(cached) = hwkey {
             if let Err(reason) = verify_report_signature(
-                &spki,
-                &fp,
+                &cached.public_key_spki,
+                &cached.fingerprint,
+                cached.attestation_format.as_deref(),
+                cached.attestation_details.as_ref(),
                 request.location_id,
                 &request.pubkey,
                 &request.nonce,
@@ -543,7 +553,7 @@ impl ContinuousPosture {
                     pool,
                     channels,
                     key,
-                    Some(fp),
+                    Some(cached.fingerprint),
                     ip,
                     reason.clone(),
                     now,
@@ -552,7 +562,7 @@ impl ContinuousPosture {
                 return Err(posture_signature_invalid_status(&reason));
             }
             self.hwkey_store.signature_succeeded(key.0);
-            cached_verified_fp = Some(fp);
+            cached_verified_fp = Some(cached.fingerprint);
         }
         let plan = self
             .store()
@@ -667,6 +677,8 @@ impl ContinuousPosture {
                 && let Err(reason) = verify_report_signature(
                     &key_row.public_key_spki,
                     &key_row.fingerprint,
+                    key_row.attestation_format.as_deref(),
+                    key_row.attestation_details.as_ref(),
                     location_id,
                     sig_ctx.pubkey,
                     sig_ctx.nonce,
@@ -759,8 +771,13 @@ impl ContinuousPosture {
         let active_hwkey_pair = hwkey
             .as_ref()
             .filter(|k| k.is_active())
-            .map(|k| (k.public_key_spki.clone(), k.fingerprint.clone()));
-        let active_hwkey_fp = active_hwkey_pair.as_ref().map(|(_, fp)| fp.clone());
+            .map(|k| state::CachedHardwareKey {
+                public_key_spki: k.public_key_spki.clone(),
+                fingerprint: k.fingerprint.clone(),
+                attestation_format: k.attestation_format.clone(),
+                attestation_details: k.attestation_details.clone(),
+            });
+        let active_hwkey_fp = active_hwkey_pair.as_ref().map(|k| k.fingerprint.clone());
 
         let (transition, action) = {
             let mut store = self.store();
@@ -992,7 +1009,7 @@ impl ContinuousPosture {
                 let store = self.store();
                 let state = store.get(&entry.key);
                 (
-                    state.and_then(|s| s.hardware_key.as_ref().map(|(_, fp)| fp.clone())),
+                    state.and_then(|s| s.hardware_key.as_ref().map(|k| k.fingerprint.clone())),
                     state.and_then(|s| s.last_ip),
                 )
             };
@@ -1109,6 +1126,8 @@ struct ReportSigContext<'a> {
 fn verify_report_signature(
     spki_der: &[u8],
     expected_fp: &str,
+    attestation_format: Option<&str>,
+    attestation_details: Option<&serde_json::Value>,
     location_id: Id,
     pubkey: &str,
     nonce: &str,
@@ -1127,7 +1146,14 @@ fn verify_report_signature(
         return Err("missing hardware key signature".to_owned());
     };
     let msg = hwkey::report_message(location_id, pubkey, nonce, sequence, effective_digest);
-    hwkey::verify_signature(spki_der, &msg, sig_b64).map_err(|err| err.to_string())
+    hwkey::verify_device_signature(
+        spki_der,
+        attestation_format,
+        attestation_details,
+        &msg,
+        sig_b64,
+    )
+    .map_err(|err| err.to_string())
 }
 
 impl ContinuousPosture {

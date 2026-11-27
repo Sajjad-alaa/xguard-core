@@ -1220,8 +1220,14 @@ impl ClientMfaServer {
                 )
             }
         };
-        hwkey::verify_signature(&key_row.public_key_spki, &msg, &sig.signature)
-            .map_err(|err| err.to_string())
+        hwkey::verify_device_signature(
+            &key_row.public_key_spki,
+            key_row.attestation_format.as_deref(),
+            key_row.attestation_details.as_ref(),
+            &msg,
+            &sig.signature,
+        )
+        .map_err(|err| err.to_string())
     }
 
     /// Issues a single-use nonce for signing a posture connect, an MFA start or a key rotation
@@ -1346,17 +1352,15 @@ impl ClientMfaServer {
         );
         let reg_msg =
             hwkey::register_message(&request.pubkey, &request.nonce, backing, &fingerprint);
-        let checked = hwkey::verify_signature(
+        if let Err(reason) = hwkey::verify_device_signature(
             &old.public_key_spki,
+            old.attestation_format.as_deref(),
+            old.attestation_details.as_ref(),
             &rotate_msg,
             &request.old_key_signature,
         )
         .map_err(|err| format!("old key: {err}"))
-        .and_then(|()| {
-            hwkey::verify_signature(&canonical_spki, &reg_msg, &request.proof_signature)
-                .map_err(|err| format!("new key: {err}"))
-        });
-        if let Err(reason) = checked {
+        {
             self.emit_hwkey_signature_failed(
                 &user,
                 &device,
@@ -1367,8 +1371,8 @@ impl ClientMfaServer {
             );
             return Err(posture_signature_invalid_status(&reason));
         }
-        self.continuous.hwkey_store().signature_succeeded(device.id);
         if confirm_only {
+            self.continuous.hwkey_store().signature_succeeded(device.id);
             debug!("Device {device} confirmed possession of its hardware key");
             return Ok(DeviceKeyRegisterResponse {
                 fingerprint: old.fingerprint,
@@ -1383,6 +1387,26 @@ impl ClientMfaServer {
             request.attestation.as_ref(),
         )
         .map_err(hwkey_error_to_status)?;
+        if let Err(reason) = hwkey::verify_device_signature(
+            &canonical_spki,
+            attestation.format.as_deref(),
+            attestation.details.as_ref(),
+            &reg_msg,
+            &request.proof_signature,
+        )
+        .map_err(|err| format!("new key: {err}"))
+        {
+            self.emit_hwkey_signature_failed(
+                &user,
+                &device,
+                None,
+                Some(ip),
+                Some(old.fingerprint.clone()),
+                format!("key rotation refused: {reason}"),
+            );
+            return Err(posture_signature_invalid_status(&reason));
+        }
+        self.continuous.hwkey_store().signature_succeeded(device.id);
 
         let rotated = DeviceHardwareKey::rotate(
             &self.pool,
@@ -1509,11 +1533,23 @@ impl ClientMfaServer {
             .consume_challenge(device.id, &request.nonce, Instant::now())
             .map_err(hwkey_error_to_status)?;
 
+        let attestation = hwkey::attestation::verify_attestation(
+            &canonical_spki,
+            &request.nonce,
+            backing,
+            request.attestation.as_ref(),
+        )
+        .map_err(hwkey_error_to_status)?;
+
         let reg_msg =
             hwkey::register_message(&request.pubkey, &request.nonce, backing, &fingerprint);
-        if let Err(err) =
-            hwkey::verify_signature(&canonical_spki, &reg_msg, &request.proof_signature)
-        {
+        if let Err(err) = hwkey::verify_device_signature(
+            &canonical_spki,
+            attestation.format.as_deref(),
+            attestation.details.as_ref(),
+            &reg_msg,
+            &request.proof_signature,
+        ) {
             self.emit_hwkey_signature_failed(
                 &user,
                 &device,
@@ -1524,14 +1560,6 @@ impl ClientMfaServer {
             );
             return Err(posture_signature_invalid_status(&err.to_string()));
         }
-
-        let attestation = hwkey::attestation::verify_attestation(
-            &canonical_spki,
-            &request.nonce,
-            backing,
-            request.attestation.as_ref(),
-        )
-        .map_err(hwkey_error_to_status)?;
 
         let inserted = DeviceHardwareKey::insert_if_absent(
             &self.pool,
