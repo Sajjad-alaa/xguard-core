@@ -29,6 +29,7 @@ import { TableEditCell } from '../../shared/xguard-ui/components/table/TableEdit
 import { TableTop } from '../../shared/xguard-ui/components/table/TableTop/TableTop';
 import type { TableFilterMessages } from '../../shared/xguard-ui/components/table/types';
 import { Snackbar } from '../../shared/xguard-ui/providers/snackbar/snackbar';
+import { confirmDeletePosture } from './confirmDeletePosture';
 import {
   ALL_OS_TYPES,
   clientItems,
@@ -236,20 +237,9 @@ export const PostureChecksTable = ({
                   icon: 'delete',
                   testId: 'delete',
                   variant: 'danger',
-                  onClick: () =>
-                    openModal(ModalName.ConfirmAction, {
-                      title: m.posture_checks_delete_confirm_title(),
-                      contentMd: m.posture_checks_delete_confirm_body({
-                        name: posture.name,
-                      }),
-                      actionPromise: () =>
-                        api.devicePosture.deleteDevicePosture(posture.id),
-                      invalidateKeys: invalidate,
-                      submitProps: { text: m.controls_delete(), variant: 'critical' },
-                      onSuccess: () =>
-                        Snackbar.default(m.posture_checks_delete_success()),
-                      onError: () => Snackbar.error(m.posture_checks_delete_failed()),
-                    }),
+                  onClick: () => {
+                    void confirmDeletePosture(posture, invalidate);
+                  },
                 },
               ],
             },

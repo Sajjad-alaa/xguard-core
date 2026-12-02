@@ -104,6 +104,8 @@
   "posture_checks_save_failed": "Failed to save the posture policy",
   "posture_checks_delete_confirm_title": "Delete posture policy",
   "posture_checks_delete_confirm_body": "Delete posture policy **{name}**? Its locations stop checking devices against it.",
+  "posture_checks_delete_blocked_title": "Posture policy in use by firewall rules",
+  "posture_checks_delete_blocked_body": "**{name}** can't be deleted: these firewall Allow rules admit only devices that comply with it. Deleting it would open them to every device. Remove the policy from these rules first:",
   "posture_checks_delete_success": "Posture policy deleted",
   "posture_checks_delete_failed": "Failed to delete the posture policy",
   "posture_checks_duplicate_success": "Posture policy duplicated",

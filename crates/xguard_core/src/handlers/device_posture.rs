@@ -269,6 +269,8 @@ pub async fn update_device_posture(
     responses(
         (status = 200, description = "Policy deleted."),
         (status = 404, description = "No such policy.", body = ApiErrorResponse),
+        (status = 409, description = "Firewall rules require the policy; the body lists them \
+            in `firewall_rules`."),
     ),
     security(("cookie" = []), ("api_token" = []))
 ))]
@@ -279,18 +281,53 @@ pub async fn delete_device_posture(
     Path(id): Path<Id>,
 ) -> ApiResult {
     let mut transaction = appstate.pool.begin().await?;
+    // Lock the policy first: attaching it to a firewall rule takes a key-share lock on this
+    // row, so no rule can start requiring it between the check below and the delete.
+    let exists: Option<Id> =
+        sqlx::query_scalar("SELECT id FROM device_posture WHERE id = $1 FOR UPDATE")
+            .bind(id)
+            .fetch_optional(&mut *transaction)
+            .await?;
+    if exists.is_none() {
+        return Err(WebError::ObjectNotFound(format!(
+            "Posture policy {id} not found"
+        )));
+    }
+    // Deleting a policy that gates firewall Allow rules would silently open those rules to
+    // every device. Refuse, and say which rules to change first.
+    let gated: Vec<(Id, String)> = sqlx::query_as(
+        "SELECT r.id, r.name FROM firewall_rule r \
+         JOIN firewall_rule_posture rp ON rp.rule_id = r.id \
+         WHERE rp.posture_id = $1 ORDER BY lower(r.name), r.id",
+    )
+    .bind(id)
+    .fetch_all(&mut *transaction)
+    .await?;
+    if !gated.is_empty() {
+        let names: Vec<&str> = gated.iter().map(|(_, name)| name.as_str()).collect();
+        return Ok(ApiResponse::json(
+            serde_json::json!({
+                "msg": format!(
+                    "This posture policy is required by firewall rules: {}. Remove it from \
+                     those rules first.",
+                    names.join(", ")
+                ),
+                "firewall_rules": gated
+                    .iter()
+                    .map(|(id, name)| serde_json::json!({ "id": id, "name": name }))
+                    .collect::<Vec<_>>(),
+            }),
+            StatusCode::CONFLICT,
+        ));
+    }
     let deleted = find_posture(&mut transaction, id).await?;
     let affected = DevicePosture::affected_locations(&mut *transaction, id).await?;
     let before = LocationPostures::with_postures(&mut *transaction, &affected).await?;
-    let had_firewall_rules = !deleted.firewall_rules.is_empty();
     let posture = DevicePosture::find_by_id(&mut *transaction, id)
         .await?
         .ok_or_else(|| WebError::ObjectNotFound(format!("Posture policy {id} not found")))?;
     posture.delete(&mut transaction).await?;
-    let mut commands = gateway_updates(&mut transaction, &affected, &before).await?;
-    if had_firewall_rules {
-        commands.push(GatewayCommand::FirewallRulesChanged);
-    }
+    let commands = gateway_updates(&mut transaction, &affected, &before).await?;
     transaction.commit().await?;
     appstate.send_multiple_gateway_commands(commands);
     // Removing a policy can only relax the remaining ones; nothing to re-evaluate.
