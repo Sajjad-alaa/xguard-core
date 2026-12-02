@@ -10,6 +10,18 @@
 //!    SHA-256(challenge_nonce)`, and `certifyInfo.name == 0x000B || SHA-256(pubArea)`.
 //! 5. `sig` (`TPMT_SIGNATURE`): cryptographic signature (`ECDSA-SHA256`, `RSASSA-SHA256`, or
 //!    `RSAPSS-SHA256`) over raw `certInfo` verified with the leaf AK certificate public key.
+//! 6. The leaf is an Attestation Key certificate: it carries the TCG AK extended key usage
+//!    (`tcg-kp-AIKCertificate`, 2.23.133.8.3) and the `digitalSignature` key usage, so an ordinary
+//!    certificate from the same CA (a user or server certificate) cannot pose as an AK. When the
+//!    client also sends the AK's `TPMT_PUBLIC` (`akPubArea`), it must be a restricted,
+//!    `fixedTPM` signing key whose public key is the leaf certificate's.
+//!
+//! The roots should be a dedicated TPM AK CA (one that only issues AK certificates after an
+//! EK-based credential activation), not a general enterprise CA.
+//!
+//! A `tpm2_certify` attestation that cannot be verified (no roots configured, untrusted chain,
+//! malformed or forged data) does not fail registration: the key is recorded as `Reported` with
+//! the reason, the same as a key sent without attestation.
 
 use std::{collections::BTreeMap, fs, sync::RwLock};
 
@@ -49,7 +61,12 @@ const TPM_ALG_NULL: u16 = 0x0010;
 const TPM_ALG_ECC: u16 = 0x0023;
 const TPM_ECC_NIST_P256: u16 = 0x0003;
 
+const TPM_ALG_RSA: u16 = 0x0001;
+/// `tcg-kp-AIKCertificate`: the extended key usage of TPM Attestation Key certificates.
+const TCG_AK_EKU_OID: &str = "2.23.133.8.3";
+
 const ATTR_FIXED_TPM: u32 = 1 << 1;
+const ATTR_RESTRICTED: u32 = 1 << 16;
 const ATTR_FIXED_PARENT: u32 = 1 << 4;
 const ATTR_SENSITIVE_DATA_ORIGIN: u32 = 1 << 5;
 const ATTR_DECRYPT: u32 = 1 << 17;
@@ -188,6 +205,52 @@ pub(crate) fn parse_tpm_ek_cert(certs_b64: &[String]) -> Result<AttestationOutco
     })
 }
 
+/// The outcome for a `tpm2_certify` attestation that could not be verified: the key is
+/// recorded as reported (unverified), with the reason.
+pub(crate) fn unverified_tpm2_certify(err: &HwKeyError) -> AttestationOutcome {
+    let reason = match err {
+        HwKeyError::InvalidAttestation(reason) => reason.clone(),
+        other => other.to_string(),
+    };
+    AttestationOutcome {
+        status: HardwareKeyAttestationStatus::Reported,
+        format: Some("tpm2_certify".into()),
+        details: Some(json!({
+            "verified": false,
+            "unverified_reason": reason,
+        })),
+    }
+}
+
+/// Requires the leaf to be an Attestation Key certificate: the TCG AK extended key usage and
+/// the `digitalSignature` key usage.
+fn require_ak_certificate(leaf: &X509Certificate<'_>) -> Result<(), HwKeyError> {
+    let eku = leaf
+        .extended_key_usage()
+        .map_err(|_| invalid("TPM AK certificate has a malformed extended key usage"))?;
+    let is_ak = eku.is_some_and(|eku| {
+        eku.value
+            .other
+            .iter()
+            .any(|oid| oid.to_id_string() == TCG_AK_EKU_OID)
+    });
+    if !is_ak {
+        return Err(invalid(format!(
+            "the TPM attestation leaf certificate is not an Attestation Key certificate \
+             (extended key usage {TCG_AK_EKU_OID} missing)"
+        )));
+    }
+    let key_usage = leaf
+        .key_usage()
+        .map_err(|_| invalid("TPM AK certificate has a malformed key usage"))?;
+    if !key_usage.is_some_and(|ku| ku.value.digital_signature()) {
+        return Err(invalid(
+            "the TPM attestation leaf certificate lacks the digitalSignature key usage",
+        ));
+    }
+    Ok(())
+}
+
 /// Verifies a `tpm2_certify` attestation using the configured TPM trust store.
 pub fn verify_tpm2_certify(
     spki_der: &[u8],
@@ -222,6 +285,7 @@ pub fn verify_tpm2_certify_with_store(
         verify_x509_chain(&cert_ders, &store.root_spki_sha256, &store.root_ders, true)?;
     let (_, leaf) = X509Certificate::from_der(&cert_ders[0])
         .map_err(|_| invalid("malformed TPM attestation leaf certificate"))?;
+    require_ak_certificate(&leaf)?;
 
     let Some(obj_b64) = obj_b64 else {
         return Err(invalid("tpm2_certify requires attestation_object_b64"));
@@ -265,6 +329,15 @@ pub fn verify_tpm2_certify_with_store(
         _ => return Err(invalid("tpm2_certify missing valid pubArea bytes")),
     };
 
+    let ak_public_verified = match fields.get("akPubArea") {
+        None => false,
+        Some(CborValue::Bytes(b)) if !b.is_empty() && b.len() <= 1024 => {
+            verify_ak_public(b, leaf.public_key().raw)?;
+            true
+        }
+        Some(_) => return Err(invalid("tpm2_certify akPubArea must be bytes")),
+    };
+
     let parsed_pub = parse_tpmt_public_p256(pub_area)?;
     if !same_p256_key(&parsed_pub.spki_der, spki_der) {
         return Err(invalid(
@@ -301,6 +374,8 @@ pub fn verify_tpm2_certify_with_store(
             "cert_serials": verified_chain.cert_serials,
             "tpm_firmware_version": format!("0x{:016x}", parsed_attest.firmware_version),
             "key_attributes": format!("0x{:08x}", parsed_pub.object_attributes),
+            "ak_eku": TCG_AK_EKU_OID,
+            "ak_public_verified": ak_public_verified,
             "verified": true,
         })),
     })
@@ -355,6 +430,13 @@ fn take_tpm2b<'a>(cur: &mut &'a [u8]) -> Result<&'a [u8], HwKeyError> {
 }
 
 fn parse_tpmt_public_p256(pub_area: &[u8]) -> Result<ParsedTpmPublic, HwKeyError> {
+    parse_tpmt_public_p256_with(pub_area, REQUIRED_KEY_ATTRS)
+}
+
+fn parse_tpmt_public_p256_with(
+    pub_area: &[u8],
+    required_attrs: u32,
+) -> Result<ParsedTpmPublic, HwKeyError> {
     let mut cur = pub_area;
     let key_type = take_u16(&mut cur)?;
     if key_type != TPM_ALG_ECC {
@@ -369,7 +451,7 @@ fn parse_tpmt_public_p256(pub_area: &[u8]) -> Result<ParsedTpmPublic, HwKeyError
         )));
     }
     let attrs = take_u32(&mut cur)?;
-    if (attrs & REQUIRED_KEY_ATTRS) != REQUIRED_KEY_ATTRS {
+    if (attrs & required_attrs) != required_attrs {
         return Err(invalid(
             "TPM key is missing required hardware-bound signing attributes",
         ));
@@ -427,6 +509,72 @@ fn parse_tpmt_public_p256(pub_area: &[u8]) -> Result<ParsedTpmPublic, HwKeyError
         object_attributes: attrs,
         spki_der,
     })
+}
+
+/// Checks the AK's `TPMT_PUBLIC`: a restricted, `fixedTPM`, `fixedParent`, TPM-generated signing
+/// key (never decrypt) whose public key is the one in the AK certificate (`leaf_spki`).
+fn verify_ak_public(ak_pub_area: &[u8], leaf_spki: &[u8]) -> Result<(), HwKeyError> {
+    const AK_ATTRS: u32 = ATTR_FIXED_TPM
+        | ATTR_FIXED_PARENT
+        | ATTR_SENSITIVE_DATA_ORIGIN
+        | ATTR_RESTRICTED
+        | ATTR_SIGN_ENCRYPT;
+    let mut cur = ak_pub_area;
+    let key_type = take_u16(&mut cur)?;
+    let _name_alg = take_u16(&mut cur)?;
+    let attrs = take_u32(&mut cur)?;
+    if (attrs & AK_ATTRS) != AK_ATTRS || (attrs & ATTR_DECRYPT) != 0 {
+        return Err(invalid(
+            "the TPM AK is not a restricted, fixedTPM signing key",
+        ));
+    }
+    match key_type {
+        TPM_ALG_ECC => {
+            let parsed = parse_tpmt_public_p256_with(ak_pub_area, AK_ATTRS)?;
+            if !same_p256_key(&parsed.spki_der, leaf_spki) {
+                return Err(invalid(
+                    "the TPM AK public area does not match the AK certificate",
+                ));
+            }
+            Ok(())
+        }
+        TPM_ALG_RSA => {
+            let _auth_policy = take_tpm2b(&mut cur)?;
+            let sym_alg = take_u16(&mut cur)?;
+            if sym_alg != TPM_ALG_NULL {
+                let _key_bits = take_u16(&mut cur)?;
+                let _mode = take_u16(&mut cur)?;
+            }
+            let scheme = take_u16(&mut cur)?;
+            if scheme != TPM_ALG_NULL {
+                let _hash = take_u16(&mut cur)?;
+            }
+            let _key_bits = take_u16(&mut cur)?;
+            let exponent = match take_u32(&mut cur)? {
+                0 => 65_537,
+                other => other,
+            };
+            let modulus = take_tpm2b(&mut cur)?;
+            if !cur.is_empty() {
+                return Err(invalid("trailing bytes in TPM AK public area"));
+            }
+            let leaf = RsaPublicKey::from_public_key_der(leaf_spki)
+                .map_err(|_| invalid("the TPM AK certificate is not an RSA key"))?;
+            use rsa::traits::PublicKeyParts as _;
+            let same_modulus = leaf.n().to_bytes_be() == modulus;
+            let same_exponent = leaf.e().to_bytes_be() == exponent.to_be_bytes()
+                [exponent.leading_zeros() as usize / 8..];
+            if !(same_modulus && same_exponent) {
+                return Err(invalid(
+                    "the TPM AK public area does not match the AK certificate",
+                ));
+            }
+            Ok(())
+        }
+        other => Err(invalid(format!(
+            "unsupported TPM AK key type 0x{other:04x}"
+        ))),
+    }
 }
 
 fn parse_tpms_attest_certify(cert_info: &[u8]) -> Result<ParsedTpmAttest<'_>, HwKeyError> {

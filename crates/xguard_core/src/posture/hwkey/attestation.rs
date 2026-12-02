@@ -156,13 +156,20 @@ pub fn verify_attestation_with_app_ids(
             backing,
             att.attestation_object_b64.as_deref(),
         ),
-        "tpm2_certify" => tpm::verify_tpm2_certify(
+        // An unverifiable TPM attestation is recorded as reported (with the reason) instead of
+        // failing registration: the client would otherwise retry forever, and a key without
+        // attestation is accepted as reported anyway.
+        "tpm2_certify" => Ok(tpm::verify_tpm2_certify(
             spki_der,
             nonce,
             backing,
             &att.certificate_chain_b64,
             att.attestation_object_b64.as_deref(),
-        ),
+        )
+        .unwrap_or_else(|err| {
+            warn!("TPM2_Certify attestation not verified, recording the key as reported: {err}");
+            tpm::unverified_tpm2_certify(&err)
+        })),
         "tpm_ek_cert" => tpm::parse_tpm_ek_cert(&att.certificate_chain_b64),
         "" => Err(HwKeyError::InvalidAttestation(
             "attestation format must not be empty".into(),

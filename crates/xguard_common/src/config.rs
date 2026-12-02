@@ -261,13 +261,16 @@ pub struct XGuardConfig {
     #[arg(long, env = "XGUARD_APPLE_ATTESTATION_ALLOW_DEV", default_value_t = false)]
     pub apple_attestation_allow_dev: bool,
 
-    /// Optional PEM bundle path of trusted TPM 2.0 Attestation Key / manufacturer root CA
-    /// certificates for verifying `tpm2_certify` device key attestations.
+    /// Optional PEM bundle path of the dedicated TPM AK CA (root) certificates for verifying
+    /// `tpm2_certify` device key attestations. Use a CA that only issues Attestation Key
+    /// certificates (TCG AK extended key usage 2.23.133.8.3) after an EK-based credential
+    /// activation, not a general enterprise CA.
     #[arg(long, env = "XGUARD_TPM_ATTESTATION_ROOTS_PATH")]
     #[serde(default)]
     pub tpm_attestation_roots_path: Option<String>,
 
-    /// Optional SPKI SHA-256 hex fingerprints (64 lowercase hex) of trusted TPM 2.0 root CAs.
+    /// Optional SPKI SHA-256 hex fingerprints (64 lowercase hex) of the dedicated TPM AK CA
+    /// roots.
     #[arg(
         long,
         env = "XGUARD_TPM_ATTESTATION_ROOT_SPKI_SHA256",
