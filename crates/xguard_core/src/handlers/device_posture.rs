@@ -772,7 +772,13 @@ pub async fn upload_geoip_database(
     body: Bytes,
 ) -> ApiResult {
     let filename = sanitize_geoip_filename(&headers);
-    let validated = validate_mmdb_upload(body.to_vec())?;
+    // Parsing and checking every record is CPU-bound: keep it off the async workers.
+    let validated = tokio::task::spawn_blocking(move || validate_mmdb_upload(body.to_vec()))
+        .await
+        .map_err(|err| {
+            error!("Geo-IP validation task failed: {err}");
+            WebError::Http(StatusCode::INTERNAL_SERVER_ERROR)
+        })??;
     let meta = GeoIpDatabaseRecord::upsert(
         &appstate.pool,
         &filename,

@@ -209,7 +209,11 @@ impl GeoIpService {
             .await
             .map_err(|err| err.to_string())?;
         if let Some(record) = record {
-            let loaded = load_from_db_record(record).map_err(|err| err.to_string())?;
+            // CPU-bound (every record is checked): run it on a blocking thread.
+            let loaded = tokio::task::spawn_blocking(move || load_from_db_record(record))
+                .await
+                .map_err(|err| err.to_string())?
+                .map_err(|err| err.to_string())?;
             let mut guard = self
                 .state
                 .write()

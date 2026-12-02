@@ -3,9 +3,15 @@
 //! Supports MMDB v2 metadata parsing, 24/28/32-bit search tree records, IPv4 and IPv6
 //! search trees (including `::ffff:a.b.c.d` IPv4-mapped IPv6 lookups), pointers with
 //! cycle protection, and full MMDB data type decoding.
+//!
+//! The file is untrusted (an admin upload): decoding is bounded per record by a value and byte
+//! budget and a depth limit that counts pointer hops, nothing is preallocated from sizes in the
+//! file, and an upload is only accepted when every record the search tree references decodes
+//! within that budget. (The `maxminddb` crate was considered; its value skipping follows
+//! pointers without a depth or work limit, so it does not stop pointer bombs.)
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
 };
@@ -13,8 +19,17 @@ use std::{
 const METADATA_MARKER: &[u8] = b"\xab\xcd\xefMaxMind.com";
 const METADATA_MAX_SEARCH_BYTES: usize = 128 * 1024;
 const DATA_SECTION_SEPARATOR_BYTES: usize = 16;
+/// Nesting limit for maps and arrays. Following a pointer counts as one level too, so pointer
+/// chains are bounded by the same limit.
 const MAX_DECODE_DEPTH: usize = 32;
-const MAX_POINTER_HOPS: usize = 16;
+/// Work limits for decoding one record (one lookup, or the metadata). Pointers let a small file
+/// describe an exponentially large value ("pointer bomb"); every value reached, through pointers
+/// or not, is charged here. A real GeoIP2 City record has a few hundred values.
+const MAX_RECORD_VALUES: usize = 8_192;
+const MAX_RECORD_BYTES: usize = 1 << 20;
+/// Maps and arrays preallocate at most this many entries; the declared size comes from the
+/// untrusted file.
+const MAX_PREALLOC: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MmdbError(pub String);
@@ -133,11 +148,18 @@ impl DataValue {
 
 impl MmdbReader {
     /// Parses and validates an MMDB v2 byte slice.
+    ///
+    /// Every record the search tree references is decoded within the per-record budget, so this
+    /// is CPU-bound (about a second for a full city database): call it from a blocking task.
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, MmdbError> {
+        Self::parse(bytes, true)
+    }
+
+    fn parse(bytes: Vec<u8>, check_data: bool) -> Result<Self, MmdbError> {
         let marker_pos = find_metadata_marker(&bytes)?;
         let metadata_start = marker_pos + METADATA_MARKER.len();
         let metadata_slice = &bytes[metadata_start..];
-        let (meta_value, _) = decode_at(metadata_slice, 0, 0, 0)?;
+        let (meta_value, _) = decode_at(metadata_slice, 0, 0, &mut Budget::per_record())?;
         let metadata = parse_metadata(&meta_value)?;
 
         let node_byte_size = usize::from(metadata.record_size) / 4;
@@ -167,9 +189,15 @@ impl MmdbReader {
         if reader.metadata.ip_version == 6 {
             reader.ipv4_start = Some(reader.compute_ipv4_start()?);
         }
-        reader.validate_sanity()?;
+        reader.validate_sanity(check_data)?;
         reader.has_subdivisions = reader.detect_subdivisions();
         Ok(reader)
+    }
+
+    /// Parses without the data-section check, to test the per-lookup budget on its own.
+    #[cfg(test)]
+    pub(crate) fn from_bytes_unchecked(bytes: Vec<u8>) -> Result<Self, MmdbError> {
+        Self::parse(bytes, false)
     }
 
     #[must_use]
@@ -221,7 +249,7 @@ impl MmdbReader {
         }
         let data_offset = self.resolve_data_offset(record)?;
         let data_slice = &self.bytes[self.data_section_start..self.data_section_end];
-        let (value, _) = decode_at(data_slice, data_offset, 0, 0)?;
+        let (value, _) = decode_at(data_slice, data_offset, 0, &mut Budget::per_record())?;
         Ok(Some(extract_record(&value)))
     }
 
@@ -328,7 +356,7 @@ impl MmdbReader {
         Ok(offset)
     }
 
-    fn validate_sanity(&self) -> Result<(), MmdbError> {
+    fn validate_sanity(&self, check_data: bool) -> Result<(), MmdbError> {
         // Validate every search tree record is in-bounds so corrupt or truncated uploads fail
         // fast on upload instead of later during a client connection lookup.
         let min_data_record = self
@@ -337,6 +365,7 @@ impl MmdbReader {
             .checked_add(DATA_SECTION_SEPARATOR_BYTES as u32)
             .ok_or_else(|| err("MMDB record offset overflow"))?;
         let data_len = self.data_section_end - self.data_section_start;
+        let mut data_offsets = HashSet::new();
         for node_idx in 0..self.metadata.node_count {
             for bit in [false, true] {
                 let rec = self.read_record(node_idx, bit)?;
@@ -344,16 +373,21 @@ impl MmdbReader {
                     if rec < min_data_record || ((rec - min_data_record) as usize) >= data_len {
                         return Err(err("MMDB search tree contains out-of-bounds data record"));
                     }
+                    data_offsets.insert((rec - min_data_record) as usize);
                 }
             }
         }
-        // Verify node 0 data branches (if any) and probe lookup traversal + data decoding.
-        for bit in [false, true] {
-            let rec = self.read_record(0, bit)?;
-            if rec > self.metadata.node_count {
-                let offset = self.resolve_data_offset(rec)?;
-                let data_slice = &self.bytes[self.data_section_start..self.data_section_end];
-                let _ = decode_at(data_slice, offset, 0, 0)?;
+        // Every record a lookup can reach must decode within the per-record budget, so a
+        // crafted record (such as a pointer bomb) is refused here instead of at lookup time.
+        if !check_data {
+            return Ok(());
+        }
+        let data_slice = &self.bytes[self.data_section_start..self.data_section_end];
+        for offset in data_offsets {
+            let (end, type_num) = skip_at(data_slice, offset, 0, &mut Budget::per_record())?;
+            debug_assert!(end <= data_slice.len());
+            if type_num != TYPE_MAP {
+                return Err(err("MMDB data record is not a map"));
             }
         }
         let _ = self.lookup(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)))?;
@@ -519,20 +553,47 @@ fn decode_uint_be(slice: &[u8], max_bytes: usize) -> Result<u128, MmdbError> {
     Ok(acc)
 }
 
-fn decode_at(
-    data: &[u8],
-    offset: usize,
-    depth: usize,
-    pointer_hops: usize,
-) -> Result<(DataValue, usize), MmdbError> {
-    if depth > MAX_DECODE_DEPTH {
-        return Err(err("MMDB data nesting exceeds maximum depth"));
+const TYPE_STRING: u8 = 2;
+const TYPE_BYTES: u8 = 4;
+const TYPE_MAP: u8 = 7;
+const TYPE_ARRAY: u8 = 11;
+const TYPE_BOOL: u8 = 14;
+
+/// What decoding one record may still cost.
+struct Budget {
+    values: usize,
+    bytes: usize,
+}
+
+impl Budget {
+    fn per_record() -> Self {
+        Self {
+            values: MAX_RECORD_VALUES,
+            bytes: MAX_RECORD_BYTES,
+        }
     }
-    if pointer_hops > MAX_POINTER_HOPS {
-        return Err(err("MMDB pointer chain exceeds maximum depth"));
+
+    /// Charges one value with `bytes` of payload.
+    fn charge(&mut self, bytes: usize) -> Result<(), MmdbError> {
+        let exceeded = || err("MMDB record exceeds the decoding budget (crafted or corrupt data)");
+        self.values = self.values.checked_sub(1).ok_or_else(exceeded)?;
+        self.bytes = self.bytes.checked_sub(bytes).ok_or_else(exceeded)?;
+        Ok(())
     }
-    let mut pos = offset;
-    let ctrl = read_byte(data, &mut pos)?;
+}
+
+/// A control byte (and its size bytes), read.
+enum Header {
+    Pointer(usize),
+    /// `size` is the payload size, or the value itself for a boolean.
+    Value {
+        type_num: u8,
+        size: usize,
+    },
+}
+
+fn read_header(data: &[u8], pos: &mut usize) -> Result<Header, MmdbError> {
+    let ctrl = read_byte(data, pos)?;
     let mut type_num = ctrl >> 5;
     let size_ctrl = ctrl & 0x1f;
 
@@ -541,15 +602,15 @@ fn decode_at(
         let top_bits = u32::from(ctrl & 0x07);
         let target = match ptr_size {
             0 => {
-                let b0 = u32::from(read_byte(data, &mut pos)?);
+                let b0 = u32::from(read_byte(data, pos)?);
                 (top_bits << 8) | b0
             }
             1 => {
-                let b = read_slice(data, &mut pos, 2)?;
+                let b = read_slice(data, pos, 2)?;
                 ((top_bits << 16) | (u32::from(b[0]) << 8) | u32::from(b[1])) + 2048
             }
             2 => {
-                let b = read_slice(data, &mut pos, 3)?;
+                let b = read_slice(data, pos, 3)?;
                 ((top_bits << 24)
                     | (u32::from(b[0]) << 16)
                     | (u32::from(b[1]) << 8)
@@ -557,7 +618,7 @@ fn decode_at(
                     + 526_336
             }
             3 => {
-                let b = read_slice(data, &mut pos, 4)?;
+                let b = read_slice(data, pos, 4)?;
                 u32::from_be_bytes([b[0], b[1], b[2], b[3]])
             }
             _ => unreachable!(),
@@ -565,32 +626,181 @@ fn decode_at(
         if target >= data.len() {
             return Err(err("MMDB pointer target out of bounds"));
         }
-        let (value, _) = decode_at(data, target, depth, pointer_hops + 1)?;
-        return Ok((value, pos));
+        return Ok(Header::Pointer(target));
     }
 
     if type_num == 0 {
-        let ext = read_byte(data, &mut pos)?;
+        let ext = read_byte(data, pos)?;
         type_num = ext
             .checked_add(7)
             .ok_or_else(|| err("invalid extended MMDB data type"))?;
     }
 
-    if type_num == 14 {
-        let b = match size_ctrl {
-            0 => false,
-            1 => true,
-            other => {
-                return Err(err(format!("invalid MMDB boolean payload size {other}")));
-            }
-        };
-        return Ok((DataValue::Bool(b), pos));
+    if type_num == TYPE_BOOL {
+        if size_ctrl > 1 {
+            return Err(err(format!(
+                "invalid MMDB boolean payload size {size_ctrl}"
+            )));
+        }
+        return Ok(Header::Value {
+            type_num,
+            size: usize::from(size_ctrl),
+        });
     }
+    let size = read_payload_size(data, pos, size_ctrl)?;
+    Ok(Header::Value { type_num, size })
+}
 
-    let payload_size = read_payload_size(data, &mut pos, size_ctrl)?;
+/// Refuses a map or array that declares more entries than the remaining data can hold.
+fn check_container_size(
+    data: &[u8],
+    pos: usize,
+    type_num: u8,
+    size: usize,
+) -> Result<(), MmdbError> {
+    let remaining = data.len().saturating_sub(pos);
+    match type_num {
+        TYPE_MAP if size.saturating_mul(2) > remaining => {
+            Err(err("MMDB map length exceeds remaining data"))
+        }
+        TYPE_ARRAY if size > remaining => Err(err("MMDB array length exceeds remaining data")),
+        _ => Ok(()),
+    }
+}
+
+fn check_depth(depth: usize) -> Result<(), MmdbError> {
+    if depth > MAX_DECODE_DEPTH {
+        return Err(err(
+            "MMDB data nesting or pointer chain exceeds maximum depth",
+        ));
+    }
+    Ok(())
+}
+
+/// Checks the value at `offset` like [`decode_at`] does, under the same budget, without building
+/// it. Returns where the value ends and its type (after following pointers).
+fn skip_at(
+    data: &[u8],
+    offset: usize,
+    depth: usize,
+    budget: &mut Budget,
+) -> Result<(usize, u8), MmdbError> {
+    check_depth(depth)?;
+    let mut pos = offset;
+    let (type_num, size) = match read_header(data, &mut pos)? {
+        Header::Pointer(target) => {
+            let (_, type_num) = skip_at(data, target, depth + 1, budget)?;
+            return Ok((pos, type_num));
+        }
+        Header::Value { type_num, size } => (type_num, size),
+    };
+    let payload = if matches!(type_num, TYPE_STRING | TYPE_BYTES) {
+        size
+    } else {
+        0
+    };
+    budget.charge(payload)?;
+    check_container_size(data, pos, type_num, size)?;
+    match type_num {
+        TYPE_BOOL => {}
+        TYPE_MAP => {
+            for _ in 0..size {
+                let (next, key_type) = skip_at(data, pos, depth + 1, budget)?;
+                if key_type != TYPE_STRING {
+                    return Err(err("MMDB map key must be a UTF-8 string"));
+                }
+                pos = skip_at(data, next, depth + 1, budget)?.0;
+            }
+        }
+        TYPE_ARRAY => {
+            for _ in 0..size {
+                pos = skip_at(data, pos, depth + 1, budget)?.0;
+            }
+        }
+        TYPE_STRING => {
+            let slice = read_slice(data, &mut pos, size)?;
+            std::str::from_utf8(slice).map_err(|_| err("invalid UTF-8 string in MMDB data"))?;
+        }
+        TYPE_BYTES => {
+            read_slice(data, &mut pos, size)?;
+        }
+        _ => {
+            // Other scalars: the same checks as decoding; they are at most 16 bytes.
+            let start = pos;
+            decode_scalar(data, &mut pos, start, type_num, size)?;
+        }
+    }
+    Ok((pos, type_num))
+}
+
+fn decode_at(
+    data: &[u8],
+    offset: usize,
+    depth: usize,
+    budget: &mut Budget,
+) -> Result<(DataValue, usize), MmdbError> {
+    check_depth(depth)?;
+    let mut pos = offset;
+    let (type_num, size) = match read_header(data, &mut pos)? {
+        Header::Pointer(target) => {
+            let (value, _) = decode_at(data, target, depth + 1, budget)?;
+            return Ok((value, pos));
+        }
+        Header::Value { type_num, size } => (type_num, size),
+    };
+    let payload = if matches!(type_num, TYPE_STRING | TYPE_BYTES) {
+        size
+    } else {
+        0
+    };
+    budget.charge(payload)?;
+    check_container_size(data, pos, type_num, size)?;
     let value = match type_num {
-        2 => {
-            let slice = read_slice(data, &mut pos, payload_size)?;
+        TYPE_MAP => {
+            let mut map = HashMap::with_capacity(size.min(MAX_PREALLOC));
+            for _ in 0..size {
+                let (key_val, next_pos) = decode_at(data, pos, depth + 1, budget)?;
+                pos = next_pos;
+                let key = match key_val {
+                    DataValue::Utf8String(s) => s,
+                    _ => return Err(err("MMDB map key must be a UTF-8 string")),
+                };
+                let (val, next_pos) = decode_at(data, pos, depth + 1, budget)?;
+                pos = next_pos;
+                map.insert(key, val);
+            }
+            DataValue::Map(map)
+        }
+        TYPE_ARRAY => {
+            let mut items = Vec::with_capacity(size.min(MAX_PREALLOC));
+            for _ in 0..size {
+                let (item, next_pos) = decode_at(data, pos, depth + 1, budget)?;
+                pos = next_pos;
+                items.push(item);
+            }
+            DataValue::Array(items)
+        }
+        _ => {
+            let start = pos;
+            decode_scalar(data, &mut pos, start, type_num, size)?
+        }
+    };
+    Ok((value, pos))
+}
+
+/// Decodes a scalar whose payload starts at `start`; `pos` is set to its end.
+fn decode_scalar(
+    data: &[u8],
+    pos: &mut usize,
+    start: usize,
+    type_num: u8,
+    payload_size: usize,
+) -> Result<DataValue, MmdbError> {
+    *pos = start;
+    let value = match type_num {
+        TYPE_BOOL => DataValue::Bool(payload_size == 1),
+        TYPE_STRING => {
+            let slice = read_slice(data, pos, payload_size)?;
             let s = std::str::from_utf8(slice)
                 .map_err(|_| err("invalid UTF-8 string in MMDB data"))?
                 .to_owned();
@@ -600,42 +810,23 @@ fn decode_at(
             if payload_size != 8 {
                 return Err(err("MMDB double must be 8 bytes"));
             }
-            let slice = read_slice(data, &mut pos, 8)?;
+            let slice = read_slice(data, pos, 8)?;
             DataValue::Double(f64::from_be_bytes(slice.try_into().unwrap()))
         }
-        4 => {
-            let slice = read_slice(data, &mut pos, payload_size)?;
+        TYPE_BYTES => {
+            let slice = read_slice(data, pos, payload_size)?;
             DataValue::Bytes(slice.to_vec())
         }
         5 => {
-            let slice = read_slice(data, &mut pos, payload_size)?;
+            let slice = read_slice(data, pos, payload_size)?;
             DataValue::Uint16(decode_uint_be(slice, 2)? as u16)
         }
         6 => {
-            let slice = read_slice(data, &mut pos, payload_size)?;
+            let slice = read_slice(data, pos, payload_size)?;
             DataValue::Uint32(decode_uint_be(slice, 4)? as u32)
         }
-        7 => {
-            let remaining = data.len().saturating_sub(pos);
-            if payload_size.saturating_mul(2) > remaining {
-                return Err(err("MMDB map length exceeds remaining data"));
-            }
-            let mut map = HashMap::with_capacity(payload_size);
-            for _ in 0..payload_size {
-                let (key_val, next_pos) = decode_at(data, pos, depth + 1, 0)?;
-                pos = next_pos;
-                let key = match key_val {
-                    DataValue::Utf8String(s) => s,
-                    _ => return Err(err("MMDB map key must be a UTF-8 string")),
-                };
-                let (val, next_pos) = decode_at(data, pos, depth + 1, 0)?;
-                pos = next_pos;
-                map.insert(key, val);
-            }
-            DataValue::Map(map)
-        }
         8 => {
-            let slice = read_slice(data, &mut pos, payload_size)?;
+            let slice = read_slice(data, pos, payload_size)?;
             if slice.len() > 4 {
                 return Err(err("MMDB int32 length exceeds 4 bytes"));
             }
@@ -647,38 +838,25 @@ fn decode_at(
             DataValue::Int32(val)
         }
         9 => {
-            let slice = read_slice(data, &mut pos, payload_size)?;
+            let slice = read_slice(data, pos, payload_size)?;
             DataValue::Uint64(decode_uint_be(slice, 8)? as u64)
         }
         10 => {
-            let slice = read_slice(data, &mut pos, payload_size)?;
+            let slice = read_slice(data, pos, payload_size)?;
             DataValue::Uint128(decode_uint_be(slice, 16)?)
-        }
-        11 => {
-            let remaining = data.len().saturating_sub(pos);
-            if payload_size > remaining {
-                return Err(err("MMDB array length exceeds remaining data"));
-            }
-            let mut items = Vec::with_capacity(payload_size);
-            for _ in 0..payload_size {
-                let (item, next_pos) = decode_at(data, pos, depth + 1, 0)?;
-                pos = next_pos;
-                items.push(item);
-            }
-            DataValue::Array(items)
         }
         15 => {
             if payload_size != 4 {
                 return Err(err("MMDB float must be 4 bytes"));
             }
-            let slice = read_slice(data, &mut pos, 4)?;
+            let slice = read_slice(data, pos, 4)?;
             DataValue::Float(f32::from_be_bytes(slice.try_into().unwrap()))
         }
         other => {
             return Err(err(format!("unsupported MMDB data type {other}")));
         }
     };
-    Ok((value, pos))
+    Ok(value)
 }
 
 fn non_empty_trimmed(s: Option<&str>) -> Option<String> {
