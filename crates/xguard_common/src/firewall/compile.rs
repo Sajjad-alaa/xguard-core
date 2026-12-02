@@ -16,7 +16,10 @@ use super::{
     address::{AddressRange, parse_destination, parse_ports},
     rule::{FirewallRule, FirewallRuleAction},
 };
-use crate::db::{Id, models::WireguardNetwork};
+use crate::db::{
+    Id,
+    models::{WireguardNetwork, device_posture::POLICY_STATUS_MAX_AGE_MINUTES},
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum PolicyAction {
@@ -237,6 +240,10 @@ async fn location_active_devices(
 }
 
 /// For each requested `posture_id`, the set of device IDs currently recorded as compliant.
+///
+/// A status counts only while it is fresh (evaluated within
+/// [`POLICY_STATUS_MAX_AGE_MINUTES`]), so a compliance row the device stopped refreshing never
+/// keeps a posture-gated rule open.
 async fn compliant_devices_by_posture(
     conn: &mut PgConnection,
     posture_ids: &[Id],
@@ -247,9 +254,11 @@ async fn compliant_devices_by_posture(
     let rows: Vec<(Id, Id)> = sqlx::query_as(
         "SELECT posture_id, device_id \
          FROM device_posture_policy_status \
-         WHERE posture_id = ANY($1) AND compliant = TRUE",
+         WHERE posture_id = ANY($1) AND compliant = TRUE \
+         AND evaluated_at > now() - make_interval(mins => $2)",
     )
     .bind(posture_ids)
+    .bind(POLICY_STATUS_MAX_AGE_MINUTES)
     .fetch_all(&mut *conn)
     .await?;
     let mut map: HashMap<Id, HashSet<Id>> = HashMap::new();

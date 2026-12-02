@@ -8,6 +8,7 @@ use xguard_common::{
         models::{
             Device, User, WireguardNetwork,
             device::{DeviceNetworkInfo, WireguardNetworkDevice},
+            device_posture::DevicePosturePolicyStatus,
             vpn_client_session::{VpnClientSession, VpnClientSessionState},
         },
     },
@@ -196,6 +197,24 @@ pub async fn disconnect_session(
         error!("Failed to update VPN session {}: {err}", session.id);
         AuthorizeError::Db(err)
     })?;
+
+    // A device with no session left keeps no posture compliance: it is evaluated again when it
+    // reconnects, so an old status never opens posture-gated firewall rules.
+    let statuses_expired =
+        DevicePosturePolicyStatus::expire_without_session(&mut *conn, session.device_id)
+            .await
+            .map_err(|err| {
+                error!(
+                    "Failed to expire posture statuses of device {}: {err}",
+                    session.device_id
+                );
+                AuthorizeError::Db(err)
+            })?;
+    if statuses_expired {
+        let _ = channels
+            .gateway_tx
+            .send(GatewayCommand::FirewallRulesChanged);
+    }
 
     // The gateway update is only needed to remove peers authorized at runtime (MFA and
     // posture-check sessions), for both connected and new sessions.

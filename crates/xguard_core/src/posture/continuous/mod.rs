@@ -1086,6 +1086,20 @@ impl ContinuousPosture {
                 if let Err(err) = self.reconcile(&pool).await {
                     error!("Continuous posture: failed to load active sessions: {err}");
                 }
+                // Compliance nobody refreshed (or of a device without a session) stops opening
+                // posture-gated firewall rules.
+                match DevicePosturePolicyStatus::expire_stale(&pool).await {
+                    Ok(true) => {
+                        info!("Continuous posture: expired stale posture compliance");
+                        channels.send_gateway_command(
+                            crate::grpc::GatewayCommand::FirewallRulesChanged,
+                        );
+                    }
+                    Ok(false) => {}
+                    Err(err) => {
+                        error!("Continuous posture: failed to expire posture statuses: {err}");
+                    }
+                }
                 last_reconcile = Some(Instant::now());
             }
             let enforced = self.enforce_expired(&pool, &channels, Instant::now()).await;
