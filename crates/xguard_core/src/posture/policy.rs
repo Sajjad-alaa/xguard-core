@@ -944,15 +944,24 @@ fn validate_hwkey_attestation(
             os.display_name()
         )));
     }
-    if os != OsType::Android {
+    if !attestation_verifiable(os) {
         return Err(invalid(format!(
-            "{}: verified hardware key attestation is currently only supported on Android \
-             (requiring it on {} would block all devices).",
+            "{}: Core cannot verify a hardware key attestation from {} devices (verification \
+             exists for Android Key Attestation, iOS App Attest and Linux TPM2_Certify), so \
+             requiring it would block all devices.",
             os.display_name(),
             os.display_name()
         )));
     }
     Ok(Some(true))
+}
+
+/// Whether Core can verify a hardware key attestation from `os` devices: Android Key
+/// Attestation, Apple App Attest (iOS) and TPM2_Certify (Linux). Windows clients send no
+/// TPM2_Certify and macOS has no App Attest, so their keys are only ever reported.
+#[must_use]
+pub fn attestation_verifiable(os: OsType) -> bool {
+    matches!(os, OsType::Android | OsType::Ios | OsType::Linux)
 }
 
 /// A validated policy, ready to store. Rules carry posture ID 0 until the policy is saved.
@@ -1628,15 +1637,16 @@ mod tests {
             .unwrap();
             assert!(edit.validate().is_err(), "{os}");
 
-            // Only Android has verified platform attestation today; non-Android rules must
-            // reject `hardware_key_attestation_required = true` rather than locking users out.
+            // Core verifies Android Key Attestation, iOS App Attest and Linux TPM2_Certify;
+            // Windows and macOS rules must reject `hardware_key_attestation_required = true`
+            // rather than locking users out.
             let required_true: EditDevicePosture = serde_json::from_value(json!({
                 "name": "p",
                 "os_rules": [{"os_type": os, "hardware_key_min_backing": backing,
                               "hardware_key_attestation_required": true}],
             }))
             .unwrap();
-            if os == "android" {
+            if matches!(os, "android" | "ios" | "linux") {
                 let policy = required_true.validate().unwrap();
                 let rule = &policy.os_rules[0];
                 assert_eq!(rule.hardware_key_attestation_required, Some(true), "{os}");
@@ -1653,7 +1663,7 @@ mod tests {
             } else {
                 assert!(
                     required_true.validate().is_err(),
-                    "{os} must reject hardware_key_attestation_required=true until verified"
+                    "{os} must reject hardware_key_attestation_required=true: nothing to verify"
                 );
             }
 

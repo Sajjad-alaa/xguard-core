@@ -769,6 +769,33 @@ fn root_of_trust_and_app_id_are_enforced() {
         "allowed XGuard Android app",
     );
 
+    // Attack: a repackaged app keeps the package name but is signed by someone else. With the
+    // XGuard signing certificate digests pinned, its attestation is refused.
+    let genuine = KeyDescription::genuine(LEVEL_TEE, &challenge());
+    let (root, intermediate, leaf) = genuine_chain(&genuine);
+    let attestation = chain(&[&leaf, &intermediate, &root]);
+    let with_digests = |digests: &[String]| {
+        super::verify_attestation_with_signing_digests(
+            &leaf.spki(),
+            &challenge(),
+            HardwareKeyBacking::Tee,
+            Some(&attestation),
+            &[root_pin(&root).as_str()],
+            None,
+            super::DEFAULT_ANDROID_ATTESTATION_APP_IDS,
+            digests,
+        )
+    };
+    assert_refused(
+        with_digests(&["33".repeat(32)]),
+        "allowed signing certificate",
+    );
+    let pinned = with_digests(&["22".repeat(32)]).unwrap();
+    assert_eq!(pinned.status, HardwareKeyAttestationStatus::Verified);
+    assert_eq!(pinned.details.unwrap()["signing_digest_pinned"], true);
+    let unpinned = with_digests(&[]).unwrap();
+    assert_eq!(unpinned.details.unwrap()["signing_digest_pinned"], false);
+
     // TPM EK certificates continue to record Reported with verified: false until paired with
     // TPM2_Certify + configured TPM CA roots.
     let ek_root = Signer::root();

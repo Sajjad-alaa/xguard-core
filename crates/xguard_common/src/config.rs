@@ -248,6 +248,19 @@ pub struct XGuardConfig {
     )]
     pub android_attestation_status_url: String,
 
+    /// SHA-256 digests (64 hex characters) of the signing certificates the XGuard Android app
+    /// is signed with. When set, an Android Key Attestation is only verified if the attested
+    /// app (`attestationApplicationId`) is signed with one of them, so a repackaged app with the
+    /// same package name cannot obtain a verified key. Empty: the package name alone is checked
+    /// (a warning is logged at start).
+    #[arg(
+        long,
+        env = "XGUARD_ANDROID_ATTESTATION_SIGNING_CERT_SHA256",
+        value_delimiter = ','
+    )]
+    #[serde(default)]
+    pub android_attestation_signing_cert_sha256: Vec<String>,
+
     /// Permitted Apple App Attest App IDs (`<TeamID>.<BundleID>`) verified against `rpIdHash`.
     #[arg(
         long,
@@ -483,6 +496,7 @@ impl XGuardConfig {
             rate_limit_per_second: 0,
             rate_limit_burst: 0,
             android_attestation_status_url: String::new(),
+            android_attestation_signing_cert_sha256: Vec::new(),
             apple_attestation_app_ids: vec!["82GZ7KN29J.local.xguard.mobile".to_owned()],
             apple_attestation_allow_dev: false,
             tpm_attestation_roots_path: None,

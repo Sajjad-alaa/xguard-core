@@ -33,9 +33,11 @@ import { ALL_OS_TYPES, osName } from '../../summary';
 import { CustomChecksSection } from './CustomChecksSection';
 import {
   ageOptions,
+  attestationVerifiable,
   CHOICE_CUSTOM,
   HWKEY_OFF,
   hardwareKeyOptions,
+  hwKeyHelp,
   versionOptions,
 } from './choices';
 import { actionLabel, actionOptions, graceOptions, intervalOptions } from './continuous';
@@ -345,19 +347,12 @@ export const PostureCheckForm = ({
       </form.AppField>
       {hwKeys[os] !== HWKEY_OFF && (
         <>
-          {checkbox(
-            `${os}_hardware_key_attested`,
-            m.posture_checks_condition_hwkey_attested(),
-          )}
-          {help(
-            os === 'android'
-              ? m.posture_checks_form_help_hwkey_android()
-              : os === 'ios'
-                ? m.posture_checks_form_help_hwkey_ios()
-                : os === 'windows' || os === 'linux'
-                  ? m.posture_checks_form_help_hwkey_tpm()
-                  : m.posture_checks_form_help_hwkey_macos(),
-          )}
+          {attestationVerifiable(os) &&
+            checkbox(
+              `${os}_hardware_key_attested`,
+              m.posture_checks_condition_hwkey_attested(),
+            )}
+          {help(hwKeyHelp(os))}
         </>
       )}
     </div>

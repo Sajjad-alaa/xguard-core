@@ -536,7 +536,7 @@ impl ContinuousPosture {
         };
         let mut cached_verified_fp = None;
         if let Some(cached) = hwkey {
-            if let Err(reason) = verify_report_signature(
+            let checked = match verify_report_signature(
                 &cached.public_key_spki,
                 &cached.fingerprint,
                 cached.attestation_format.as_deref(),
@@ -549,6 +549,13 @@ impl ContinuousPosture {
                 request.hardware_key_signature.as_deref(),
                 request.hardware_key_fingerprint.as_deref(),
             ) {
+                Ok(counter) => {
+                    hwkey::advance_assertion_counter(pool, key.0, &cached.fingerprint, counter)
+                        .await
+                }
+                Err(reason) => Err(reason),
+            };
+            if let Err(reason) = checked {
                 self.emit_report_sig_failure(
                     pool,
                     channels,
@@ -673,8 +680,10 @@ impl ContinuousPosture {
             return Err(device_revoked_status());
         }
         if let Some(ref key_row) = hwkey {
-            if sig_ctx.cached_verified_fp != Some(key_row.fingerprint.as_str())
-                && let Err(reason) = verify_report_signature(
+            let checked = if sig_ctx.cached_verified_fp == Some(key_row.fingerprint.as_str()) {
+                Ok(())
+            } else {
+                match verify_report_signature(
                     &key_row.public_key_spki,
                     &key_row.fingerprint,
                     key_row.attestation_format.as_deref(),
@@ -686,8 +695,20 @@ impl ContinuousPosture {
                     &digest,
                     sig_ctx.signature,
                     sig_ctx.fingerprint,
-                )
-            {
+                ) {
+                    Ok(counter) => {
+                        hwkey::advance_assertion_counter(
+                            pool,
+                            device_id,
+                            &key_row.fingerprint,
+                            counter,
+                        )
+                        .await
+                    }
+                    Err(reason) => Err(reason),
+                }
+            };
+            if let Err(reason) = checked {
                 let fp = key_row.fingerprint.clone();
                 drop(conn);
                 self.emit_report_sig_failure(
@@ -1149,7 +1170,7 @@ fn verify_report_signature(
     effective_digest: &str,
     sig_b64: Option<&str>,
     presented_fp: Option<&str>,
-) -> Result<(), String> {
+) -> Result<Option<u32>, String> {
     if let Some(presented) = presented_fp
         && !presented.is_empty()
         && !constant_time_eq(presented.as_bytes(), expected_fp.as_bytes())
@@ -1160,7 +1181,7 @@ fn verify_report_signature(
         return Err("missing hardware key signature".to_owned());
     };
     let msg = hwkey::report_message(location_id, pubkey, nonce, sequence, effective_digest);
-    hwkey::verify_device_signature(
+    hwkey::verify_device_signature_counted(
         spki_der,
         attestation_format,
         attestation_details,

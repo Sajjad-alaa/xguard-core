@@ -93,14 +93,46 @@ describe('hardware key attestation controls in the posture modal', () => {
     expect(
       await screen.findByTestId('field-android_hardware_key_attested'),
     ).toHaveAttribute('data-active', 'true');
-    expect(screen.getByTestId('field-windows_hardware_key_attested')).toHaveAttribute(
-      'data-active',
-      'false',
-    );
+    // Core cannot verify a Windows key's attestation: the requirement is not offered (Core
+    // refuses it), and the help says the backing is only reported.
+    expect(screen.queryByTestId('field-windows_hardware_key_attested')).toBeNull();
+    expect(
+      screen.getByText(/Windows clients do not send a TPM attestation Core can verify/),
+    ).toBeInTheDocument();
     // Linux has no minimum backing: no attestation option.
     expect(screen.queryByTestId('field-linux_hardware_key_attested')).toBeNull();
     // The help text explains verification support per OS accurately.
     expect(screen.getByText(/Core verifies Android Key Attestation/)).toBeInTheDocument();
-    expect(screen.getByText(/Core verifies TPM 2.0 TPM2_Certify/)).toBeInTheDocument();
+  });
+
+  it('offers the requirement where Core verifies attestation (Linux TPM2_Certify)', async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const linuxTpm: ApiDevicePosture = {
+      ...stored,
+      id: 10,
+      os_rules: [
+        {
+          os_type: 'linux',
+          min_kernel_version: null,
+          disk_encryption_required: null,
+          firewall_required: null,
+          screen_lock_required: null,
+          hardware_key_min_backing: 'tpm',
+          hardware_key_attestation_required: true,
+        },
+      ],
+    };
+    render(
+      <QueryClientProvider client={client}>
+        <CEPostureCheckModal locations={[]} versions={catalog} />
+      </QueryClientProvider>,
+    );
+    await act(async () => {
+      openModal(ModalName.CEPostureCheck, { posture: linuxTpm });
+    });
+    expect(
+      await screen.findByTestId('field-linux_hardware_key_attested'),
+    ).toHaveAttribute('data-active', 'true');
+    expect(screen.getByText(/dedicated TPM AK CA/)).toBeInTheDocument();
   });
 });

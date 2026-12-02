@@ -375,6 +375,9 @@ async fn main() -> Result<(), anyhow::Error> {
         config.apple_attestation_app_ids.clone(),
         config.apple_attestation_allow_dev,
     );
+    xguard_core::posture::hwkey::attestation::init_android_signing_digests(
+        &config.android_attestation_signing_cert_sha256,
+    );
     xguard_core::posture::hwkey::attestation::tpm::init_roots(
         config.tpm_attestation_roots_path.as_deref(),
         &config.tpm_attestation_root_spki_sha256,

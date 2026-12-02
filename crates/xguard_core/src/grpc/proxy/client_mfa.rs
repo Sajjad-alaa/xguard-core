@@ -1146,9 +1146,21 @@ impl ClientMfaServer {
             return Err(device_revoked_status());
         }
 
-        let reason = match self
+        let checked = match self
             .check_connect_or_mfa_signature(device, key_row, location, hw_sig, posture, purpose)
         {
+            Ok(counter) => {
+                hwkey::advance_assertion_counter(
+                    &self.pool,
+                    device.id,
+                    &key_row.fingerprint,
+                    counter,
+                )
+                .await
+            }
+            Err(reason) => Err(reason),
+        };
+        let reason = match checked {
             Ok(()) => {
                 self.continuous.hwkey_store().signature_succeeded(device.id);
                 if let Err(err) = DeviceHardwareKey::touch_verified(&self.pool, device.id).await {
@@ -1185,7 +1197,7 @@ impl ClientMfaServer {
         hw_sig: Option<&HardwareKeySignature>,
         posture: Option<&DevicePostureFacts>,
         purpose: hwkey::SignPurpose,
-    ) -> Result<(), String> {
+    ) -> Result<Option<u32>, String> {
         let Some(sig) = hw_sig else {
             return Err("missing hardware key signature".to_owned());
         };
@@ -1220,7 +1232,7 @@ impl ClientMfaServer {
                 )
             }
         };
-        hwkey::verify_device_signature(
+        hwkey::verify_device_signature_counted(
             &key_row.public_key_spki,
             key_row.attestation_format.as_deref(),
             key_row.attestation_details.as_ref(),
@@ -1352,15 +1364,21 @@ impl ClientMfaServer {
         );
         let reg_msg =
             hwkey::register_message(&request.pubkey, &request.nonce, backing, &fingerprint);
-        if let Err(reason) = hwkey::verify_device_signature(
+        let old_checked = match hwkey::verify_device_signature_counted(
             &old.public_key_spki,
             old.attestation_format.as_deref(),
             old.attestation_details.as_ref(),
             &rotate_msg,
             &request.old_key_signature,
-        )
-        .map_err(|err| format!("old key: {err}"))
-        {
+        ) {
+            Ok(counter) => {
+                hwkey::advance_assertion_counter(&self.pool, device.id, &old.fingerprint, counter)
+                    .await
+            }
+            Err(err) => Err(err.to_string()),
+        }
+        .map_err(|err| format!("old key: {err}"));
+        if let Err(reason) = old_checked {
             self.emit_hwkey_signature_failed(
                 &user,
                 &device,
@@ -1387,7 +1405,7 @@ impl ClientMfaServer {
             request.attestation.as_ref(),
         )
         .map_err(hwkey_error_to_status)?;
-        if let Err(reason) = hwkey::verify_device_signature(
+        let new_counter = match hwkey::verify_device_signature_counted(
             &canonical_spki,
             attestation.format.as_deref(),
             attestation.details.as_ref(),
@@ -1396,16 +1414,19 @@ impl ClientMfaServer {
         )
         .map_err(|err| format!("new key: {err}"))
         {
-            self.emit_hwkey_signature_failed(
-                &user,
-                &device,
-                None,
-                Some(ip),
-                Some(old.fingerprint.clone()),
-                format!("key rotation refused: {reason}"),
-            );
-            return Err(posture_signature_invalid_status(&reason));
-        }
+            Ok(counter) => counter,
+            Err(reason) => {
+                self.emit_hwkey_signature_failed(
+                    &user,
+                    &device,
+                    None,
+                    Some(ip),
+                    Some(old.fingerprint.clone()),
+                    format!("key rotation refused: {reason}"),
+                );
+                return Err(posture_signature_invalid_status(&reason));
+            }
+        };
         self.continuous.hwkey_store().signature_succeeded(device.id);
 
         let rotated = DeviceHardwareKey::rotate(
@@ -1427,6 +1448,11 @@ impl ClientMfaServer {
         if !rotated {
             // Revoked or rotated concurrently.
             return Err(Status::aborted("the hardware key changed; try again"));
+        }
+        if let Err(err) =
+            hwkey::advance_assertion_counter(&self.pool, device.id, &fingerprint, new_counter).await
+        {
+            warn!("Device {device}: {err}");
         }
         // Cached keys of continuous posture sessions are stale now.
         self.continuous.remove_device(device.id);
@@ -1543,23 +1569,26 @@ impl ClientMfaServer {
 
         let reg_msg =
             hwkey::register_message(&request.pubkey, &request.nonce, backing, &fingerprint);
-        if let Err(err) = hwkey::verify_device_signature(
+        let registration_counter = match hwkey::verify_device_signature_counted(
             &canonical_spki,
             attestation.format.as_deref(),
             attestation.details.as_ref(),
             &reg_msg,
             &request.proof_signature,
         ) {
-            self.emit_hwkey_signature_failed(
-                &user,
-                &device,
-                None,
-                Some(ip),
-                Some(fingerprint),
-                err.to_string(),
-            );
-            return Err(posture_signature_invalid_status(&err.to_string()));
-        }
+            Ok(counter) => counter,
+            Err(err) => {
+                self.emit_hwkey_signature_failed(
+                    &user,
+                    &device,
+                    None,
+                    Some(ip),
+                    Some(fingerprint),
+                    err.to_string(),
+                );
+                return Err(posture_signature_invalid_status(&err.to_string()));
+            }
+        };
 
         let inserted = DeviceHardwareKey::insert_if_absent(
             &self.pool,
@@ -1586,6 +1615,16 @@ impl ClientMfaServer {
             } else {
                 device_key_already_registered_status()
             });
+        }
+        if let Err(err) = hwkey::advance_assertion_counter(
+            &self.pool,
+            device.id,
+            &fingerprint,
+            registration_counter,
+        )
+        .await
+        {
+            warn!("Device {device}: {err}");
         }
 
         info!(

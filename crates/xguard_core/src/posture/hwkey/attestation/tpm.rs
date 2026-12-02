@@ -562,8 +562,8 @@ fn verify_ak_public(ak_pub_area: &[u8], leaf_spki: &[u8]) -> Result<(), HwKeyErr
                 .map_err(|_| invalid("the TPM AK certificate is not an RSA key"))?;
             use rsa::traits::PublicKeyParts as _;
             let same_modulus = leaf.n().to_bytes_be() == modulus;
-            let same_exponent = leaf.e().to_bytes_be() == exponent.to_be_bytes()
-                [exponent.leading_zeros() as usize / 8..];
+            let same_exponent = leaf.e().to_bytes_be()
+                == exponent.to_be_bytes()[exponent.leading_zeros() as usize / 8..];
             if !(same_modulus && same_exponent) {
                 return Err(invalid(
                     "the TPM AK public area does not match the AK certificate",

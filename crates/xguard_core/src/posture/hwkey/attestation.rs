@@ -47,6 +47,49 @@ const ANDROID_KEY_ATTESTATION_OID: &[u64] = &[1, 3, 6, 1, 4, 1, 11129, 2, 1, 17]
 /// Package IDs permitted in Android Key Attestation `attestationApplicationId`.
 pub const DEFAULT_ANDROID_ATTESTATION_APP_IDS: &[&str] = &["local.xguard.mobile"];
 
+/// Pinned SHA-256 digests of the Android app's signing certificates (lower-case hex); empty
+/// when not configured.
+static ANDROID_SIGNING_DIGESTS: std::sync::RwLock<Vec<String>> =
+    std::sync::RwLock::new(Vec::new());
+
+/// Sets the Android app signing-certificate digests attestations must match (see
+/// `XGUARD_ANDROID_ATTESTATION_SIGNING_CERT_SHA256`). Malformed entries are ignored.
+pub fn init_android_signing_digests(digests: &[String]) {
+    let mut pinned: Vec<String> = Vec::new();
+    for digest in digests {
+        let lower = digest.trim().replace(':', "").to_ascii_lowercase();
+        if lower.len() == 64 && lower.bytes().all(|b| b.is_ascii_hexdigit()) {
+            pinned.push(lower);
+        } else if !lower.is_empty() {
+            warn!("Ignoring malformed Android signing certificate digest '{digest}'");
+        }
+    }
+    pinned.sort_unstable();
+    pinned.dedup();
+    if pinned.is_empty() {
+        warn!(
+            "No Android app signing certificate digests are pinned \
+             (XGUARD_ANDROID_ATTESTATION_SIGNING_CERT_SHA256): Android Key Attestation checks \
+             the package name only"
+        );
+    } else {
+        info!(
+            "Pinned {} Android app signing certificate digest(s)",
+            pinned.len()
+        );
+    }
+    *ANDROID_SIGNING_DIGESTS
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = pinned;
+}
+
+fn android_signing_digests() -> Vec<String> {
+    ANDROID_SIGNING_DIGESTS
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
 /// SHA-256 digests of Google's active Hardware Attestation Root SPKIs
 /// (retrieved from https://android.googleapis.com/attestation/root).
 pub const GOOGLE_HARDWARE_ATTESTATION_ROOT_SPKI_SHA256: &[&str] = &[
@@ -132,6 +175,31 @@ pub fn verify_attestation_with_app_ids(
     status_list: Option<&revocation::StatusEntries>,
     expected_app_ids: &[&str],
 ) -> Result<AttestationOutcome, HwKeyError> {
+    verify_attestation_with_signing_digests(
+        spki_der,
+        nonce,
+        backing,
+        attestation,
+        trusted_android_roots,
+        status_list,
+        expected_app_ids,
+        &android_signing_digests(),
+    )
+}
+
+/// Same as [`verify_attestation_with_app_ids`] with explicit pinned Android app signing
+/// certificate digests (empty: not pinned).
+#[allow(clippy::too_many_arguments)]
+pub fn verify_attestation_with_signing_digests(
+    spki_der: &[u8],
+    nonce: &str,
+    backing: HardwareKeyBacking,
+    attestation: Option<&HardwareKeyAttestation>,
+    trusted_android_roots: &[&str],
+    status_list: Option<&revocation::StatusEntries>,
+    expected_app_ids: &[&str],
+    expected_signing_digests: &[String],
+) -> Result<AttestationOutcome, HwKeyError> {
     let Some(att) = attestation else {
         return Ok(AttestationOutcome {
             status: HardwareKeyAttestationStatus::Reported,
@@ -149,6 +217,7 @@ pub fn verify_attestation_with_app_ids(
             trusted_android_roots,
             status_list,
             expected_app_ids,
+            expected_signing_digests,
         ),
         "apple_app_attest" => apple::verify_apple_app_attest(
             spki_der,
@@ -389,6 +458,7 @@ fn verify_android_attestation(
     trusted_roots: &[&str],
     status_list: Option<&revocation::StatusEntries>,
     expected_app_ids: &[&str],
+    expected_signing_digests: &[String],
 ) -> Result<AttestationOutcome, HwKeyError> {
     let expected_level = match backing {
         HardwareKeyBacking::Tee => SECURITY_LEVEL_TEE,
@@ -560,6 +630,20 @@ fn verify_android_attestation(
         .iter()
         .map(|d| hex_lower(d))
         .collect();
+    // The package name alone can be reused by a repackaged app; with pinned digests the
+    // attested app must also be signed with one of XGuard's signing certificates.
+    let signing_digest_pinned = !expected_signing_digests.is_empty();
+    if signing_digest_pinned
+        && !sig_digests.iter().any(|digest| {
+            expected_signing_digests
+                .iter()
+                .any(|pinned| constant_time_eq(digest.as_bytes(), pinned.as_bytes()))
+        })
+    {
+        return Err(invalid(
+            "the attested Android app is not signed with an allowed signing certificate",
+        ));
+    }
 
     Ok(AttestationOutcome {
         status: HardwareKeyAttestationStatus::Verified,
@@ -576,6 +660,7 @@ fn verify_android_attestation(
             "verified_boot_state": rot.verified_boot_state,
             "package_names": app_id.package_names,
             "signature_digests_sha256": sig_digests,
+            "signing_digest_pinned": signing_digest_pinned,
         })),
     })
 }

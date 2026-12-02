@@ -346,6 +346,29 @@ fn apple_app_attest_cbor_assertion_verifies_and_rejects_mismatches() {
         .is_err()
     );
 
+    // The counter is handed to the caller, which must check that it increases.
+    let counter = super::verify_device_signature_counted(
+        &spki_der,
+        Some("apple_app_attest"),
+        Some(&details),
+        &msg,
+        &make_assertion(rp_id_hash.as_slice(), 7, &msg),
+    )
+    .unwrap();
+    assert_eq!(counter, Some(7));
+    // An App Attest key never signs plainly, so a plain signature can't skip the counter.
+    let plain: p256::ecdsa::DerSignature = sk.sign(&msg);
+    assert!(
+        verify_device_signature(
+            &spki_der,
+            Some("apple_app_attest"),
+            Some(&details),
+            &msg,
+            &BASE64.encode(plain.as_bytes()),
+        )
+        .is_err()
+    );
+
     // Tampered message fails.
     let tampered = report_message(5, "wg-pub", &"a".repeat(64), 4, &"b".repeat(64));
     assert!(
@@ -358,4 +381,99 @@ fn apple_app_attest_cbor_assertion_verifies_and_rejects_mismatches() {
         )
         .is_err()
     );
+}
+
+/// Attack: a captured App Attest assertion (or one from a cloned key) is presented again. Its
+/// counter does not increase, so it is refused; a new key starts from zero again.
+#[sqlx::test]
+async fn app_attest_counter_must_increase(
+    _: sqlx::postgres::PgPoolOptions,
+    options: sqlx::postgres::PgConnectOptions,
+) {
+    use xguard_common::db::{
+        models::{
+            Device, DeviceType, User,
+            device_hardware_key::{DeviceHardwareKey, HardwareKeyAttestationStatus},
+        },
+        setup_pool,
+    };
+
+    use super::advance_assertion_counter;
+
+    let pool = setup_pool(options).await;
+    let user = User::new("ios", None, "User", "Ios", "ios@example.org", None)
+        .save(&pool)
+        .await
+        .unwrap();
+    let device = Device::new(
+        "iphone".into(),
+        "key-iphone".into(),
+        user.id,
+        DeviceType::User,
+        None,
+        true,
+    )
+    .save(&pool)
+    .await
+    .unwrap();
+    let spki = vec![0x30; 91];
+    let fingerprint = "a".repeat(64);
+    assert!(
+        DeviceHardwareKey::insert_if_absent(
+            &pool,
+            device.id,
+            &spki,
+            &fingerprint,
+            HardwareKeyBacking::SecureEnclave,
+            HardwareKeyAttestationStatus::Verified,
+            Some("apple_app_attest"),
+            None,
+        )
+        .await
+        .unwrap()
+    );
+
+    advance_assertion_counter(&pool, device.id, &fingerprint, Some(5))
+        .await
+        .unwrap();
+    // Replayed (same counter) and older counters are refused.
+    assert!(
+        advance_assertion_counter(&pool, device.id, &fingerprint, Some(5))
+            .await
+            .unwrap_err()
+            .contains("did not increase")
+    );
+    assert!(
+        advance_assertion_counter(&pool, device.id, &fingerprint, Some(4))
+            .await
+            .is_err()
+    );
+    advance_assertion_counter(&pool, device.id, &fingerprint, Some(6))
+        .await
+        .unwrap();
+    // Keys without a counter (not App Attest) are unaffected.
+    advance_assertion_counter(&pool, device.id, &fingerprint, None)
+        .await
+        .unwrap();
+
+    // A rotated key starts over.
+    let new_fingerprint = "b".repeat(64);
+    assert!(
+        DeviceHardwareKey::rotate(
+            &pool,
+            device.id,
+            &fingerprint,
+            &spki,
+            &new_fingerprint,
+            HardwareKeyBacking::SecureEnclave,
+            HardwareKeyAttestationStatus::Verified,
+            Some("apple_app_attest"),
+            None,
+        )
+        .await
+        .unwrap()
+    );
+    advance_assertion_counter(&pool, device.id, &new_fingerprint, Some(1))
+        .await
+        .unwrap();
 }
