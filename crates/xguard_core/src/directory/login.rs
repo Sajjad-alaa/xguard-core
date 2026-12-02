@@ -12,7 +12,7 @@
 use sqlx::PgPool;
 use xguard_common::db::{Id, models::User};
 
-use super::{DirectoryClient, DirectoryError, model::DirectoryUser};
+use super::{DirectoryClient, DirectoryError};
 use crate::handlers::user::check_username;
 
 /// Who the directory says signed in.
@@ -31,7 +31,7 @@ fn in_sync_groups(config: &super::DirectoryConfig, groups: &[String]) -> bool {
 /// directory sync/sign-in created the account. A local account that merely shares a username or
 /// path with a directory entry is not linked, so an unrelated directory user named like a local
 /// admin cannot sign in as them.
-pub(super) fn is_linked(user: &User<Id>, _remote: &DirectoryUser) -> bool {
+pub(super) fn is_linked<I>(user: &User<I>) -> bool {
     user.from_ldap
 }
 
@@ -45,7 +45,22 @@ pub async fn authenticate(
     local: Option<&User<Id>>,
 ) -> Result<LoginOutcome, DirectoryError> {
     let config = super::enabled_config()?;
+    authenticate_with(pool, config, username_or_email, password, local).await
+}
+
+pub(super) async fn authenticate_with(
+    pool: &PgPool,
+    config: super::DirectoryConfig,
+    username_or_email: &str,
+    password: &str,
+    local: Option<&User<Id>>,
+) -> Result<LoginOutcome, DirectoryError> {
     if password.is_empty() {
+        return Ok(LoginOutcome::Rejected);
+    }
+    // An XGuard account not linked to the directory never signs in with a directory password.
+    // Decided before connecting, so its password is never sent to the directory server.
+    if local.is_some_and(|user| !is_linked(user)) {
         return Ok(LoginOutcome::Rejected);
     }
     let mut client = DirectoryClient::connect(config.clone()).await?;
@@ -108,7 +123,7 @@ pub async fn authenticate(
         }
 
         if let Some(user) = local {
-            if !is_linked(user, &remote) {
+            if !is_linked(user) {
                 return Ok(LoginOutcome::Rejected);
             }
             return Ok(LoginOutcome::Authenticated(Box::new(user.clone())));

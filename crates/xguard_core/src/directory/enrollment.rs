@@ -221,7 +221,7 @@ pub async fn store_tokens(
             let Some(remote) = client.find_user(&user.username).await? else {
                 return Err(DirectoryError::Refused("no directory entry".into()));
             };
-            if !is_linked(user, &remote) {
+            if !is_linked(user) {
                 return Err(DirectoryError::Refused(
                     "the directory entry is not linked to this account".into(),
                 ));

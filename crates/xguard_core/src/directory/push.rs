@@ -23,7 +23,7 @@ use xguard_common::db::{
 
 use super::{
     Authority, DirectoryClient, DirectoryConfig, DirectoryError, SyncOptions,
-    model::DirectorySnapshot,
+    model::{DirectorySnapshot, DirectoryUser},
     plan::plan,
     sync::{load_local, set_sync_status},
 };
@@ -149,7 +149,54 @@ async fn in_scope(
     Ok(groups.iter().any(|group| config.is_sync_group(group)))
 }
 
-/// Writes a new password for `user` to the directory, if the user is synced.
+/// Which directory entry, if any, may receive `user`'s password. Decided from XGuard's own
+/// records, before anything is sent to the directory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PasswordTarget<'a> {
+    /// Never write this user's password to the directory.
+    None,
+    /// The account came from the directory: its entry is the one with the same username.
+    DirectoryAccount,
+    /// XGuard created the entry (`create_remote_user`) and recorded where: only an entry with
+    /// exactly this RDN value and parent DN is this user's.
+    CreatedByXGuard { rdn: &'a str, path: &'a str },
+}
+
+/// Where `user`'s password may go. A local account that merely shares a username with a
+/// directory entry (for example one created by OpenID sign-in) never writes to it, and neither
+/// does an admin: admins are XGuard-local and never synced.
+#[must_use]
+pub fn password_target<I>(user: &User<I>, is_admin: bool) -> PasswordTarget<'_> {
+    if is_admin {
+        return PasswordTarget::None;
+    }
+    if user.from_ldap {
+        return PasswordTarget::DirectoryAccount;
+    }
+    match (user.ldap_rdn.as_deref(), user.ldap_user_path.as_deref()) {
+        (Some(rdn), Some(path)) if !rdn.is_empty() && !path.is_empty() => {
+            PasswordTarget::CreatedByXGuard { rdn, path }
+        }
+        _ => PasswordTarget::None,
+    }
+}
+
+impl PasswordTarget<'_> {
+    /// Whether `remote`, found by username, is the entry this target allows.
+    #[must_use]
+    pub fn accepts(&self, remote: &DirectoryUser) -> bool {
+        match self {
+            Self::None => false,
+            Self::DirectoryAccount => true,
+            Self::CreatedByXGuard { rdn, path } => {
+                remote.rdn.eq_ignore_ascii_case(rdn) && super::model::same_dn(&remote.path, path)
+            }
+        }
+    }
+}
+
+/// Writes a new password for `user` to the directory, if the user is synced and linked to a
+/// directory entry (see [`password_target`]).
 ///
 /// Call it before storing the password in XGuard: when this fails, the change should fail too,
 /// so the two never disagree.
@@ -163,25 +210,57 @@ pub async fn set_password(
         Err(DirectoryError::Disabled) => return Ok(()),
         Err(err) => return Err(err),
     };
+    set_password_with(pool, config, user, password).await
+}
+
+pub(super) async fn set_password_with(
+    pool: &PgPool,
+    config: DirectoryConfig,
+    user: &User<Id>,
+    password: &str,
+) -> Result<(), DirectoryError> {
+    // Decide before connecting, so an unlinked account's password never reaches the directory.
+    let is_admin = user.is_admin(pool).await?;
+    let target = password_target(user, is_admin);
+    if target == PasswordTarget::None {
+        debug!(
+            "Not writing the password of {} to the directory: the account is not linked to a \
+             directory entry, or is an admin",
+            user.username
+        );
+        return Ok(());
+    }
     if !in_scope(pool, &config, user).await? {
         return Ok(());
     }
     let mut client = DirectoryClient::connect(config).await?;
     let result = async {
         match client.find_user(&user.username).await? {
-            Some(remote) => client.set_password(&remote.dn, password).await,
+            Some(remote) if target.accepts(&remote) => client
+                .set_password(&remote.dn, password)
+                .await
+                .map(|()| true),
+            Some(remote) => {
+                warn!(
+                    "Not writing the password of {} to directory entry {}: it is not the entry \
+                     XGuard created for this account",
+                    user.username, remote.dn
+                );
+                Ok(false)
+            }
             // The account is created by the next push, with this password unknown; it is set on
             // the user's next sign-in.
-            None => Ok(()),
+            None => Ok(false),
         }
     }
     .await;
     client.close().await;
-    result?;
-    sqlx::query(r#"UPDATE "user" SET ldap_pass_randomized = false WHERE id = $1"#)
-        .bind(user.id)
-        .execute(pool)
-        .await?;
+    if result? {
+        sqlx::query(r#"UPDATE "user" SET ldap_pass_randomized = false WHERE id = $1"#)
+            .bind(user.id)
+            .execute(pool)
+            .await?;
+    }
     Ok(())
 }
 
@@ -196,15 +275,16 @@ pub async fn push_user(
     let Some(user) = User::find_by_id(pool, user_id).await? else {
         return Ok(());
     };
-    if !in_scope(pool, &config, &user).await? {
+    // Admins are XGuard-local: never pushed, decided before connecting.
+    if user.is_admin(pool).await? || !in_scope(pool, &config, &user).await? {
         return Ok(());
     }
     // For a single user's push, XGuard is the source of truth.
     config.authority = Authority::XGuard;
     let mut client = DirectoryClient::connect(config.clone()).await?;
     let result = async {
-        let (local, local_groups) = load_local(pool).await?;
-        let Some(local_user) = local.into_iter().find(|u| u.id == user_id) else {
+        let (local, local_groups, admin_groups) = load_local(pool).await?;
+        let Some(mut local_user) = local.into_iter().find(|u| u.id == user_id) else {
             return Ok(());
         };
         let mut found = client.find_user(&user.username).await?;
@@ -212,10 +292,21 @@ pub async fn push_user(
             && let Some(old_username) = old_username
             && let Some(entry) = client.find_user(old_username).await?
         {
+            // Only rename the entry that belongs to this account, never a same-named stranger.
+            let target = password_target(&user, local_user.is_admin);
+            if !target.accepts(&entry) {
+                return Err(DirectoryError::Refused(format!(
+                    "directory entry {} is not linked to {}",
+                    entry.dn, user.username
+                )));
+            }
             // Renamed in XGuard: rename the entry, then carry on as with any other change.
-            client
+            let dn = client
                 .update_user(&entry, &local_user.attributes(&config))
                 .await?;
+            super::sync::record_location(pool, user.id, &dn).await;
+            local_user.rdn = super::model::rdn_value(&dn, &config.rdn_attr);
+            local_user.path = Some(super::model::parent_dn(&dn).to_owned());
             found = client.find_user(&user.username).await?;
         }
         let mut snapshot = DirectorySnapshot {
@@ -241,6 +332,7 @@ pub async fn push_user(
             &config,
             std::slice::from_ref(&local_user),
             &local_groups,
+            &admin_groups,
             &snapshot,
         );
         // A single-user push never deletes anything.
