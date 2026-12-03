@@ -1200,7 +1200,10 @@ pub async fn attempt_auto_adoption(
             pool,
             SetupAutoAdoptionComponent::Edge,
             edge_endpoint,
-            config.adopt_edge_token.as_deref(),
+            config
+                .adopt_edge_token
+                .as_ref()
+                .map(|token| token.expose_secret()),
             None,
         )
         .await

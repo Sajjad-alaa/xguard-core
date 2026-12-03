@@ -222,7 +222,8 @@ pub struct XGuardConfig {
     /// The Edge adoption token: the one Edge prints at first start, or its
     /// `XGUARD_PROXY_ADOPTION_TOKEN`. Edge refuses adoption without it.
     #[arg(long, env = "XGUARD_ADOPT_EDGE_TOKEN", hide_env_values = true)]
-    pub adopt_edge_token: Option<String>,
+    #[serde(skip_serializing)]
+    pub adopt_edge_token: Option<crate::secret::SecretStringWrapper>,
 
     /// The adoption token set on the Gateway (`XGUARD_GATEWAY_ADOPTION_TOKEN`), when it has one.
     #[arg(long, env = "XGUARD_ADOPT_GATEWAY_TOKEN", hide_env_values = true)]
@@ -595,5 +596,36 @@ mod tests {
                 .validate_adopt_flags()
                 .is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod adoption_token_tests {
+    use clap::Parser;
+
+    use super::XGuardConfig;
+
+    /// The Edge adoption token was logged in cleartext with the config (Debug at start-up)
+    /// and serialized with it.
+    #[test]
+    fn adoption_tokens_are_never_printed() {
+        let config = XGuardConfig::try_parse_from([
+            "xguard",
+            "--adopt-edge-token",
+            "edge-secret-123",
+            "--adopt-gateway-token",
+            "gateway-secret-456",
+        ])
+        .unwrap();
+        assert_eq!(
+            config.adopt_edge_token.as_ref().unwrap().expose_secret(),
+            "edge-secret-123"
+        );
+        let debug = format!("{config:?}");
+        assert!(!debug.contains("edge-secret-123"), "{debug}");
+        assert!(!debug.contains("gateway-secret-456"), "{debug}");
+        let json = serde_json::to_string(&config).unwrap();
+        assert!(!json.contains("edge-secret-123"));
+        assert!(!json.contains("gateway-secret-456"));
     }
 }
