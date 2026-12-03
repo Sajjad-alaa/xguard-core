@@ -375,6 +375,7 @@ async fn main() -> Result<(), anyhow::Error> {
         config.apple_attestation_app_ids.clone(),
         config.apple_attestation_allow_dev,
     );
+    xguard_core::letsencrypt::init_acme_extra_roots(config.acme_extra_roots_path.as_deref());
     xguard_core::posture::hwkey::attestation::init_android_signing_digests(
         &config.android_attestation_signing_cert_sha256,
     );

@@ -236,6 +236,29 @@ pub(crate) fn parse_cert_expiry(cert_pem: &str) -> Option<NaiveDateTime> {
         .ok()
 }
 
+/// Extra trust anchors from `XGUARD_ACME_EXTRA_ROOTS_PATH` (see [`init_acme_extra_roots`]).
+static ACME_EXTRA_ROOTS: std::sync::OnceLock<Vec<rustls_pki_types::CertificateDer<'static>>> =
+    std::sync::OnceLock::new();
+
+/// Loads extra roots trusted for ACME certificates (for example Let's Encrypt staging) from a
+/// PEM bundle. Call once at start.
+pub fn init_acme_extra_roots(path: Option<&str>) {
+    use rustls_pki_types::{CertificateDer, pem::PemObject};
+
+    let Some(path) = path.map(str::trim).filter(|p| !p.is_empty()) else {
+        return;
+    };
+    let roots = match CertificateDer::pem_file_iter(path) {
+        Ok(iter) => iter.filter_map(Result::ok).collect::<Vec<_>>(),
+        Err(err) => {
+            warn!("Failed to read extra ACME roots from {path}: {err}");
+            return;
+        }
+    };
+    info!("Trusting {} extra root(s) for ACME certificates", roots.len());
+    let _ = ACME_EXTRA_ROOTS.set(roots);
+}
+
 /// Extra trust anchors for tests (a test CA stands in for Let's Encrypt).
 #[cfg(test)]
 static TEST_ACME_ROOTS: std::sync::Mutex<Vec<rustls_pki_types::CertificateDer<'static>>> =
@@ -264,6 +287,9 @@ fn verify_acme_chain(
     let mut roots = RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
     };
+    for der in ACME_EXTRA_ROOTS.get().into_iter().flatten() {
+        let _ = roots.add(der.clone());
+    }
     #[cfg(test)]
     for der in TEST_ACME_ROOTS
         .lock()

@@ -275,6 +275,13 @@ pub struct XGuardConfig {
     #[arg(long, env = "XGUARD_APPLE_ATTESTATION_ALLOW_DEV", default_value_t = false)]
     pub apple_attestation_allow_dev: bool,
 
+    /// Optional PEM bundle of extra roots trusted for certificates Edge obtains over ACME, in
+    /// addition to the public Web PKI roots (for example the Let's Encrypt staging roots when
+    /// Edge runs with `XGUARD_PROXY_ACME_STAGING`).
+    #[arg(long, env = "XGUARD_ACME_EXTRA_ROOTS_PATH")]
+    #[serde(default)]
+    pub acme_extra_roots_path: Option<String>,
+
     /// Optional PEM bundle path of the dedicated TPM AK CA (root) certificates for verifying
     /// `tpm2_certify` device key attestations. Use a CA that only issues Attestation Key
     /// certificates (TCG AK extended key usage 2.23.133.8.3) after an EK-based credential
@@ -500,6 +507,7 @@ impl XGuardConfig {
             android_attestation_signing_cert_sha256: Vec::new(),
             apple_attestation_app_ids: vec!["82GZ7KN29J.local.xguard.mobile".to_owned()],
             apple_attestation_allow_dev: false,
+            acme_extra_roots_path: None,
             tpm_attestation_roots_path: None,
             tpm_attestation_root_spki_sha256: Vec::new(),
             trusted_proxies: Vec::new(),
