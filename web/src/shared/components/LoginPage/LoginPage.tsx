@@ -6,16 +6,16 @@ import { LoginPageLogo } from './LoginPageLogo';
 
 const CAPABILITIES = [
   {
-    title: 'Hardware-Verified Device Identity',
-    desc: 'TPM 2.0, Apple App Attest, and Secure Enclave keys pinned per device.',
+    title: 'Hardware-Backed Device Keys',
+    desc: 'TPM 2.0, Secure Enclave and Android Keystore keys, verified by attestation where the platform supports it.',
   },
   {
-    title: 'Continuous Zero-Trust Posture',
-    desc: 'Real-time EDR, Geo-IP, OS update age, and firewall rule compliance.',
+    title: 'Continuous Device Posture',
+    desc: 'Periodic reports on EDR, Geo-IP, OS updates, disk encryption and firewall, checked per location.',
   },
   {
-    title: 'Adaptive WireGuard Access',
-    desc: 'Dynamic peer enforcement and hardware FIDO2 authentication on every tunnel.',
+    title: 'WireGuard Access with MFA',
+    desc: 'Per-location MFA for VPN connections: TOTP, email, OpenID, FIDO2 security keys and mobile approval.',
   },
 ] as const;
 
@@ -34,7 +34,7 @@ export const LoginPage = ({ children, id }: PropsWithChildren & { id?: string })
           </div>
 
           <div className="showcase-hero">
-            <h2>Zero-Trust Network Access, Hardware-Verified.</h2>
+            <h2>Zero-Trust Network Access, Device-Aware.</h2>
             <p>
               Protect private networks with hardware-backed device identity, continuous
               endpoint posture verification, and identity-aware WireGuard policy
@@ -77,7 +77,7 @@ export const LoginPage = ({ children, id }: PropsWithChildren & { id?: string })
           </ul>
 
           <div className="showcase-footer">
-            <span>TLS 1.3 Control Plane</span>
+            <span>WireGuard VPN</span>
             <span>•</span>
             <span>FIDO2 + TOTP + OIDC MFA</span>
           </div>

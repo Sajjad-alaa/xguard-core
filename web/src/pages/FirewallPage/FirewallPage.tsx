@@ -3,7 +3,6 @@ import { useSuspenseQuery } from '@tanstack/react-query';
 import { useNavigate, useSearch } from '@tanstack/react-router';
 import { useCallback, useMemo } from 'react';
 import { m } from '../../paraglide/messages';
-import { FirewallRuleAction } from '../../shared/api/types';
 import { EnterpriseHeroHeader } from '../../shared/components/EnterpriseHeroHeader/EnterpriseHeroHeader';
 import { Page } from '../../shared/components/Page/Page';
 import { TablePageLayout } from '../../shared/layout/TablePageLayout/TablePageLayout';
@@ -16,6 +15,7 @@ import { Tabs } from '../../shared/xguard-ui/components/Tabs/Tabs';
 import type { TabsItem } from '../../shared/xguard-ui/components/Tabs/types';
 import { EnforcementTable } from './EnforcementTable';
 import { FirewallRulesTable } from './FirewallRulesTable';
+import { firewallHeroMetrics } from './heroMetrics';
 import { CESnatBindingModal } from './modals/CESnatBindingModal';
 import { SnatTable } from './SnatTable';
 import { FirewallPageTab, type FirewallPageTabValue } from './tabs';
@@ -65,42 +65,10 @@ export const FirewallPage = () => {
     [activeTab, selectTab],
   );
 
-  const metrics = useMemo(() => {
-    const allowCount = rules.filter(
-      (r) => r.enabled && r.action === FirewallRuleAction.Allow,
-    ).length;
-    const blockCount = rules.filter(
-      (r) => r.enabled && r.action !== FirewallRuleAction.Allow,
-    ).length;
-    const enforcedLocations = locations.filter((loc) => loc.acl_enabled).length;
-
-    return [
-      {
-        label: 'Policy Rules',
-        value: rules.length,
-        meta: `${rules.filter((r) => r.enabled).length} enabled across control plane`,
-        tone: 'teal' as const,
-      },
-      {
-        label: 'Allow Rules',
-        value: allowCount,
-        meta: 'Zero-trust & posture-gated permit rules',
-        tone: 'emerald' as const,
-      },
-      {
-        label: 'Deny / Reject',
-        value: blockCount,
-        meta: `${snat.length} SNAT rule(s) configured`,
-        tone: 'amber' as const,
-      },
-      {
-        label: 'Enforced Locations',
-        value: enforcedLocations,
-        meta: `Of ${locations.length} total location(s)`,
-        tone: 'indigo' as const,
-      },
-    ];
-  }, [locations, rules, snat.length]);
+  const metrics = useMemo(
+    () => firewallHeroMetrics(rules, locations, snat.length),
+    [locations, rules, snat.length],
+  );
 
   return (
     <>
