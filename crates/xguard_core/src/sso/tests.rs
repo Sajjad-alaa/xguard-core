@@ -691,3 +691,82 @@ async fn test_edge_sign_in_is_bound_and_single_use() {
     .unwrap_err();
     assert!(matches!(err.error, EdgeError::Expired));
 }
+
+/// Links stored before subjects were scoped hold the bare `sub`; those users used to be locked
+/// out of OpenID sign-in. Signing in through the configured provider upgrades the link, and an
+/// identity from another issuer never claims it.
+#[sqlx::test]
+async fn legacy_bare_subject_links_are_upgraded(_: PgPoolOptions, options: PgConnectOptions) {
+    let pool = setup_pool(options).await;
+    xguard_common::db::models::settings::initialize_current_settings(&pool)
+        .await
+        .unwrap();
+    let mut conn = pool.acquire().await.unwrap();
+    ProviderConfig::save(
+        &mut conn,
+        ProviderInput {
+            kind: ProviderKind::Google,
+            issuer: "https://idp.example.org".into(),
+            client_id: "client".into(),
+            client_secret: Some("s".into()),
+            enabled: true,
+            display_name: None,
+            disable_password_management: false,
+            directory_sync: Default::default(),
+        },
+    )
+    .await
+    .unwrap();
+    let user = User::new("legacy", None, "User", "Legacy", "legacy@example.org", None)
+        .save(&pool)
+        .await
+        .unwrap();
+    sqlx::query(r#"UPDATE "user" SET openid_sub = 'old-sub' WHERE id = $1"#)
+        .bind(user.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // Another issuer with the same subject (and an unverified email) gets nothing.
+    let mut foreign = identity("old-sub", "attacker@example.org", false);
+    foreign.issuer = "https://other.example.org".into();
+    assert!(resolve_user(&pool, &foreign).await.is_err());
+
+    let signed_in = resolve_user(&pool, &identity("old-sub", "changed@example.org", false))
+        .await
+        .unwrap();
+    assert_eq!(signed_in.id, user.id);
+    let stored = User::find_by_id(&pool, user.id).await.unwrap().unwrap();
+    assert_eq!(
+        stored.openid_sub.as_deref(),
+        Some("https://idp.example.org\nold-sub")
+    );
+
+    // The migration scopes the remaining legacy links to the one configured provider.
+    let other = User::new("legacy2", None, "User", "Legacy", "legacy2@example.org", None)
+        .save(&pool)
+        .await
+        .unwrap();
+    sqlx::query(r#"UPDATE "user" SET openid_sub = 'old-2' WHERE id = $1"#)
+        .bind(other.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::raw_sql(include_str!(
+        "../../../../migrations/20261202010400_[xguard]_openid_sub_issuer_scope.up.sql"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let migrated = User::find_by_id(&pool, other.id).await.unwrap().unwrap();
+    assert_eq!(
+        migrated.openid_sub.as_deref(),
+        Some("https://idp.example.org\nold-2")
+    );
+    // Already scoped links are left alone.
+    let stored = User::find_by_id(&pool, user.id).await.unwrap().unwrap();
+    assert_eq!(
+        stored.openid_sub.as_deref(),
+        Some("https://idp.example.org\nold-sub")
+    );
+}

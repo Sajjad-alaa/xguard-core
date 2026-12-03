@@ -1,0 +1,1 @@
+-- Scoped links stay scoped; nothing to undo safely.

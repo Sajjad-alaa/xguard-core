@@ -118,6 +118,50 @@ pub fn bare_subject(stored: &str) -> &str {
     stored.rsplit_once('\n').map_or(stored, |(_, sub)| sub)
 }
 
+/// Links stored before subjects were scoped to their issuer hold the bare `sub`. Migration
+/// 20261202010400 scopes them when one provider is configured; this catches any left (for
+/// example an issuer spelled differently): the one account with the bare subject is upgraded
+/// to the scoped form, if the identity comes from the configured provider. Changing or deleting
+/// the provider clears all links, so a bare link always belongs to the current provider.
+async fn upgrade_legacy_link(
+    pool: &PgPool,
+    identity: &Identity,
+    scoped: &str,
+) -> Result<Option<User<Id>>, LinkError> {
+    if identity.issuer.is_empty() || identity.subject.contains('\n') {
+        return Ok(None);
+    }
+    let current_issuer = provider::ProviderConfig::current(pool)
+        .await
+        .ok()
+        .flatten()
+        .map(|config| config.provider.issuer);
+    if current_issuer.as_deref() != Some(identity.issuer.as_str()) {
+        return Ok(None);
+    }
+    let upgraded: Option<Id> = sqlx::query_scalar(
+        r#"UPDATE "user" SET openid_sub = $1
+           WHERE openid_sub = $2
+             AND (SELECT count(*) FROM "user" WHERE openid_sub = $2) = 1
+           RETURNING id"#,
+    )
+    .bind(scoped)
+    .bind(&identity.subject)
+    .fetch_optional(pool)
+    .await?;
+    let Some(id) = upgraded else {
+        return Ok(None);
+    };
+    let user = User::find_by_id(pool, id).await?;
+    if let Some(user) = &user {
+        info!(
+            "Upgraded the legacy OpenID link of {} to the issuer-scoped form",
+            user.username
+        );
+    }
+    Ok(user)
+}
+
 /// Finds, links or creates the XGuard account for a verified identity.
 pub async fn resolve_user(pool: &PgPool, identity: &Identity) -> Result<User<Id>, LinkError> {
     let scoped = scoped_subject(&identity.issuer, &identity.subject);
@@ -128,6 +172,9 @@ pub async fn resolve_user(pool: &PgPool, identity: &Identity) -> Result<User<Id>
     if let Some(id) = linked
         && let Some(user) = User::find_by_id(pool, id).await?
     {
+        return Ok(user);
+    }
+    if let Some(user) = upgrade_legacy_link(pool, identity, &scoped).await? {
         return Ok(user);
     }
 
