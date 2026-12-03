@@ -1032,11 +1032,11 @@ pub async fn totp_code(
     if let Some(user) = User::find_by_id(&appstate.pool, session.user_id).await? {
         let username = user.username.clone();
         let throttle_key = login_key(Some(&user), &username, ip_addr);
-        charge_login_attempt(&appstate.pool, &throttle_key).await?;
+        charge_login_attempt(&mut *appstate.pool.acquire().await?, &throttle_key).await?;
 
         debug!("Verifying TOTP for user {}", username);
         if user.totp_enabled && user.verify_totp_code(&data.code) {
-            refund_login_attempt(&appstate.pool, &throttle_key).await?;
+            refund_login_attempt(&mut *appstate.pool.acquire().await?, &throttle_key).await?;
             session
                 .set_state(&appstate.pool, SessionState::MultiFactorVerified)
                 .await?;
@@ -1172,7 +1172,7 @@ pub async fn radius_code(
     // so an authenticated password session cannot flood the upstream RADIUS server or SMS gateway.
     let should_charge = !data.poll;
     if should_charge {
-        charge_login_attempt(&appstate.pool, &throttle_key).await?;
+        charge_login_attempt(&mut *appstate.pool.acquire().await?, &throttle_key).await?;
     }
 
     let pending = xguard_common::db::models::radius::WebRadiusChallenge::find_active(
@@ -1204,7 +1204,7 @@ pub async fn radius_code(
             )
             .await;
             if should_charge {
-                refund_login_attempt(&appstate.pool, &throttle_key).await?;
+                refund_login_attempt(&mut *appstate.pool.acquire().await?, &throttle_key).await?;
             }
             session
                 .set_state(&appstate.pool, SessionState::MultiFactorVerified)
@@ -1266,7 +1266,7 @@ pub async fn radius_code(
             // Only refund the throttle slot on Challenge when the user actually provided a code;
             // empty-code challenge triggers keep their charge to rate-limit SMS/push bombing.
             if should_charge && !data.code.is_empty() {
-                refund_login_attempt(&appstate.pool, &username).await?;
+                refund_login_attempt(&mut *appstate.pool.acquire().await?, &throttle_key).await?;
             }
             Ok((
                 private_cookies,
@@ -1551,11 +1551,11 @@ pub async fn email_mfa_code(
     if let Some(user) = User::find_by_id(&appstate.pool, session.user_id).await? {
         let username = user.username.clone();
         let throttle_key = login_key(Some(&user), &username, ip_addr);
-        charge_login_attempt(&appstate.pool, &throttle_key).await?;
+        charge_login_attempt(&mut *appstate.pool.acquire().await?, &throttle_key).await?;
 
         debug!("Verifying email MFA code for user {}", username);
         if user.email_mfa_enabled && user.verify_email_mfa_code(&data.code) {
-            refund_login_attempt(&appstate.pool, &throttle_key).await?;
+            refund_login_attempt(&mut *appstate.pool.acquire().await?, &throttle_key).await?;
             session
                 .set_state(&appstate.pool, SessionState::MultiFactorVerified)
                 .await?;
@@ -1661,13 +1661,13 @@ pub async fn recovery_code(
     if let Some(mut user) = User::find_by_id(&appstate.pool, session.user_id).await? {
         let username = user.username.clone();
         let throttle_key = login_key(Some(&user), &username, ip_addr);
-        charge_login_attempt(&appstate.pool, &throttle_key).await?;
+        charge_login_attempt(&mut *appstate.pool.acquire().await?, &throttle_key).await?;
         debug!("Authenticating user {username} with recovery code");
         if user
             .verify_recovery_code(&appstate.pool, &recovery_code.code)
             .await?
         {
-            refund_login_attempt(&appstate.pool, &throttle_key).await?;
+            refund_login_attempt(&mut *appstate.pool.acquire().await?, &throttle_key).await?;
             session
                 .set_state(&appstate.pool, SessionState::MultiFactorVerified)
                 .await?;

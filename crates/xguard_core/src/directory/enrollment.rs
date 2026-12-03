@@ -138,7 +138,7 @@ pub async fn authenticate(
     if user.is_enrolled() {
         return Err(EnrollmentError::AlreadyEnrolled);
     }
-    refund_login_attempt(pool, &throttle_key).await?;
+    refund_login_attempt(&mut *pool.acquire().await?, &throttle_key).await?;
     Ok(Authenticated { user })
 }
 

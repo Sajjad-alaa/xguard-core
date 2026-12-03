@@ -5,8 +5,11 @@ use tracing::debug;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Type)]
 #[sqlx(type_name = "throttle_scope", rename_all = "snake_case")]
 pub enum ThrottleScope {
-    /// Web and setup login steps, keyed by username.
+    /// Web and setup login steps, keyed by client address (IPv6 /64) and username.
     WebLogin,
+    /// Web login steps per account, whatever the client address: a higher limit, and every
+    /// attempt past it extends the lock (backoff). Stops guessing spread over many addresses.
+    WebLoginAccount,
     /// VPN MFA code guesses and legacy mobile signatures.
     /// Code guesses use `<location_id>:<device_id>`; legacy signatures use the session token hash.
     VpnMfaCode,
@@ -19,6 +22,7 @@ impl ThrottleScope {
     pub const fn limit(self) -> i32 {
         match self {
             Self::WebLogin => 5,
+            Self::WebLoginAccount => 20,
             Self::VpnMfaCode => 10,
             Self::VpnMfaInitiate => 20,
         }
@@ -27,7 +31,9 @@ impl ThrottleScope {
     const fn window(self) -> TimeDelta {
         match self {
             Self::WebLogin => TimeDelta::minutes(5),
-            Self::VpnMfaCode | Self::VpnMfaInitiate => TimeDelta::minutes(15),
+            Self::WebLoginAccount | Self::VpnMfaCode | Self::VpnMfaInitiate => {
+                TimeDelta::minutes(15)
+            }
         }
     }
 
@@ -52,6 +58,38 @@ impl ThrottleScope {
         .fetch_one(executor)
         .await?;
 
+        Ok(attempts <= self.limit())
+    }
+
+    /// Like [`Self::hit`], but each attempt past the limit extends the window by another
+    /// window, up to `max_lock` from now (backoff for a sustained attack).
+    pub async fn hit_with_backoff<'e, E: PgExecutor<'e>>(
+        self,
+        executor: E,
+        key: &str,
+        max_lock: TimeDelta,
+    ) -> sqlx::Result<bool> {
+        let now = Utc::now().naive_utc();
+        let window = self.window();
+        let attempts: i32 = sqlx::query_scalar(
+            "INSERT INTO throttle AS t (scope, key, attempts, expires_at) \
+             VALUES ($1, $2, 1, $3 + $4) \
+             ON CONFLICT (scope, key) DO UPDATE SET \
+                attempts = CASE WHEN t.expires_at <= $3 THEN 1 ELSE t.attempts + 1 END, \
+                expires_at = CASE \
+                    WHEN t.expires_at <= $3 THEN $3 + $4 \
+                    WHEN t.attempts + 1 > $5 THEN LEAST(t.expires_at + $4, $3 + $6) \
+                    ELSE t.expires_at END \
+             RETURNING attempts",
+        )
+        .bind(self)
+        .bind(key)
+        .bind(now)
+        .bind(window)
+        .bind(self.limit())
+        .bind(max_lock)
+        .fetch_one(executor)
+        .await?;
         Ok(attempts <= self.limit())
     }
 

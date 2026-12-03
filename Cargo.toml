@@ -39,9 +39,7 @@ anyhow = "1.0"
 argon2 = "0.6"
 async-stream = "0.3"
 axum = "0.8"
-axum-client-ip = { version = "1.3", default-features = false, features = [
-    "forwarded-header",
-] }
+client-ip = { version = "0.2", features = ["forwarded-header"] }
 axum-server = { version = "0.8", features = ["tls-rustls"] }
 axum-extra = { version = "0.12", features = [
     "cookie-private",

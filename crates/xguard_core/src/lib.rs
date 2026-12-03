@@ -55,9 +55,7 @@ use tokio::{
     sync::{broadcast, mpsc},
     time::sleep,
 };
-use tower_governor::{
-    GovernorLayer, governor::GovernorConfigBuilder, key_extractor::SmartIpKeyExtractor,
-};
+use tower_governor::{GovernorLayer, governor::GovernorConfigBuilder};
 use tower_http::{
     timeout::TimeoutLayer,
     trace::{DefaultOnResponse, TraceLayer},
@@ -798,7 +796,9 @@ pub fn build_webapp_with_continuous_posture(
         server_config.rate_limit_per_second, server_config.rate_limit_burst
     );
     let governor_config = GovernorConfigBuilder::default()
-        .key_extractor(SmartIpKeyExtractor)
+        // Forwarding headers count only from trusted proxies (`XGUARD_TRUSTED_PROXIES`), so a
+        // client cannot pick its own rate-limit bucket by sending `X-Forwarded-For`.
+        .key_extractor(handlers::TrustedClientIpKeyExtractor)
         .period(replenish_period(server_config.rate_limit_per_second))
         .burst_size(server_config.rate_limit_burst)
         .finish();

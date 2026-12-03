@@ -6,7 +6,6 @@ use axum::{
     http::{HeaderName, StatusCode, header::FORWARDED, request::Parts},
     response::{IntoResponse, Response},
 };
-use axum_client_ip::{RightmostForwarded, RightmostXForwardedFor};
 use axum_extra::{TypedHeader, headers::UserAgent};
 use ipnetwork::{IpNetwork, IpNetworkError};
 use serde_json::{Value, json};
@@ -125,6 +124,69 @@ pub fn is_trusted_proxy(peer_ip: IpAddr, trusted_proxies: &[IpNetwork]) -> bool 
     }
 }
 
+/// The client address of a request from `peer_ip`: the rightmost `Forwarded` (or, without it,
+/// `X-Forwarded-For`) address when the peer is a trusted proxy (see [`is_trusted_proxy`]), the
+/// peer itself otherwise. `None` when a trusted proxy sent an unparsable header.
+#[must_use]
+pub fn client_ip(
+    peer_ip: IpAddr,
+    headers: &axum::http::HeaderMap,
+    trusted_proxies: &[IpNetwork],
+) -> Option<IpAddr> {
+    if !is_trusted_proxy(peer_ip, trusted_proxies) {
+        return Some(peer_ip);
+    }
+    if headers.contains_key(FORWARDED) {
+        client_ip::rightmost_forwarded(headers).ok()
+    } else if headers.contains_key(X_FORWARDED_FOR) {
+        client_ip::rightmost_x_forwarded_for(headers).ok()
+    } else {
+        Some(peer_ip)
+    }
+}
+
+/// Rate-limiter key: the client address as [`ClientIpAddr`] sees it (forwarding headers are
+/// trusted only from trusted proxies, unlike `SmartIpKeyExtractor`), with IPv6 clients grouped
+/// by /64, since one host usually controls a whole /64.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TrustedClientIpKeyExtractor;
+
+impl tower_governor::key_extractor::KeyExtractor for TrustedClientIpKeyExtractor {
+    type Key = IpAddr;
+
+    fn extract<T>(
+        &self,
+        req: &axum::http::Request<T>,
+    ) -> Result<Self::Key, tower_governor::GovernorError> {
+        let peer = req
+            .extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|ConnectInfo(addr)| addr.ip())
+            .ok_or(tower_governor::GovernorError::UnableToExtractKey)?;
+        let trusted = SERVER_CONFIG
+            .get()
+            .map_or(&[][..], |cfg| cfg.trusted_proxies.as_slice());
+        client_ip(peer, req.headers(), trusted)
+            .map(ip_bucket)
+            .ok_or(tower_governor::GovernorError::UnableToExtractKey)
+    }
+}
+
+/// Groups IPv6 addresses by /64 (IPv4 and IPv4-mapped addresses stay as they are), for rate
+/// limits and throttles: a client rotating addresses within its /64 is still one client.
+#[must_use]
+pub fn ip_bucket(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(std::net::Ipv6Addr::from(
+                v6.to_bits() & 0xffff_ffff_ffff_ffff_0000_0000_0000_0000,
+            )),
+        },
+        v4 @ IpAddr::V4(_) => v4,
+    }
+}
+
 /// Extracts client IP address from `ConnectInfo`. Reads "forwarded" / "x-forwarded-for"
 /// headers only when the peer socket belongs to a configured trusted proxy (or loopback if
 /// `trusted_proxies` is empty).
@@ -145,26 +207,8 @@ where
             .get()
             .map_or(&[][..], |cfg| cfg.trusted_proxies.as_slice());
 
-        let ip_addr = if is_trusted_proxy(peer_ip, trusted_proxies) {
-            if parts.headers.contains_key(FORWARDED) {
-                let RightmostForwarded(ip_addr) =
-                    RightmostForwarded::from_request_parts(parts, state)
-                        .await
-                        .map_err(|_| WebError::ClientIpError)?;
-                ip_addr
-            } else if parts.headers.contains_key(X_FORWARDED_FOR) {
-                let RightmostXForwardedFor(ip_addr) =
-                    RightmostXForwardedFor::from_request_parts(parts, state)
-                        .await
-                        .map_err(|_| WebError::ClientIpError)?;
-                ip_addr
-            } else {
-                peer_ip
-            }
-        } else {
-            peer_ip
-        };
-
+        let ip_addr =
+            client_ip(peer_ip, &parts.headers, trusted_proxies).ok_or(WebError::ClientIpError)?;
         Ok(Self(ip_addr))
     }
 }
@@ -708,5 +752,54 @@ mod tests {
         assert!(is_trusted_proxy(proxy, &configured));
         assert!(!is_trusted_proxy(loopback_v4, &configured));
         assert!(!is_trusted_proxy(remote, &configured));
+    }
+}
+
+#[cfg(test)]
+mod client_ip_tests {
+    use std::net::{IpAddr, SocketAddr};
+
+    use axum::{extract::ConnectInfo, http::Request};
+    use tower_governor::key_extractor::KeyExtractor;
+
+    use super::{TrustedClientIpKeyExtractor, ip_bucket};
+
+    fn request(peer: &str, forwarded_for: Option<&str>) -> Request<()> {
+        let mut builder = Request::builder().uri("/api/v1/auth");
+        if let Some(value) = forwarded_for {
+            builder = builder.header("x-forwarded-for", value);
+        }
+        let mut req = builder.body(()).unwrap();
+        req.extensions_mut()
+            .insert(ConnectInfo(peer.parse::<SocketAddr>().unwrap()));
+        req
+    }
+
+    /// Attack: a client sends a new `X-Forwarded-For` with every request to get a fresh
+    /// rate-limit bucket. Only a trusted proxy's header counts.
+    #[test]
+    fn rate_limit_key_ignores_spoofed_forwarding_headers() {
+        let extractor = TrustedClientIpKeyExtractor;
+        let spoofed = request("203.0.113.9:5555", Some("198.51.100.1"));
+        assert_eq!(
+            extractor.extract(&spoofed).unwrap(),
+            "203.0.113.9".parse::<IpAddr>().unwrap()
+        );
+        // From a trusted proxy (loopback when none are configured) the rightmost entry counts.
+        let proxied = request("127.0.0.1:5555", Some("10.9.9.9, 198.51.100.1"));
+        assert_eq!(
+            extractor.extract(&proxied).unwrap(),
+            "198.51.100.1".parse::<IpAddr>().unwrap()
+        );
+        // IPv6 clients share a bucket per /64.
+        let v6 = request("[2001:db8:1:2:aaaa:bbbb:cccc:dddd]:443", None);
+        assert_eq!(
+            extractor.extract(&v6).unwrap(),
+            "2001:db8:1:2::".parse::<IpAddr>().unwrap()
+        );
+        assert_eq!(
+            ip_bucket("::ffff:192.0.2.1".parse().unwrap()),
+            "192.0.2.1".parse::<IpAddr>().unwrap()
+        );
     }
 }

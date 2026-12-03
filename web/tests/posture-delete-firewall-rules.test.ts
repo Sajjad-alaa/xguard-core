@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { deletePostureBody, escapeMarkdown } from '../src/pages/PostureChecksPage/confirmDeletePosture';
+import {
+  deletePostureBody,
+  escapeMarkdown,
+} from '../src/pages/PostureChecksPage/confirmDeletePosture';
 
 describe('posture delete confirmation', () => {
   it('lists the firewall rules that require the policy', () => {
