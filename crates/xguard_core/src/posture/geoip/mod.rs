@@ -41,6 +41,18 @@ pub struct ApiGeoIpStatus {
     pub size_bytes: Option<i64>,
     pub sha256: Option<String>,
     pub uploaded_at: Option<DateTime<Utc>>,
+    /// The database was built more than [`GEOIP_STALE_AFTER_DAYS`] days ago (or has no build
+    /// date): country assignments drift, so it should be replaced.
+    pub stale: bool,
+}
+
+/// MaxMind updates its databases weekly; one older than this is reported as stale.
+pub const GEOIP_STALE_AFTER_DAYS: i64 = 45;
+
+/// Whether a database built at `build_epoch` (Unix seconds) is stale at `now`.
+#[must_use]
+pub fn geoip_is_stale(build_epoch: Option<i64>, now: DateTime<Utc>) -> bool {
+    build_epoch.is_none_or(|epoch| now.timestamp() - epoch > GEOIP_STALE_AFTER_DAYS * 86_400)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -310,6 +322,7 @@ impl GeoIpService {
                     size_bytes: Some(db.size_bytes),
                     sha256: Some(db.sha256.clone()),
                     uploaded_at: db.uploaded_at,
+                    stale: geoip_is_stale(meta.build_epoch, Utc::now()),
                 }
             }
             None => ApiGeoIpStatus {
@@ -322,6 +335,7 @@ impl GeoIpService {
                 size_bytes: None,
                 sha256: None,
                 uploaded_at: None,
+                stale: false,
             },
         }
     }
@@ -433,6 +447,12 @@ pub fn validate_mmdb_upload(bytes: Vec<u8>) -> Result<ValidatedMmdb, MmdbError> 
     let reader = MmdbReader::from_bytes(bytes)?;
     let has_subdivisions = reader.has_subdivisions();
     let meta = reader.metadata();
+    if geoip_is_stale(meta.build_epoch, Utc::now()) {
+        warn!(
+            "The uploaded Geo-IP database was built more than {GEOIP_STALE_AFTER_DAYS} days ago \
+             (or has no build date); Geo-IP posture decisions may use outdated data"
+        );
+    }
     Ok(ValidatedMmdb {
         database_type: meta.database_type.clone(),
         has_subdivisions,

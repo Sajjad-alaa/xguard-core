@@ -1426,6 +1426,8 @@ export interface ApiGeoIpStatus {
   size_bytes: number | null;
   sha256: string | null;
   uploaded_at: string | null;
+  /** Built more than 45 days ago (or no build date): should be replaced. */
+  stale?: boolean;
 }
 
 export interface ApiGeoIpLookup {

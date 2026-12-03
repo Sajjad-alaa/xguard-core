@@ -336,7 +336,8 @@ const api = {
       client.put<ApiGeoIpStatus>('/device-posture/geoip/database', data, {
         headers: {
           'Content-Type': 'application/octet-stream',
-          ...(filename ? { 'X-GeoIP-Filename': filename } : {}),
+          // Headers carry Latin-1 only: percent-encode (Core decodes and sanitizes it).
+          ...(filename ? { 'X-GeoIP-Filename': encodeURIComponent(filename) } : {}),
         },
         transformRequest: [(payload) => payload],
       }),

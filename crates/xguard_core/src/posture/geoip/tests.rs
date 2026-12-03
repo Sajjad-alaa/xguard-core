@@ -583,3 +583,18 @@ fn append_test_value(val: &TestValue, out: &mut Vec<u8>) {
         }
     }
 }
+
+#[test]
+fn old_databases_are_reported_stale() {
+    use chrono::TimeZone;
+
+    use super::{GEOIP_STALE_AFTER_DAYS, geoip_is_stale};
+    let now = Utc.with_ymd_and_hms(2026, 12, 2, 0, 0, 0).unwrap();
+    let day = 86_400;
+    assert!(!geoip_is_stale(Some(now.timestamp() - 7 * day), now));
+    assert!(geoip_is_stale(
+        Some(now.timestamp() - (GEOIP_STALE_AFTER_DAYS + 1) * day),
+        now
+    ));
+    assert!(geoip_is_stale(None, now));
+}

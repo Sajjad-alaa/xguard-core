@@ -715,12 +715,37 @@ pub async fn list_user_device_postures(
 const DEFAULT_GEOIP_FILENAME: &str = "geoip.mmdb";
 const MAX_GEOIP_FILENAME_LEN: usize = 128;
 
+/// Decodes `%XX` escapes (invalid escapes stay as they are; invalid UTF-8 is replaced).
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                char::from(bytes[i + 1]).to_digit(16),
+                char::from(bytes[i + 2]).to_digit(16),
+            )
+        {
+            out.push(u8::try_from(hi * 16 + lo).unwrap_or(b'_'));
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn sanitize_geoip_filename(headers: &HeaderMap) -> String {
     let raw = headers
         .get("x-geoip-filename")
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default();
-    let basename = raw.rsplit(['/', '\\']).next().unwrap_or_default().trim();
+    // The web UI percent-encodes the name (headers carry Latin-1 only); decode it first.
+    let decoded = percent_decode(raw);
+    let basename = decoded.rsplit(['/', '\\']).next().unwrap_or_default().trim();
     let cleaned: String = basename
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
@@ -890,5 +915,17 @@ mod tests {
         assert_eq!(sanitize_geoip_filename(&headers), "GeoLite2-City.mmdb");
         headers.insert("x-geoip-filename", HeaderValue::from_static(".."));
         assert_eq!(sanitize_geoip_filename(&headers), "geoip.mmdb");
+        // The web UI percent-encodes names (a header can't carry "–" or Cyrillic); decoded,
+        // then the unsafe characters are dropped.
+        headers.insert(
+            "x-geoip-filename",
+            HeaderValue::from_static("GeoLite2%E2%80%93City%20%D0%B3%2F..%2Fx.mmdb"),
+        );
+        assert_eq!(sanitize_geoip_filename(&headers), "x.mmdb");
+        headers.insert(
+            "x-geoip-filename",
+            HeaderValue::from_static("GeoLite2%E2%80%93City%20%D0%B3.mmdb%"),
+        );
+        assert_eq!(sanitize_geoip_filename(&headers), "GeoLite2City.mmdb");
     }
 }
