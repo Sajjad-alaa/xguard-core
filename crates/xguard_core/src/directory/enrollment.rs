@@ -113,7 +113,7 @@ pub async fn authenticate(
         let local = User::find_by_username_or_email(&mut conn, username).await?;
         known_user.clone_from(&local);
         let throttle_key = login_key(local.as_ref(), username, ip_addr);
-        charge_login_attempt(&mut *conn, &throttle_key).await?;
+        charge_login_attempt(&mut conn, &throttle_key).await?;
         (local, throttle_key)
     };
 

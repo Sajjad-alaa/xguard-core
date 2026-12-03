@@ -1394,7 +1394,7 @@ async fn test_mfa_changes_need_recent_authentication(
     options: PgConnectOptions,
 ) {
     let pool = setup_pool(options).await;
-    let (mut client, pool) = make_client_with_db(pool).await;
+    let (client, pool) = make_client_with_db(pool).await;
     let auth = Auth::new("hpotter", "pass123");
     let response = client.post("/api/v1/auth").json(&auth).send().await;
     assert_eq!(response.status(), StatusCode::OK);

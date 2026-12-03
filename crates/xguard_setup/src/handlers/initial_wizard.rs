@@ -273,7 +273,7 @@ pub async fn setup_login(
     let mut conn = pool.acquire().await?;
     let user = User::find_by_username_or_email(&mut conn, &login.username).await?;
     let throttle_key = login_key(user.as_ref(), &login.username, ip_addr);
-    charge_login_attempt(&mut *conn, &throttle_key).await?;
+    charge_login_attempt(&mut conn, &throttle_key).await?;
     let Some(user) = user else {
         return Err(WebError::Authentication);
     };
@@ -281,7 +281,7 @@ pub async fn setup_login(
     if user.verify_password(&login.password).is_err() {
         return Err(WebError::Authentication);
     }
-    refund_login_attempt(&mut *conn, &throttle_key).await?;
+    refund_login_attempt(&mut conn, &throttle_key).await?;
 
     if !user.is_active {
         return Err(WebError::Authentication);

@@ -196,7 +196,7 @@ pub async fn authenticate(
     let mut conn = appstate.pool.acquire().await?;
     let found_user = User::find_by_username_or_email(&mut conn, &username_or_email).await?;
     let throttle_key = login_key(found_user.as_ref(), &username_or_email, ip_addr);
-    charge_login_attempt(&mut *conn, &throttle_key).await?;
+    charge_login_attempt(&mut conn, &throttle_key).await?;
 
     let local_check = found_user
         .as_ref()
@@ -267,7 +267,7 @@ pub async fn authenticate(
             }
         }
     };
-    refund_login_attempt(&mut *conn, &throttle_key).await?;
+    refund_login_attempt(&mut conn, &throttle_key).await?;
 
     // check if user account is active
     if !user.is_active {
