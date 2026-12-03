@@ -64,6 +64,8 @@ pub enum WebError {
     Http(StatusCode),
     #[error("Too many login attempts")]
     TooManyLoginAttempts,
+    #[error("Confirm your password or an authenticator code to change your sign-in factors")]
+    ReauthRequired,
     #[error("Bad request: {0}")]
     BadRequest(String),
     #[error(transparent)]

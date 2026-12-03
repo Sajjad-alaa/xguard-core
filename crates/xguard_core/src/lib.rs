@@ -100,7 +100,8 @@ use crate::{
         app_info::get_app_info,
         auth::{
             authenticate, email_mfa_code, email_mfa_disable, email_mfa_enable, email_mfa_init,
-            logout, mfa_disable, mfa_enable, radius_code, recovery_code, request_email_mfa_code,
+            logout, mfa_disable, mfa_enable, radius_code, reauthenticate, recovery_code,
+            request_email_mfa_code,
             totp_code, totp_disable, totp_enable, totp_secret, webauthn_end, webauthn_finish,
             webauthn_init, webauthn_start,
         },
@@ -364,6 +365,7 @@ pub fn build_webapp_with_continuous_posture(
             .route("/auth", post(authenticate))
             .route("/auth/logout", post(logout))
             .route("/auth/mfa", put(mfa_enable).delete(mfa_disable))
+            .route("/auth/reauth", post(reauthenticate))
             .route("/auth/webauthn/init", post(webauthn_init))
             .route("/auth/webauthn/finish", post(webauthn_finish))
             .route("/auth/webauthn/start", post(webauthn_start))

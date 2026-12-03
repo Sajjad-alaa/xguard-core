@@ -81,6 +81,8 @@ pub(crate) mod yubikey;
 /// - `cert_parse_error`: the certificate could not be parsed.
 /// - `smtp_not_configured`: SMTP settings are empty.
 /// - `mail_send_failed`: the message could not be sent.
+/// - `reauth_required`: confirm the password or an authenticator code first
+///   (`POST /api/v1/auth/reauth`).
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WebErrorCode {
@@ -97,6 +99,7 @@ pub enum WebErrorCode {
     CertParseError,
     SmtpNotConfigured,
     MailSendFailed,
+    ReauthRequired,
 }
 
 /// Body returned with error responses.
@@ -397,6 +400,10 @@ impl From<WebError> for ApiResponse {
                     StatusCode::BAD_REQUEST,
                 )
             }
+            WebError::ReauthRequired => Self::new(
+                json!({"msg": web_error.to_string(), "code": WebErrorCode::ReauthRequired}),
+                StatusCode::FORBIDDEN,
+            ),
             WebError::SmtpNotConfigured => Self::new(
                 json!({"msg": web_error.to_string(), "code": WebErrorCode::SmtpNotConfigured}),
                 StatusCode::SERVICE_UNAVAILABLE,

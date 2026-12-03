@@ -39,6 +39,7 @@ use crate::{
     auth::{
         SessionExtractor, SessionInfo,
         login_throttle::{charge_login_attempt, login_key, refund_login_attempt},
+        step_up,
     },
     directory::{self, login::LoginOutcome},
     error::WebError,
@@ -417,6 +418,68 @@ pub async fn mfa_enable(
     }
 }
 
+/// Proof of a credential for [`reauthenticate`]: the current password, or a code from the
+/// user's authenticator app.
+#[derive(Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct Reauthenticate {
+    #[serde(default)]
+    password: Option<String>,
+    #[serde(default)]
+    code: Option<String>,
+}
+
+/// Re-authenticate
+///
+/// Proves the current password or an authenticator (TOTP) code again in this session, which
+/// allows changing the user's own sign-in factors for the next 10 minutes. Attempts are
+/// throttled like sign-ins.
+#[cfg_attr(feature = "openapi", utoipa::path(
+    post,
+    path = "/api/v1/auth/reauth",
+    tag = "auth",
+    request_body = Reauthenticate,
+    responses(
+        (status = 200, description = "Re-authenticated."),
+        (status = 401, description = "Wrong password or code.", body = ApiErrorResponse),
+        (status = 429, description = "Too many attempts.", body = ApiErrorResponse),
+    ),
+    security(
+        ("cookie" = [])
+    )
+))]
+pub async fn reauthenticate(
+    session_info: SessionInfo,
+    ClientIpAddr(ip_addr): ClientIpAddr,
+    State(appstate): State<AppState>,
+    Json(data): Json<Reauthenticate>,
+) -> ApiResult {
+    if session_info.is_api_token() {
+        return Err(WebError::Forbidden(
+            "MFA management requires a browser session",
+        ));
+    }
+    let user = &session_info.user;
+    let throttle_key = login_key(Some(user), &user.username, ip_addr);
+    let mut conn = appstate.pool.acquire().await?;
+    charge_login_attempt(&mut conn, &throttle_key).await?;
+    let proven = match (data.password.as_deref(), data.code.as_deref()) {
+        (Some(password), _) if !password.is_empty() => {
+            user.has_password() && user.verify_password(password).is_ok()
+        }
+        (_, Some(code)) if !code.is_empty() => user.totp_enabled && user.verify_totp_code(code),
+        _ => false,
+    };
+    if !proven {
+        info!("Re-authentication of {} failed", user.username);
+        return Err(WebError::Authorization("Wrong password or code".into()));
+    }
+    refund_login_attempt(&mut conn, &throttle_key).await?;
+    step_up::mark_reauthenticated(&mut *conn, &session_info.session).await?;
+    info!("User {} re-authenticated", user.username);
+    Ok(ApiResponse::default())
+}
+
 /// Disable MFA
 ///
 /// Applies to the user of the current session.
@@ -443,6 +506,7 @@ pub async fn mfa_disable(
             "MFA management requires a browser session",
         ));
     }
+    step_up::require_recent_auth(&appstate.pool, &session_info.session).await?;
     let mut user = session_info.user;
     debug!("Disabling MFA for user {}", user.username);
     user.disable_mfa(&appstate.pool).await?;
@@ -485,6 +549,9 @@ pub async fn disable_user_mfa(
         ));
     }
     let mut user = user_for_admin_or_self(&appstate.pool, &session_info, &username).await?;
+    if user.id == session_info.user.id {
+        step_up::require_recent_auth(&appstate.pool, &session_info.session).await?;
+    }
     debug!("Disabling MFA for user {}", user.username);
     user.disable_mfa(&appstate.pool).await?;
     appstate.emit_event(ApiEvent {
@@ -527,6 +594,7 @@ pub async fn webauthn_init(
             "MFA management requires a browser session",
         ));
     }
+    step_up::require_recent_auth(&appstate.pool, &session_info.session).await?;
     let user = session_info.user;
     info!(
         "Initializing WebAuthn registration for user {}",
@@ -585,6 +653,7 @@ pub async fn webauthn_finish(
             "MFA management requires a browser session",
         ));
     }
+    step_up::require_recent_auth(&appstate.pool, &session.session).await?;
     info!(
         "Finishing WebAuthn registration for user {}",
         session.user.username
@@ -885,6 +954,11 @@ pub async fn totp_secret(
         ));
     }
     let mut user = session.user;
+    // Rotating needs the current code (a current factor); setting one up needs a recent
+    // sign-in or re-authentication.
+    if !user.totp_enabled {
+        step_up::require_recent_auth(&appstate.pool, &session.session).await?;
+    }
     if user.totp_enabled {
         let code: AuthCode = serde_json::from_slice(&body).map_err(|_| {
             WebError::Authorization("Current TOTP code is required to rotate secret".into())
@@ -991,6 +1065,9 @@ pub async fn totp_disable(
         ));
     }
     let mut user = user_for_admin_or_self(&appstate.pool, &session, &username).await?;
+    if user.id == session.user.id {
+        step_up::require_recent_auth(&appstate.pool, &session.session).await?;
+    }
     debug!("Disabling TOTP for user {}", user.username);
     user.disable_totp(&appstate.pool).await?;
     user.verify_mfa_state(&appstate.pool).await?;
@@ -1343,6 +1420,7 @@ pub async fn email_mfa_init(session: SessionInfo, State(appstate): State<AppStat
             "MFA management requires a browser session",
         ));
     }
+    step_up::require_recent_auth(&appstate.pool, &session.session).await?;
     // check if SMTP is configured
     let settings = Settings::get_current_settings();
     if !settings.smtp_configured() {
@@ -1464,6 +1542,9 @@ pub async fn email_mfa_disable(
         ));
     }
     let mut user = user_for_admin_or_self(&appstate.pool, &session, &username).await?;
+    if user.id == session.user.id {
+        step_up::require_recent_auth(&appstate.pool, &session.session).await?;
+    }
     debug!("Disabling email MFA for user {}", user.username);
     user.disable_email_mfa(&appstate.pool).await?;
     user.verify_mfa_state(&appstate.pool).await?;
