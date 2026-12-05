@@ -1176,7 +1176,7 @@ const fn opt(value: &'static str, label: &'static str) -> VersionOption {
 }
 
 /// XGuard desktop client releases offered as a minimum version. Add new releases at the end.
-const DESKTOP_CLIENT_RELEASES: &[&str] = &["2.2.0", "2.3.0", "2.3.1"];
+const DESKTOP_CLIENT_RELEASES: &[&str] = &["2.2.0", "2.3.0", "2.3.1", "2.3.2", "2.4.0"];
 /// XGuard mobile app releases offered as a minimum version. Add new releases at the end.
 const MOBILE_CLIENT_RELEASES: &[&str] = &["2.2.0", "2.3.0", "2.3.1"];
 
@@ -1414,9 +1414,11 @@ mod tests {
                 assert!(!option.label.is_empty());
             }
         }
+        let desktop: Vec<&str> = catalog.desktop_client.iter().map(|o| o.value).collect();
+        assert_eq!(desktop, ["2.2.0", "2.3.0", "2.3.1", "2.3.2", "2.4.0"]);
+        let mobile: Vec<&str> = catalog.mobile_client.iter().map(|o| o.value).collect();
+        assert_eq!(mobile, ["2.2.0", "2.3.0", "2.3.1"]);
         for options in [&catalog.desktop_client, &catalog.mobile_client] {
-            let values: Vec<&str> = options.iter().map(|o| o.value).collect();
-            assert_eq!(values, ["2.2.0", "2.3.0", "2.3.1"]);
             for option in options {
                 assert_eq!(
                     validate_client_version(Some(option.value), "v")
