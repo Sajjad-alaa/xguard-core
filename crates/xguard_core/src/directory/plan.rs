@@ -26,7 +26,7 @@ use xguard_common::db::Id;
 use super::{
     client::UserAttributes,
     config::{Authority, DirectoryConfig},
-    model::{DirectorySnapshot, DirectoryUser},
+    model::{DirectorySnapshot, DirectoryUser, same_dn},
 };
 
 /// An XGuard user, as the plan needs it.
@@ -165,18 +165,33 @@ fn differs(local: &LocalUser, remote: &DirectoryUser) -> bool {
         || local.phone.as_deref().filter(|p| !p.is_empty()) != remote.phone.as_deref()
 }
 
+/// Whether `remote` is the entry XGuard created for the local account `local`: XGuard
+/// recorded its RDN value and parent DN when it created it, and both still match. A local
+/// account that merely shares a username with a directory entry is not linked to it.
+#[must_use]
+pub fn created_by_xguard(local: &LocalUser, remote: &DirectoryUser) -> bool {
+    match (local.rdn.as_deref(), local.path.as_deref()) {
+        (Some(rdn), Some(path)) if !rdn.is_empty() && !path.is_empty() => {
+            remote.rdn.eq_ignore_ascii_case(rdn) && same_dn(&remote.path, path)
+        }
+        _ => false,
+    }
+}
+
 /// Computes the changes that make both sides agree.
 #[must_use]
 pub fn plan(
     config: &DirectoryConfig,
     local_users: &[LocalUser],
     local_groups: &BTreeSet<String>,
+    admin_groups: &BTreeSet<String>,
     remote: &DirectorySnapshot,
 ) -> SyncPlan {
     let directory_wins = config.authority == Authority::Directory;
     let memberships = remote.memberships(config);
     let remote_groups: HashSet<String> = remote.groups.iter().map(|g| key(&g.name)).collect();
     let local_group_keys: HashSet<String> = local_groups.iter().map(|g| key(g)).collect();
+    let admin_group_keys: HashSet<String> = admin_groups.iter().map(|g| key(g)).collect();
     let in_sync_groups = |groups: &BTreeSet<String>| {
         config.sync_groups.is_empty() || groups.iter().any(|g| config.is_sync_group(g))
     };
@@ -236,7 +251,7 @@ pub fn plan(
                     ));
                     continue;
                 }
-                if !l.from_directory && (directory_wins || l.path.is_none()) {
+                if !l.from_directory && (directory_wins || !created_by_xguard(l, r)) {
                     plan.skipped.push(format!(
                         "{}: an XGuard account with this username is not linked to the directory",
                         l.username
@@ -283,6 +298,7 @@ pub fn plan(
                     remote_member_of,
                     &local_group_keys,
                     &remote_groups,
+                    &admin_group_keys,
                     &mut created_local_groups,
                     &mut created_remote_groups,
                 );
@@ -305,6 +321,7 @@ pub fn plan(
                         remote_member_of,
                         &local_group_keys,
                         &remote_groups,
+                        &admin_group_keys,
                         &mut created_local_groups,
                         &mut created_remote_groups,
                     );
@@ -331,6 +348,7 @@ pub fn plan(
                         &no_groups,
                         &local_group_keys,
                         &remote_groups,
+                        &admin_group_keys,
                         &mut created_local_groups,
                         &mut created_remote_groups,
                     );
@@ -360,9 +378,34 @@ fn sync_memberships(
     remote_member_of: &BTreeSet<String>,
     local_groups: &HashSet<String>,
     remote_groups: &HashSet<String>,
+    admin_groups: &HashSet<String>,
     created_local_groups: &mut BTreeSet<String>,
     created_remote_groups: &mut BTreeSet<String>,
 ) {
+    // Membership of XGuard admin groups is never synced in either direction: the directory
+    // must not be able to make anyone an XGuard admin, and XGuard admin rights stay local.
+    let mut admin_skipped = false;
+    let mut not_admin = |group: &&String| {
+        let admin = admin_groups.contains(&key(group));
+        admin_skipped |= admin;
+        !admin
+    };
+    let local_member_of: BTreeSet<String> = local_member_of
+        .iter()
+        .filter(&mut not_admin)
+        .cloned()
+        .collect();
+    let remote_member_of: BTreeSet<String> = remote_member_of
+        .iter()
+        .filter(&mut not_admin)
+        .cloned()
+        .collect();
+    if admin_skipped {
+        plan.skipped.push(format!(
+            "{username}: membership of XGuard admin groups is not changed by a sync"
+        ));
+    }
+    let (local_member_of, remote_member_of) = (&local_member_of, &remote_member_of);
     let local_keys: HashSet<String> = local_member_of.iter().map(|g| key(g)).collect();
     let remote_keys: HashSet<String> = remote_member_of.iter().map(|g| key(g)).collect();
     let membership = |group: &String| Membership {

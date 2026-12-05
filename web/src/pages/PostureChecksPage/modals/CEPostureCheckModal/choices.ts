@@ -41,6 +41,31 @@ export const hardwareKeyOptions = (os: DevicePostureOsType): SelectOption<string
   }
 };
 
+/**
+ * Whether Core can verify a hardware key attestation from this platform: Android Key
+ * Attestation, iOS App Attest and Linux TPM2_Certify. Windows clients send no attestation Core
+ * can verify and macOS has no App Attest, so "Require a verified attestation" is not offered
+ * there (Core refuses it).
+ */
+export const attestationVerifiable = (os: DevicePostureOsType): boolean =>
+  os === 'android' || os === 'ios' || os === 'linux';
+
+/** What Core verifies for this platform's hardware key, in the editor's help text. */
+export const hwKeyHelp = (os: DevicePostureOsType): string => {
+  switch (os) {
+    case 'android':
+      return m.posture_checks_form_help_hwkey_android();
+    case 'ios':
+      return m.posture_checks_form_help_hwkey_ios();
+    case 'linux':
+      return m.posture_checks_form_help_hwkey_tpm();
+    case 'windows':
+      return m.posture_checks_form_help_hwkey_windows();
+    case 'macos':
+      return m.posture_checks_form_help_hwkey_macos();
+  }
+};
+
 export const toHardwareKeyChoice = (
   value: HardwareKeyBacking | null | undefined,
 ): string => value ?? HWKEY_OFF;

@@ -1493,6 +1493,25 @@ impl GeoIpDatabaseRecord {
     }
 }
 
+/// How long a per-policy compliance status counts for the firewall after it was evaluated.
+///
+/// Connects, MFA completion, continuous posture reports and policy changes refresh a status.
+/// The longest continuous reporting deadline is 15 minutes x 10 missed reports (2.5 hours), so a
+/// device that still reports is always refreshed well within this window. A status older than
+/// this no longer opens posture-gated firewall rules (the compiler ignores it, and the continuous
+/// posture task marks it failed and recompiles). A device on a client without continuous reports
+/// must reconnect within this window to keep posture-gated access.
+pub const POLICY_STATUS_MAX_AGE_MINUTES: i32 = 6 * 60;
+
+/// A status of a device without an active session at any location is expired once it is older
+/// than this (the grace covers the moment between evaluation and the session being created).
+pub const POLICY_STATUS_SESSIONLESS_GRACE_MINUTES: i32 = 5;
+
+/// Failure recorded when a status expires.
+pub const POLICY_STATUS_EXPIRED: &str = "the device posture status expired; connect again";
+/// Failure recorded when the device's VPN sessions ended.
+pub const POLICY_STATUS_SESSION_ENDED: &str = "the VPN session ended; connect again";
+
 /// Per-(device, posture policy) evaluation status used by the firewall compiler.
 #[derive(Clone, Debug, Deserialize, FromRow, PartialEq, Eq, Serialize)]
 pub struct DevicePosturePolicyStatus {
@@ -1575,6 +1594,82 @@ impl DevicePosturePolicyStatus {
         )
         .bind(device_id)
         .bind(reason)
+        .execute(executor)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Marks the given policies failed for `device_id` (inserting a failed row where none
+    /// exists). Returns `true` if any of them was compliant before.
+    pub async fn mark_failed(
+        conn: &mut PgConnection,
+        device_id: Id,
+        posture_ids: &[Id],
+        reason: &str,
+    ) -> sqlx::Result<bool> {
+        if posture_ids.is_empty() {
+            return Ok(false);
+        }
+        let was_compliant: bool = query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM device_posture_policy_status \
+             WHERE device_id = $1 AND posture_id = ANY($2) AND compliant = TRUE)",
+        )
+        .bind(device_id)
+        .bind(posture_ids)
+        .fetch_one(&mut *conn)
+        .await?;
+        query(
+            "INSERT INTO device_posture_policy_status \
+                 (device_id, posture_id, compliant, failed_checks, evaluated_at) \
+             SELECT $1, p, FALSE, ARRAY[$3::text], now() FROM UNNEST($2::bigint[]) p \
+             ON CONFLICT (device_id, posture_id) DO UPDATE SET \
+                 compliant = FALSE, failed_checks = EXCLUDED.failed_checks, evaluated_at = now()",
+        )
+        .bind(device_id)
+        .bind(posture_ids)
+        .bind(reason)
+        .execute(&mut *conn)
+        .await?;
+        Ok(was_compliant)
+    }
+
+    /// Marks the statuses of `device_id` failed when it has no active VPN session left at any
+    /// location. Returns `true` if any status flipped from compliant.
+    pub async fn expire_without_session<'e, E: PgExecutor<'e>>(
+        executor: E,
+        device_id: Id,
+    ) -> sqlx::Result<bool> {
+        let result = query(
+            "UPDATE device_posture_policy_status \
+             SET compliant = FALSE, failed_checks = ARRAY[$2::text], evaluated_at = now() \
+             WHERE device_id = $1 AND compliant = TRUE \
+             AND NOT EXISTS (SELECT 1 FROM vpn_client_session vs \
+                 WHERE vs.device_id = $1 AND vs.state IN ('new', 'connected'))",
+        )
+        .bind(device_id)
+        .bind(POLICY_STATUS_SESSION_ENDED)
+        .execute(executor)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Marks failed every compliant status older than [`POLICY_STATUS_MAX_AGE_MINUTES`], and
+    /// those of devices without an active session (after a short grace). Returns `true` if any
+    /// status flipped, so the firewall must be recompiled.
+    pub async fn expire_stale<'e, E: PgExecutor<'e>>(executor: E) -> sqlx::Result<bool> {
+        let result = query(
+            "UPDATE device_posture_policy_status s \
+             SET compliant = FALSE, failed_checks = ARRAY[$3::text], evaluated_at = now() \
+             WHERE s.compliant = TRUE AND ( \
+                 s.evaluated_at <= now() - make_interval(mins => $1) \
+                 OR (s.evaluated_at <= now() - make_interval(mins => $2) \
+                     AND NOT EXISTS (SELECT 1 FROM vpn_client_session vs \
+                         WHERE vs.device_id = s.device_id AND vs.state IN ('new', 'connected'))) \
+             )",
+        )
+        .bind(POLICY_STATUS_MAX_AGE_MINUTES)
+        .bind(POLICY_STATUS_SESSIONLESS_GRACE_MINUTES)
+        .bind(POLICY_STATUS_EXPIRED)
         .execute(executor)
         .await?;
         Ok(result.rows_affected() > 0)

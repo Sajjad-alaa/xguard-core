@@ -133,6 +133,24 @@ pub async fn evaluate_and_record_policy_statuses(
     Ok((changed, combined_failures))
 }
 
+/// Marks the policies of a location failed for `device_id` when no usable posture report is
+/// available, so a compliance status from an earlier session cannot keep posture-gated firewall
+/// rules open. Returns whether the firewall must be recompiled.
+async fn fail_location_policy_statuses(
+    conn: &mut PgConnection,
+    device_id: Id,
+    location_policies: &[DevicePostureWithRules],
+    firewall_policies: &[DevicePostureWithRules],
+    reason: &str,
+) -> sqlx::Result<bool> {
+    let ids: Vec<Id> = merge_unique_policies(location_policies, firewall_policies)
+        .iter()
+        .map(|policy| policy.posture.id)
+        .collect();
+    let changed = DevicePosturePolicyStatus::mark_failed(conn, device_id, &ids, reason).await?;
+    Ok(changed && !firewall_policies.is_empty())
+}
+
 async fn save_snapshot(
     conn: &mut PgConnection,
     location_id: Id,
@@ -283,12 +301,19 @@ pub async fn commit_and_check_facts_with_geoip(
     }
     let now = Utc::now();
     if now.naive_utc() - reported_at > SNAPSHOT_MAX_AGE {
+        let reason = "the device posture report is too old; connect again";
+        let firewall_changed = fail_location_policy_statuses(
+            &mut *conn,
+            device_id,
+            &location_policies,
+            &firewall_policies,
+            reason,
+        )
+        .await?;
         return Ok(Some(PostureCheck {
-            result: PostureResult::Fail(vec![
-                "the device posture report is too old; connect again".into(),
-            ]),
+            result: PostureResult::Fail(vec![reason.into()]),
             facts,
-            firewall_changed: false,
+            firewall_changed,
         }));
     }
     let hwkey = DeviceHardwareKey::find_by_device(&mut *conn, device_id).await?;
@@ -465,30 +490,36 @@ pub async fn check_stored_snapshot_with_geoip(
         });
     }
     let now = Utc::now();
-    let Some(snapshot) = PostureSnapshot::find(&mut *conn, device_id).await? else {
-        return Ok(PostureCheck {
-            result: if location_policies.is_empty() {
-                PostureResult::Pass
+    let snapshot = match PostureSnapshot::find(&mut *conn, device_id).await? {
+        Some(snapshot) if now.naive_utc() - snapshot.reported_at <= SNAPSHOT_MAX_AGE => snapshot,
+        unusable => {
+            let reason = if unusable.is_none() {
+                "no device posture was reported; connect again"
             } else {
-                PostureResult::Fail(vec!["no device posture was reported; connect again".into()])
-            },
-            facts: None,
-            firewall_changed: false,
-        });
+                "the device posture report is too old; connect again"
+            };
+            // Without a usable report, the device complies with none of the location's
+            // policies: a firewall-only tunnel is still admitted, but posture-gated rules close
+            // for it.
+            let firewall_changed = fail_location_policy_statuses(
+                &mut *conn,
+                device_id,
+                &location_policies,
+                &firewall_policies,
+                reason,
+            )
+            .await?;
+            return Ok(PostureCheck {
+                result: if location_policies.is_empty() {
+                    PostureResult::Pass
+                } else {
+                    PostureResult::Fail(vec![reason.into()])
+                },
+                facts: None,
+                firewall_changed,
+            });
+        }
     };
-    if now.naive_utc() - snapshot.reported_at > SNAPSHOT_MAX_AGE {
-        return Ok(PostureCheck {
-            result: if location_policies.is_empty() {
-                PostureResult::Pass
-            } else {
-                PostureResult::Fail(vec![
-                    "the device posture report is too old; connect again".into(),
-                ])
-            },
-            facts: None,
-            firewall_changed: false,
-        });
-    }
     let mut facts = PostureFacts::from_json(&snapshot.facts);
     if let (Some(f), Some(geoip)) = (&mut facts, geoip) {
         let effective_ip = f

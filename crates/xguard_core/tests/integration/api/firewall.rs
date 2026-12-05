@@ -343,4 +343,52 @@ async fn test_firewall_rule_postures_api(_: PgPoolOptions, options: PgConnectOpt
         .find(|p| p["id"].as_i64() == Some(posture_id))
         .unwrap();
     assert_eq!(listed["firewall_rules"], json!([rule_id]));
+
+    // Attack: deleting the policy used to cascade away the rule's posture requirement, so the
+    // Allow rule then admitted every device. The delete is refused and lists the rule.
+    while state.gateway_rx.try_recv().is_ok() {}
+    let response = client
+        .delete(format!("/api/v1/device-posture/{posture_id}"))
+        .send()
+        .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let body: Value = response.json().await;
+    assert_eq!(
+        body["firewall_rules"],
+        json!([{ "id": rule_id, "name": "critical-db" }])
+    );
+    assert!(body["msg"].as_str().unwrap().contains("critical-db"));
+    assert!(state.gateway_rx.try_recv().is_err());
+    let rules: Vec<Value> = client
+        .get("/api/v1/firewall/rule")
+        .send()
+        .await
+        .json()
+        .await;
+    let stored = rules
+        .iter()
+        .find(|r| r["id"].as_i64() == Some(rule_id))
+        .unwrap();
+    assert_eq!(stored["postures"], json!([posture_id]));
+
+    // The database refuses it too, even if a caller skips the handler's check.
+    let fk = sqlx::query("DELETE FROM device_posture WHERE id = $1")
+        .bind(posture_id)
+        .execute(&state.pool)
+        .await;
+    assert!(fk.is_err(), "the posture delete must be restricted");
+
+    // Once no rule requires it, the policy can be deleted.
+    allow_rule["postures"] = json!([]);
+    let response = client
+        .put(format!("/api/v1/firewall/rule/{rule_id}"))
+        .json(&allow_rule)
+        .send()
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = client
+        .delete(format!("/api/v1/device-posture/{posture_id}"))
+        .send()
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
 }

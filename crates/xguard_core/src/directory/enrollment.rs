@@ -113,7 +113,7 @@ pub async fn authenticate(
         let local = User::find_by_username_or_email(&mut conn, username).await?;
         known_user.clone_from(&local);
         let throttle_key = login_key(local.as_ref(), username, ip_addr);
-        charge_login_attempt(&mut *conn, &throttle_key).await?;
+        charge_login_attempt(&mut conn, &throttle_key).await?;
         (local, throttle_key)
     };
 
@@ -138,7 +138,7 @@ pub async fn authenticate(
     if user.is_enrolled() {
         return Err(EnrollmentError::AlreadyEnrolled);
     }
-    refund_login_attempt(pool, &throttle_key).await?;
+    refund_login_attempt(&mut *pool.acquire().await?, &throttle_key).await?;
     Ok(Authenticated { user })
 }
 
@@ -221,7 +221,7 @@ pub async fn store_tokens(
             let Some(remote) = client.find_user(&user.username).await? else {
                 return Err(DirectoryError::Refused("no directory entry".into()));
             };
-            if !is_linked(user, &remote) {
+            if !is_linked(user) {
                 return Err(DirectoryError::Refused(
                     "the directory entry is not linked to this account".into(),
                 ));

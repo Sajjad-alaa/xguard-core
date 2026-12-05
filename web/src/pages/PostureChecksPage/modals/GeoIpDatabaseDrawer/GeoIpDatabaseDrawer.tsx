@@ -62,6 +62,7 @@ export const GeoIpDatabaseDrawerContent = ({ onClose }: { onClose?: () => void }
   const [lookupResult, setLookupResult] = useState<ApiGeoIpLookup | null>(null);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [lookupError, setLookupError] = useState<string | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState(false);
 
   const { data: status, isPending } = useQuery(getGeoIpStatusQueryOptions);
 
@@ -91,6 +92,7 @@ export const GeoIpDatabaseDrawerContent = ({ onClose }: { onClose?: () => void }
     meta: { invalidate: [['device-posture', 'geoip']] },
     onSuccess: () => {
       setLookupResult(null);
+      setConfirmDelete(false);
       Snackbar.default(m.posture_checks_geoip_drawer_delete_success());
     },
     onError: (err) => {
@@ -255,19 +257,44 @@ export const GeoIpDatabaseDrawerContent = ({ onClose }: { onClose?: () => void }
                 <span className="meta-value">{displayDate(status.uploaded_at)}</span>
               </div>
             )}
-            {status.source === 'uploaded' && (
-              <div className="meta-actions">
-                <Button
-                  type="button"
-                  variant="critical"
-                  iconLeft="delete"
-                  text={m.posture_checks_geoip_drawer_delete_button()}
-                  testId="geoip-delete-button"
-                  loading={deleteMutation.isPending}
-                  onClick={() => deleteMutation.mutate()}
-                />
-              </div>
+            {status.stale && (
+              <p className="geoip-stale-warning" data-testid="geoip-stale-warning">
+                {m.posture_checks_geoip_drawer_stale_warning()}
+              </p>
             )}
+            {status.source === 'uploaded' &&
+              (confirmDelete ? (
+                <div className="meta-actions" data-testid="geoip-delete-confirmation">
+                  <p>{m.posture_checks_geoip_drawer_delete_confirm()}</p>
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    text={m.controls_cancel()}
+                    disabled={deleteMutation.isPending}
+                    onClick={() => setConfirmDelete(false)}
+                  />
+                  <Button
+                    type="button"
+                    variant="critical"
+                    iconLeft="delete"
+                    text={m.posture_checks_geoip_drawer_delete_button()}
+                    testId="geoip-delete-confirm"
+                    loading={deleteMutation.isPending}
+                    onClick={() => deleteMutation.mutate()}
+                  />
+                </div>
+              ) : (
+                <div className="meta-actions">
+                  <Button
+                    type="button"
+                    variant="critical"
+                    iconLeft="delete"
+                    text={m.posture_checks_geoip_drawer_delete_button()}
+                    testId="geoip-delete-button"
+                    onClick={() => setConfirmDelete(true)}
+                  />
+                </div>
+              ))}
           </div>
         ) : null}
       </div>

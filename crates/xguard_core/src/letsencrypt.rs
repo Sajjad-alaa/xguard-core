@@ -236,9 +236,89 @@ pub(crate) fn parse_cert_expiry(cert_pem: &str) -> Option<NaiveDateTime> {
         .ok()
 }
 
+/// Extra trust anchors from `XGUARD_ACME_EXTRA_ROOTS_PATH` (see [`init_acme_extra_roots`]).
+static ACME_EXTRA_ROOTS: std::sync::OnceLock<Vec<rustls_pki_types::CertificateDer<'static>>> =
+    std::sync::OnceLock::new();
+
+/// Loads extra roots trusted for ACME certificates (for example Let's Encrypt staging) from a
+/// PEM bundle. Call once at start.
+pub fn init_acme_extra_roots(path: Option<&str>) {
+    use rustls_pki_types::{CertificateDer, pem::PemObject};
+
+    let Some(path) = path.map(str::trim).filter(|p| !p.is_empty()) else {
+        return;
+    };
+    let roots = match CertificateDer::pem_file_iter(path) {
+        Ok(iter) => iter.filter_map(Result::ok).collect::<Vec<_>>(),
+        Err(err) => {
+            warn!("Failed to read extra ACME roots from {path}: {err}");
+            return;
+        }
+    };
+    info!("Trusting {} extra root(s) for ACME certificates", roots.len());
+    let _ = ACME_EXTRA_ROOTS.set(roots);
+}
+
+/// Extra trust anchors for tests (a test CA stands in for Let's Encrypt).
+#[cfg(test)]
+static TEST_ACME_ROOTS: std::sync::Mutex<Vec<rustls_pki_types::CertificateDer<'static>>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(crate) fn trust_test_acme_root(der: &[u8]) {
+    TEST_ACME_ROOTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(rustls_pki_types::CertificateDer::from(der.to_vec()));
+}
+
+/// Verifies `chain` (leaf first) up to the public Web PKI roots (Mozilla's set, which includes
+/// Let's Encrypt's), for `domain`, as a TLS client would: an Edge must not be able to hand Core
+/// a self-signed or privately issued certificate as the "Let's Encrypt" one.
+fn verify_acme_chain(
+    chain: &[rustls_pki_types::CertificateDer<'static>],
+    domain: &str,
+) -> Result<(), String> {
+    use std::sync::Arc;
+
+    use rustls::{RootCertStore, client::WebPkiServerVerifier, client::danger::ServerCertVerifier};
+    use rustls_pki_types::{ServerName, UnixTime};
+
+    let mut roots = RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
+    for der in ACME_EXTRA_ROOTS.get().into_iter().flatten() {
+        let _ = roots.add(der.clone());
+    }
+    #[cfg(test)]
+    for der in TEST_ACME_ROOTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+    {
+        let _ = roots.add(der.clone());
+    }
+    let verifier = WebPkiServerVerifier::builder_with_provider(
+        Arc::new(roots),
+        Arc::new(rustls::crypto::ring::default_provider()),
+    )
+    .build()
+    .map_err(|err| format!("cannot set up certificate verification: {err}"))?;
+    let (leaf, intermediates) = chain
+        .split_first()
+        .ok_or_else(|| "certificate PEM holds no certificate".to_owned())?;
+    let name = ServerName::try_from(domain.to_owned())
+        .map_err(|err| format!("ACME domain {domain:?} is not a valid name: {err}"))?;
+    verifier
+        .verify_server_cert(leaf, intermediates, &name, &[], UnixTime::now())
+        .map(|_| ())
+        .map_err(|err| format!("certificate chain is not trusted: {err}"))
+}
+
 /// Check a certificate an Edge returned from a `TriggerAcme` run before Core stores it or sends
 /// it to any Edge. The chain and key must parse, the key must belong to the leaf, the leaf must be
-/// valid now, and its subject alternative names must be exactly the requested `domain`.
+/// valid now, its subject alternative names must be exactly the requested `domain`, and the chain
+/// must verify up to the public Web PKI roots (see [`verify_acme_chain`]).
 /// Returns the certificate's expiry.
 pub(crate) fn validate_acme_certificate(
     cert_pem: &str,
@@ -260,7 +340,7 @@ pub(crate) fn validate_acme_certificate(
         .map_err(|err| format!("private key PEM does not parse: {err}"))?;
     let signing_key = rustls::crypto::ring::sign::any_supported_type(&key)
         .map_err(|err| format!("private key is not usable: {err}"))?;
-    CertifiedKey::new(chain, signing_key)
+    CertifiedKey::new(chain.clone(), signing_key)
         .keys_match()
         .map_err(|_| "private key does not match the certificate".to_owned())?;
 
@@ -307,6 +387,7 @@ pub(crate) fn validate_acme_certificate(
             "certificate names {names:?} do not match the ACME domain {expected:?}"
         ));
     }
+    verify_acme_chain(&chain, &expected)?;
 
     let expiry = chrono::DateTime::from_timestamp(validity.not_after.timestamp(), 0)
         .ok_or_else(|| "certificate expiry is out of range".to_owned())?
@@ -800,6 +881,7 @@ mod tests {
     ) {
         let pool = setup_pool(options).await;
         let ca = make_ca();
+        super::trust_test_acme_root(ca.cert_der());
         seed_settings(&pool, "localhost").await;
         seed_ca(&pool, &ca).await;
         seed_letsencrypt_cert(&pool, &ca, "localhost", 1).await;
@@ -982,7 +1064,16 @@ mod tests {
         use super::validate_acme_certificate;
 
         init_rustls_crypto_provider();
+        // Attack: an Edge returns a certificate it issued itself (a private CA) for the right
+        // name. It used to be accepted and pushed to every Edge as the Let's Encrypt one.
+        let rogue = make_ca();
+        let (rogue_cert, rogue_key) = issue_cert(&rogue, &["edge.example.com"], 90);
+        let err = validate_acme_certificate(&rogue_cert, &rogue_key, "edge.example.com")
+            .unwrap_err();
+        assert!(err.contains("not trusted"), "{err}");
+
         let ca = make_ca();
+        super::trust_test_acme_root(ca.cert_der());
         let (cert, key) = issue_cert(&ca, &["edge.example.com"], 90);
         let expiry = validate_acme_certificate(&cert, &key, "Edge.Example.com.")
             .expect("matching certificate is accepted");

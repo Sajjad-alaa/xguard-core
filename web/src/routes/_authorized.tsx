@@ -3,6 +3,7 @@ import { DisplayListModal } from '../shared/components/DisplayListModal/DisplayL
 import { AppUpdateModal } from '../shared/components/modals/AppUpdateModal/AppUpdateModal';
 import { ConfirmActionModal } from '../shared/components/modals/ConfirmActionModal/ConfirmActionModal';
 import { SelectionModal } from '../shared/components/modals/SelectionModal/SelectionModal';
+import { ReauthModal } from '../shared/components/ReauthModal/ReauthModal';
 import { AppInfoProvider } from '../shared/providers/AppInfoProvider';
 import { AppUserProvider } from '../shared/providers/AppUserProvider';
 import { getSessionInfoQueryOptions, getUserMeQueryOptions } from '../shared/query';
@@ -55,6 +56,7 @@ function RouteComponent() {
         <DisplayListModal />
         <SelectionModal />
         <ConfirmActionModal />
+        <ReauthModal />
         <AppUpdateModal />
       </AppInfoProvider>
     </AppUserProvider>

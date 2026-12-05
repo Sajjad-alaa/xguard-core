@@ -2,7 +2,9 @@
 //!
 //! Collectors usually sit on private networks, so private and loopback addresses are allowed.
 //! What is refused is the class of addresses an attacker who can edit a stream would aim at:
-//! link-local (cloud metadata at 169.254.169.254, fe80::/10), unspecified, and the same
+//! link-local (cloud metadata at 169.254.169.254, fe80::/10), the metadata services outside it
+//! (AWS `fd00:ec2::254`, Alibaba `100.100.100.200`, Azure `168.63.129.16`, Oracle
+//! `192.0.0.192`), unspecified, and the same
 //! addresses embedded in IPv6 forms (IPv4-mapped, IPv4-compatible, 6to4, NAT64).
 //!
 //! The check runs twice: on the URL when a stream is saved (also for numeric host forms such
@@ -17,8 +19,19 @@ use std::{
 
 use url::Url;
 
+/// Cloud metadata and platform services outside the link-local range: Alibaba Cloud
+/// (100.100.100.200), Azure's WireServer (168.63.129.16) and Oracle Cloud (192.0.0.192).
+const METADATA_V4: [Ipv4Addr; 3] = [
+    Ipv4Addr::new(100, 100, 100, 200),
+    Ipv4Addr::new(168, 63, 129, 16),
+    Ipv4Addr::new(192, 0, 0, 192),
+];
+
+/// AWS's IPv6 instance metadata endpoint.
+const METADATA_V6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
+
 fn blocked_v4(ip: Ipv4Addr) -> bool {
-    ip.is_link_local() || ip.is_unspecified()
+    ip.is_link_local() || ip.is_unspecified() || METADATA_V4.contains(&ip)
 }
 
 /// The IPv4 address an IPv6 address carries, for the forms that route to it.
@@ -60,6 +73,7 @@ pub fn is_blocked(ip: IpAddr) -> bool {
         IpAddr::V4(v4) => blocked_v4(v4),
         IpAddr::V6(v6) => {
             v6.is_unspecified()
+                || v6 == METADATA_V6
                 || (v6.segments()[0] & 0xffc0) == 0xfe80
                 || embedded_v4(v6).is_some_and(blocked_v4)
         }
@@ -186,6 +200,13 @@ mod tests {
             "febf::1",
             "::",
             "0.0.0.0",
+            // Metadata services outside link-local, and their IPv6 embeddings.
+            "fd00:ec2::254",
+            "100.100.100.200",
+            "168.63.129.16",
+            "192.0.0.192",
+            "::ffff:168.63.129.16",
+            "64:ff9b::6464:64c8",
         ] {
             assert!(is_blocked(ip.parse().unwrap()), "{ip}");
         }

@@ -878,3 +878,141 @@ async fn test_compile_filters_by_posture_policy_status(
     assert_eq!(p2.rules.len(), 1);
     assert_eq!(p2.rules[0].id, minimal_rule);
 }
+
+/// Attack: a device proved compliance once and then stopped reporting (or its session ended).
+/// Its old compliance row must not keep posture-gated Allow rules open.
+#[sqlx::test]
+async fn test_stale_posture_status_does_not_open_rules(
+    _: PgPoolOptions,
+    options: PgConnectOptions,
+) {
+    use crate::db::{
+        NoId,
+        models::{
+            device_posture::{DevicePosture, DevicePosturePolicyStatus, PostureAction},
+            vpn_client_session::VpnClientSession,
+        },
+    };
+
+    let pool = setup_pool(options).await;
+    let f = fixture(&pool).await;
+    let mut conn = pool.acquire().await.unwrap();
+    let strict = DevicePosture::<NoId> {
+        id: NoId,
+        name: "strict".into(),
+        description: None,
+        min_desktop_client_version: None,
+        min_mobile_client_version: None,
+        allow_prerelease_client: false,
+        forbidden_processes: Vec::new(),
+        trusted_root_sha256: Vec::new(),
+        scan_interval: 5,
+        grace_reports: 2,
+        action: PostureAction::Alert,
+        geo_allowed_countries: Vec::new(),
+        geo_blocked_countries: Vec::new(),
+        geo_allowed_regions: Vec::new(),
+        geo_blocked_regions: Vec::new(),
+        geo_allow_private_ips: false,
+    }
+    .save(&mut conn)
+    .await
+    .unwrap();
+    drop(conn);
+    let gated = create(
+        &pool,
+        FirewallRuleInput {
+            any_source: false,
+            all_users: true,
+            any_destination: false,
+            destinations: vec!["192.168.20.0/24".into()],
+            postures: vec![strict.id],
+            ..input("gated")
+        },
+    )
+    .await;
+    let mut conn = pool.acquire().await.unwrap();
+    let opens_for_bob = |policy: &super::compile::CompiledPolicy| {
+        policy
+            .rules
+            .iter()
+            .any(|r| r.id == gated && policy.sets[r.source.unwrap() as usize] == [host(3)])
+    };
+
+    // Bob is compliant now: the rule opens for him.
+    DevicePosturePolicyStatus::upsert_many(&mut conn, f.bob_laptop, &[(strict.id, true, vec![])])
+        .await
+        .unwrap();
+    let policy = compile(&mut conn, &f.location).await.unwrap().unwrap();
+    assert!(opens_for_bob(&policy));
+
+    // Seven hours later nothing refreshed it: the compiler ignores the status.
+    sqlx::query(
+        "UPDATE device_posture_policy_status SET evaluated_at = now() - interval '7 hours' \
+         WHERE device_id = $1",
+    )
+    .bind(f.bob_laptop)
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    let policy = compile(&mut conn, &f.location).await.unwrap().unwrap();
+    assert!(!opens_for_bob(&policy), "a stale status opened the rule");
+    // The periodic sweep marks it failed (and asks for a recompile).
+    assert!(
+        DevicePosturePolicyStatus::expire_stale(&mut *conn)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !DevicePosturePolicyStatus::expire_stale(&mut *conn)
+            .await
+            .unwrap()
+    );
+
+    // A fresh status of a device whose sessions all ended is expired at once.
+    DevicePosturePolicyStatus::upsert_many(&mut conn, f.bob_laptop, &[(strict.id, true, vec![])])
+        .await
+        .unwrap();
+    assert!(
+        DevicePosturePolicyStatus::expire_without_session(&mut *conn, f.bob_laptop)
+            .await
+            .unwrap()
+    );
+    let policy = compile(&mut conn, &f.location).await.unwrap().unwrap();
+    assert!(!opens_for_bob(&policy));
+
+    // While the device still has an active session, its status stays.
+    DevicePosturePolicyStatus::upsert_many(&mut conn, f.bob_laptop, &[(strict.id, true, vec![])])
+        .await
+        .unwrap();
+    VpnClientSession::new(f.location.id, f.bob, f.bob_laptop, None, true)
+        .save(&mut *conn)
+        .await
+        .unwrap();
+    assert!(
+        !DevicePosturePolicyStatus::expire_without_session(&mut *conn, f.bob_laptop)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !DevicePosturePolicyStatus::expire_stale(&mut *conn)
+            .await
+            .unwrap()
+    );
+    let policy = compile(&mut conn, &f.location).await.unwrap().unwrap();
+    assert!(opens_for_bob(&policy));
+
+    // Missing reports mark the given policies failed, even without an earlier row.
+    assert!(
+        DevicePosturePolicyStatus::mark_failed(&mut conn, f.bob_laptop, &[strict.id], "gone")
+            .await
+            .unwrap()
+    );
+    assert!(
+        !DevicePosturePolicyStatus::mark_failed(&mut conn, f.alice_laptop, &[strict.id], "gone")
+            .await
+            .unwrap()
+    );
+    let policy = compile(&mut conn, &f.location).await.unwrap().unwrap();
+    assert!(!opens_for_bob(&policy));
+}

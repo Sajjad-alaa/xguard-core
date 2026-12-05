@@ -1385,3 +1385,64 @@ async fn test_login_throttle_is_scoped_per_ip(_: PgPoolOptions, options: PgConne
         .await;
     assert_eq!(legit.status(), StatusCode::OK);
 }
+
+/// Attack: someone holding a stolen, older session cookie removes the account's MFA or plants
+/// their own factor. Each change needs a recent sign-in or re-authentication first.
+#[sqlx::test]
+async fn test_mfa_changes_need_recent_authentication(
+    _: PgPoolOptions,
+    options: PgConnectOptions,
+) {
+    let pool = setup_pool(options).await;
+    let (client, pool) = make_client_with_db(pool).await;
+    let auth = Auth::new("hpotter", "pass123");
+    let response = client.post("/api/v1/auth").json(&auth).send().await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    // Fresh sign-in: setting up a factor works.
+    let response = client.post("/api/v1/auth/totp/init").send().await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    // The session is now an hour old (the cookie was stolen later).
+    query("UPDATE session SET created = created - interval '1 hour'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    for (method, path) in [
+        ("DELETE", "/api/v1/auth/mfa"),
+        ("DELETE", "/api/v1/user/hpotter/totp"),
+        ("DELETE", "/api/v1/user/hpotter/email"),
+        ("DELETE", "/api/v1/user/hpotter/mfa"),
+        ("POST", "/api/v1/auth/totp/init"),
+        ("POST", "/api/v1/auth/webauthn/init"),
+        ("POST", "/api/v1/auth/email/init"),
+    ] {
+        let response = match method {
+            "DELETE" => client.delete(path).send().await,
+            _ => client.post(path).send().await,
+        };
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{method} {path}");
+        let body: serde_json::Value = response.json().await;
+        assert_eq!(body["code"], "reauth_required", "{method} {path}");
+    }
+
+    // A wrong password does not help; the right one opens the window again.
+    let response = client
+        .post("/api/v1/auth/reauth")
+        .json(&json!({ "password": "wrong" }))
+        .send()
+        .await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let response = client.delete("/api/v1/auth/mfa").send().await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let response = client
+        .post("/api/v1/auth/reauth")
+        .json(&json!({ "password": "pass123" }))
+        .send()
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = client.delete("/api/v1/auth/mfa").send().await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = client.post("/api/v1/auth/totp/init").send().await;
+    assert_eq!(response.status(), StatusCode::OK);
+}

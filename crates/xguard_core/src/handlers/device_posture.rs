@@ -269,6 +269,8 @@ pub async fn update_device_posture(
     responses(
         (status = 200, description = "Policy deleted."),
         (status = 404, description = "No such policy.", body = ApiErrorResponse),
+        (status = 409, description = "Firewall rules require the policy; the body lists them \
+            in `firewall_rules`."),
     ),
     security(("cookie" = []), ("api_token" = []))
 ))]
@@ -279,18 +281,53 @@ pub async fn delete_device_posture(
     Path(id): Path<Id>,
 ) -> ApiResult {
     let mut transaction = appstate.pool.begin().await?;
+    // Lock the policy first: attaching it to a firewall rule takes a key-share lock on this
+    // row, so no rule can start requiring it between the check below and the delete.
+    let exists: Option<Id> =
+        sqlx::query_scalar("SELECT id FROM device_posture WHERE id = $1 FOR UPDATE")
+            .bind(id)
+            .fetch_optional(&mut *transaction)
+            .await?;
+    if exists.is_none() {
+        return Err(WebError::ObjectNotFound(format!(
+            "Posture policy {id} not found"
+        )));
+    }
+    // Deleting a policy that gates firewall Allow rules would silently open those rules to
+    // every device. Refuse, and say which rules to change first.
+    let gated: Vec<(Id, String)> = sqlx::query_as(
+        "SELECT r.id, r.name FROM firewall_rule r \
+         JOIN firewall_rule_posture rp ON rp.rule_id = r.id \
+         WHERE rp.posture_id = $1 ORDER BY lower(r.name), r.id",
+    )
+    .bind(id)
+    .fetch_all(&mut *transaction)
+    .await?;
+    if !gated.is_empty() {
+        let names: Vec<&str> = gated.iter().map(|(_, name)| name.as_str()).collect();
+        return Ok(ApiResponse::json(
+            serde_json::json!({
+                "msg": format!(
+                    "This posture policy is required by firewall rules: {}. Remove it from \
+                     those rules first.",
+                    names.join(", ")
+                ),
+                "firewall_rules": gated
+                    .iter()
+                    .map(|(id, name)| serde_json::json!({ "id": id, "name": name }))
+                    .collect::<Vec<_>>(),
+            }),
+            StatusCode::CONFLICT,
+        ));
+    }
     let deleted = find_posture(&mut transaction, id).await?;
     let affected = DevicePosture::affected_locations(&mut *transaction, id).await?;
     let before = LocationPostures::with_postures(&mut *transaction, &affected).await?;
-    let had_firewall_rules = !deleted.firewall_rules.is_empty();
     let posture = DevicePosture::find_by_id(&mut *transaction, id)
         .await?
         .ok_or_else(|| WebError::ObjectNotFound(format!("Posture policy {id} not found")))?;
     posture.delete(&mut transaction).await?;
-    let mut commands = gateway_updates(&mut transaction, &affected, &before).await?;
-    if had_firewall_rules {
-        commands.push(GatewayCommand::FirewallRulesChanged);
-    }
+    let commands = gateway_updates(&mut transaction, &affected, &before).await?;
     transaction.commit().await?;
     appstate.send_multiple_gateway_commands(commands);
     // Removing a policy can only relax the remaining ones; nothing to re-evaluate.
@@ -678,12 +715,37 @@ pub async fn list_user_device_postures(
 const DEFAULT_GEOIP_FILENAME: &str = "geoip.mmdb";
 const MAX_GEOIP_FILENAME_LEN: usize = 128;
 
+/// Decodes `%XX` escapes (invalid escapes stay as they are; invalid UTF-8 is replaced).
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                char::from(bytes[i + 1]).to_digit(16),
+                char::from(bytes[i + 2]).to_digit(16),
+            )
+        {
+            out.push(u8::try_from(hi * 16 + lo).unwrap_or(b'_'));
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn sanitize_geoip_filename(headers: &HeaderMap) -> String {
     let raw = headers
         .get("x-geoip-filename")
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default();
-    let basename = raw.rsplit(['/', '\\']).next().unwrap_or_default().trim();
+    // The web UI percent-encodes the name (headers carry Latin-1 only); decode it first.
+    let decoded = percent_decode(raw);
+    let basename = decoded.rsplit(['/', '\\']).next().unwrap_or_default().trim();
     let cleaned: String = basename
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
@@ -735,7 +797,13 @@ pub async fn upload_geoip_database(
     body: Bytes,
 ) -> ApiResult {
     let filename = sanitize_geoip_filename(&headers);
-    let validated = validate_mmdb_upload(body.to_vec())?;
+    // Parsing and checking every record is CPU-bound: keep it off the async workers.
+    let validated = tokio::task::spawn_blocking(move || validate_mmdb_upload(body.to_vec()))
+        .await
+        .map_err(|err| {
+            error!("Geo-IP validation task failed: {err}");
+            WebError::Http(StatusCode::INTERNAL_SERVER_ERROR)
+        })??;
     let meta = GeoIpDatabaseRecord::upsert(
         &appstate.pool,
         &filename,
@@ -847,5 +915,17 @@ mod tests {
         assert_eq!(sanitize_geoip_filename(&headers), "GeoLite2-City.mmdb");
         headers.insert("x-geoip-filename", HeaderValue::from_static(".."));
         assert_eq!(sanitize_geoip_filename(&headers), "geoip.mmdb");
+        // The web UI percent-encodes names (a header can't carry "–" or Cyrillic); decoded,
+        // then the unsafe characters are dropped.
+        headers.insert(
+            "x-geoip-filename",
+            HeaderValue::from_static("GeoLite2%E2%80%93City%20%D0%B3%2F..%2Fx.mmdb"),
+        );
+        assert_eq!(sanitize_geoip_filename(&headers), "x.mmdb");
+        headers.insert(
+            "x-geoip-filename",
+            HeaderValue::from_static("GeoLite2%E2%80%93City%20%D0%B3.mmdb%"),
+        );
+        assert_eq!(sanitize_geoip_filename(&headers), "GeoLite2City.mmdb");
     }
 }

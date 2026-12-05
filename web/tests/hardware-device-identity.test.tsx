@@ -82,6 +82,22 @@ describe('hardware device identity UI', () => {
     expect(parsed.linux_hardware_key_attested).toBe(false);
   });
 
+  it('never sends the attestation requirement for Windows or macOS', () => {
+    const form = emptyForm();
+    form.name = 'Desktop';
+    form.windows = true;
+    form.windows_hardware_key = 'tpm';
+    form.windows_hardware_key_attested = true;
+    form.macos = true;
+    form.macos_hardware_key = 'secure_enclave';
+    form.macos_hardware_key_attested = true;
+    const request = formToRequest(form);
+    for (const rule of request.os_rules) {
+      expect(rule).toHaveProperty('hardware_key_min_backing');
+      expect(rule).not.toHaveProperty('hardware_key_attestation_required');
+    }
+  });
+
   it('labels a backing without verified attestation as reported, not verified', () => {
     expect(
       hardwareKeyBackingLabel({ backing: 'tpm', attestation_status: 'reported' }),

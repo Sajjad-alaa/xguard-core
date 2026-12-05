@@ -769,6 +769,33 @@ fn root_of_trust_and_app_id_are_enforced() {
         "allowed XGuard Android app",
     );
 
+    // Attack: a repackaged app keeps the package name but is signed by someone else. With the
+    // XGuard signing certificate digests pinned, its attestation is refused.
+    let genuine = KeyDescription::genuine(LEVEL_TEE, &challenge());
+    let (root, intermediate, leaf) = genuine_chain(&genuine);
+    let attestation = chain(&[&leaf, &intermediate, &root]);
+    let with_digests = |digests: &[String]| {
+        super::verify_attestation_with_signing_digests(
+            &leaf.spki(),
+            &challenge(),
+            HardwareKeyBacking::Tee,
+            Some(&attestation),
+            &[root_pin(&root).as_str()],
+            None,
+            super::DEFAULT_ANDROID_ATTESTATION_APP_IDS,
+            digests,
+        )
+    };
+    assert_refused(
+        with_digests(&["33".repeat(32)]),
+        "allowed signing certificate",
+    );
+    let pinned = with_digests(&["22".repeat(32)]).unwrap();
+    assert_eq!(pinned.status, HardwareKeyAttestationStatus::Verified);
+    assert_eq!(pinned.details.unwrap()["signing_digest_pinned"], true);
+    let unpinned = with_digests(&[]).unwrap();
+    assert_eq!(unpinned.details.unwrap()["signing_digest_pinned"], false);
+
     // TPM EK certificates continue to record Reported with verified: false until paired with
     // TPM2_Certify + configured TPM CA roots.
     let ek_root = Signer::root();
@@ -1057,6 +1084,17 @@ fn apple_app_attest_verifies_root_omitted_chain_and_rejects_forgeries() {
     assert_eq!(dev_out.details.unwrap()["environment"], "development");
 }
 
+/// Parameters of a TPM Attestation Key certificate: the TCG AK extended key usage and the
+/// digitalSignature key usage.
+fn ak_params(name: &str) -> CertificateParams {
+    let mut params = params(name, None, false);
+    params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::Other(vec![
+        2, 23, 133, 8, 3,
+    ])];
+    params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    params
+}
+
 fn build_tpm_pub_area(attrs: u32, x: &[u8], y: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(&0x0023u16.to_be_bytes()); // TPM_ALG_ECC
@@ -1093,7 +1131,22 @@ fn build_tpms_attest_certify(extra_data: &[u8], name: &[u8]) -> Vec<u8> {
 }
 
 fn build_tpm_cbor(cert_info: &[u8], sig: &[u8], pub_area: &[u8]) -> String {
+    build_tpm_cbor_with_ak(cert_info, sig, pub_area, None)
+}
+
+fn build_tpm_cbor_with_ak(
+    cert_info: &[u8],
+    sig: &[u8],
+    pub_area: &[u8],
+    ak_pub_area: Option<&[u8]>,
+) -> String {
     let mut map = std::collections::BTreeMap::new();
+    if let Some(ak) = ak_pub_area {
+        map.insert(
+            serde_cbor::Value::Text("akPubArea".into()),
+            serde_cbor::Value::Bytes(ak.to_vec()),
+        );
+    }
     map.insert(
         serde_cbor::Value::Text("ver".into()),
         serde_cbor::Value::Text("2.0".into()),
@@ -1124,7 +1177,7 @@ fn tpm2_certify_verifies_ecdsa_and_rsa_ak_chains_and_enforces_security_checks() 
     use sha2::{Digest, Sha256};
 
     let root = Signer::root();
-    let ak_ec = root.sign(params("TPM ECDSA AK", None, false));
+    let ak_ec = root.sign(ak_params("TPM ECDSA AK"));
 
     let attested_sk = p256::ecdsa::SigningKey::random(&mut rand::rngs::OsRng);
     let attested_spki = p256::pkcs8::EncodePublicKey::to_public_key_der(attested_sk.verifying_key())
@@ -1178,6 +1231,111 @@ fn tpm2_certify_verifies_ecdsa_and_rsa_ak_chains_and_enforces_security_checks() 
     assert_eq!(out.format.as_deref(), Some("tpm2_certify"));
     assert_eq!(out.details.unwrap()["verified"], true);
 
+    // Attack: any other certificate the same CA issued (a user, server or VPN certificate,
+    // without the TCG AK extended key usage) used to be accepted as the AK, so a software key
+    // signed by its holder showed as "verified". It is refused now.
+    let not_ak = root.sign(params("Ordinary enterprise certificate", None, false));
+    let not_ak_signing = p256::ecdsa::SigningKey::from(
+        p256::SecretKey::from_sec1_pem(&not_ak.key.serialize_pem())
+            .or_else(|_| {
+                p256::pkcs8::DecodePrivateKey::from_pkcs8_pem(&not_ak.key.serialize_pem())
+            })
+            .unwrap(),
+    );
+    let forged: p256::ecdsa::Signature = not_ak_signing.sign(&cert_info);
+    let forged_raw = forged.to_bytes();
+    let mut forged_sig = vec![0x00, 0x18, 0x00, 0x0B, 0x00, 32];
+    forged_sig.extend_from_slice(&forged_raw[..32]);
+    forged_sig.extend_from_slice(&[0x00, 32]);
+    forged_sig.extend_from_slice(&forged_raw[32..64]);
+    let forged_obj = build_tpm_cbor(&cert_info, &forged_sig, &pub_area);
+    assert_refused(
+        super::tpm::verify_tpm2_certify_with_store(
+            &attested_spki,
+            &nonce,
+            HardwareKeyBacking::Tpm,
+            &[BASE64.encode(not_ak.cert.der())],
+            Some(&forged_obj),
+            &store,
+        ),
+        "Attestation Key certificate",
+    );
+
+    // With the AK's TPMT_PUBLIC: it must be a restricted fixedTPM signing key matching the
+    // certificate.
+    let ak_spki = ak_ec.spki();
+    let ak_attrs = attrs | (1 << 16); // + RESTRICTED
+    let ak_pub = build_tpm_pub_area(ak_attrs, &ak_spki[27..59], &ak_spki[59..91]);
+    let with_ak = build_tpm_cbor_with_ak(&cert_info, &tpm_sig_ec, &pub_area, Some(&ak_pub));
+    let out = super::tpm::verify_tpm2_certify_with_store(
+        &attested_spki,
+        &nonce,
+        HardwareKeyBacking::Tpm,
+        &certs_b64,
+        Some(&with_ak),
+        &store,
+    )
+    .unwrap();
+    assert_eq!(out.details.unwrap()["ak_public_verified"], true);
+    let unrestricted = build_tpm_pub_area(attrs, &ak_spki[27..59], &ak_spki[59..91]);
+    assert_refused(
+        super::tpm::verify_tpm2_certify_with_store(
+            &attested_spki,
+            &nonce,
+            HardwareKeyBacking::Tpm,
+            &certs_b64,
+            Some(&build_tpm_cbor_with_ak(
+                &cert_info,
+                &tpm_sig_ec,
+                &pub_area,
+                Some(&unrestricted),
+            )),
+            &store,
+        ),
+        "restricted",
+    );
+    let other_key = build_tpm_pub_area(ak_attrs, &attested_spki[27..59], &attested_spki[59..91]);
+    assert_refused(
+        super::tpm::verify_tpm2_certify_with_store(
+            &attested_spki,
+            &nonce,
+            HardwareKeyBacking::Tpm,
+            &certs_b64,
+            Some(&build_tpm_cbor_with_ak(
+                &cert_info,
+                &tpm_sig_ec,
+                &pub_area,
+                Some(&other_key),
+            )),
+            &store,
+        ),
+        "does not match the AK certificate",
+    );
+
+    // An unverifiable attestation does not fail registration: no roots are configured in this
+    // process, so the key is recorded as reported, with the reason.
+    let attestation = HardwareKeyAttestation {
+        format: "tpm2_certify".into(),
+        certificate_chain_b64: certs_b64.clone(),
+        attestation_object_b64: Some(obj_b64.clone()),
+    };
+    let reported = super::verify_attestation(
+        &attested_spki,
+        &nonce,
+        HardwareKeyBacking::Tpm,
+        Some(&attestation),
+    )
+    .expect("an unverifiable TPM attestation is not an error");
+    assert_eq!(reported.status, HardwareKeyAttestationStatus::Reported);
+    let details = reported.details.unwrap();
+    assert_eq!(details["verified"], false);
+    assert!(
+        details["unverified_reason"]
+            .as_str()
+            .unwrap()
+            .contains("no trusted TPM")
+    );
+
     // PEM parser extracts root CA cleanly.
     let pem_certs = super::tpm::parse_pem_certs(&root.cert.pem()).unwrap();
     assert_eq!(pem_certs, vec![root.cert.der().to_vec()]);
@@ -1223,7 +1381,7 @@ fn tpm2_certify_verifies_ecdsa_and_rsa_ak_chains_and_enforces_security_checks() 
     let rsa_priv = RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048).unwrap();
     let rsa_pem = rsa_priv.to_pkcs8_pem(LineEnding::LF).unwrap();
     let rsa_kp = KeyPair::from_pem(rsa_pem.as_str()).unwrap();
-    let ak_rsa_params = params("TPM RSA AK", None, false);
+    let ak_rsa_params = ak_params("TPM RSA AK");
     let root_issuer = Issuer::new(root.params.clone(), &root.key);
     let ak_rsa_cert = ak_rsa_params.signed_by(&rsa_kp, &root_issuer).unwrap();
     let rsa_certs = vec![BASE64.encode(ak_rsa_cert.der())];

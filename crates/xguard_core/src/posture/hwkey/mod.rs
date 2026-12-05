@@ -148,7 +148,7 @@ pub fn verify_apple_app_attest_assertion(
     expected_rp_id_hash_hex: &str,
     message: &[u8],
     sig_b64: &str,
-) -> Result<(), HwKeyError> {
+) -> Result<u32, HwKeyError> {
     if sig_b64.is_empty() || sig_b64.len() > MAX_SIG_B64_LEN {
         return Err(HwKeyError::InvalidSignature("bad signature length"));
     }
@@ -200,7 +200,40 @@ pub fn verify_apple_app_attest_assertion(
     let mut signed = Vec::with_capacity(auth_data.len() + 32);
     signed.extend_from_slice(auth_data);
     signed.extend_from_slice(&client_data_hash);
-    verify_raw_der_ecdsa(spki_der, &signed, sig_der)
+    verify_raw_der_ecdsa(spki_der, &signed, sig_der)?;
+    Ok(sign_count)
+}
+
+/// Checks an App Attest assertion counter (from [`verify_device_signature_counted`]) against
+/// the one last accepted for the key and stores it: it must increase, so an assertion cannot be
+/// replayed and a cloned key shows up. `None` (not an App Attest key) always passes.
+pub async fn advance_assertion_counter(
+    pool: &sqlx::PgPool,
+    device_id: xguard_common::db::Id,
+    fingerprint: &str,
+    counter: Option<u32>,
+) -> Result<(), String> {
+    let Some(counter) = counter else {
+        return Ok(());
+    };
+    match xguard_common::db::models::device_hardware_key::DeviceHardwareKey::advance_assertion_counter(
+        pool,
+        device_id,
+        fingerprint,
+        counter,
+    )
+    .await
+    {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(
+            "App Attest assertion counter did not increase (replayed or cloned assertion)"
+                .to_owned(),
+        ),
+        Err(err) => {
+            error!("Failed to record the App Attest counter of device {device_id}: {err}");
+            Err("failed to record the App Attest assertion counter".to_owned())
+        }
+    }
 }
 
 /// Verifies a device key signature, supporting both raw ASN.1 DER ECDSA P-256 signatures and
@@ -212,6 +245,25 @@ pub fn verify_device_signature(
     message: &[u8],
     sig_b64: &str,
 ) -> Result<(), HwKeyError> {
+    verify_device_signature_counted(
+        spki_der,
+        attestation_format,
+        attestation_details,
+        message,
+        sig_b64,
+    )
+    .map(|_| ())
+}
+
+/// Like [`verify_device_signature`], returning the App Attest assertion counter (for an App
+/// Attest key), which the caller must pass to [`advance_assertion_counter`].
+pub fn verify_device_signature_counted(
+    spki_der: &[u8],
+    attestation_format: Option<&str>,
+    attestation_details: Option<&serde_json::Value>,
+    message: &[u8],
+    sig_b64: &str,
+) -> Result<Option<u32>, HwKeyError> {
     if sig_b64.is_empty() || sig_b64.len() > MAX_SIG_B64_LEN {
         return Err(HwKeyError::InvalidSignature("bad signature length"));
     }
@@ -220,7 +272,14 @@ pub fn verify_device_signature(
         .map_err(|_| HwKeyError::InvalidSignature("bad base64"))?;
     // Standard ASN.1 DER SEQUENCE signatures always start with tag 0x30.
     if sig_bytes.first() == Some(&0x30) {
-        return verify_raw_der_ecdsa(spki_der, message, &sig_bytes);
+        if attestation_format == Some("apple_app_attest") {
+            // An App Attest key only signs through assertions (which carry the counter); a
+            // plain signature would bypass the counter check.
+            return Err(HwKeyError::InvalidSignature(
+                "an App Attest key must sign with an assertion",
+            ));
+        }
+        return verify_raw_der_ecdsa(spki_der, message, &sig_bytes).map(|()| None);
     }
     if attestation_format == Some("apple_app_attest") {
         let rp_id_hash = attestation_details
@@ -229,9 +288,9 @@ pub fn verify_device_signature(
             .ok_or(HwKeyError::InvalidSignature(
                 "missing stored rp_id_hash for App Attest key",
             ))?;
-        return verify_apple_app_attest_assertion(spki_der, rp_id_hash, message, sig_b64);
+        return verify_apple_app_attest_assertion(spki_der, rp_id_hash, message, sig_b64).map(Some);
     }
-    verify_raw_der_ecdsa(spki_der, message, &sig_bytes)
+    verify_raw_der_ecdsa(spki_der, message, &sig_bytes).map(|()| None)
 }
 
 /// Domain-separated canonical registration proof message.

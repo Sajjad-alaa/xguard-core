@@ -18,8 +18,6 @@ import { DescriptionBlock } from '../../../../shared/components/DescriptionBlock
 import { EditPageControls } from '../../../../shared/components/EditPageControls/EditPageControls';
 import { useAppForm } from '../../../../shared/form';
 import { formChangeLogic } from '../../../../shared/formLogic';
-import { openModal } from '../../../../shared/hooks/modalControls/modalsSubjects';
-import { ModalName } from '../../../../shared/hooks/modalControls/modalTypes';
 import { getGeoIpStatusQueryOptions } from '../../../../shared/query';
 import { policyOsVariantToIcon } from '../../../../shared/utils/policyPostures';
 import { Badge } from '../../../../shared/xguard-ui/components/Badge/Badge';
@@ -30,13 +28,16 @@ import { ModalControls } from '../../../../shared/xguard-ui/components/ModalCont
 import { SizedBox } from '../../../../shared/xguard-ui/components/SizedBox/SizedBox';
 import { Snackbar } from '../../../../shared/xguard-ui/providers/snackbar/snackbar';
 import { ThemeSpacing } from '../../../../shared/xguard-ui/types';
+import { confirmDeletePosture } from '../../confirmDeletePosture';
 import { ALL_OS_TYPES, osName } from '../../summary';
 import { CustomChecksSection } from './CustomChecksSection';
 import {
   ageOptions,
+  attestationVerifiable,
   CHOICE_CUSTOM,
   HWKEY_OFF,
   hardwareKeyOptions,
+  hwKeyHelp,
   versionOptions,
 } from './choices';
 import { actionLabel, actionOptions, graceOptions, intervalOptions } from './continuous';
@@ -346,19 +347,12 @@ export const PostureCheckForm = ({
       </form.AppField>
       {hwKeys[os] !== HWKEY_OFF && (
         <>
-          {checkbox(
-            `${os}_hardware_key_attested`,
-            m.posture_checks_condition_hwkey_attested(),
-          )}
-          {help(
-            os === 'android'
-              ? m.posture_checks_form_help_hwkey_android()
-              : os === 'ios'
-                ? m.posture_checks_form_help_hwkey_ios()
-                : os === 'windows' || os === 'linux'
-                  ? m.posture_checks_form_help_hwkey_tpm()
-                  : m.posture_checks_form_help_hwkey_macos(),
-          )}
+          {attestationVerifiable(os) &&
+            checkbox(
+              `${os}_hardware_key_attested`,
+              m.posture_checks_condition_hwkey_attested(),
+            )}
+          {help(hwKeyHelp(os))}
         </>
       )}
     </div>
@@ -1143,25 +1137,13 @@ export const PostureCheckForm = ({
                   ? {
                       text: m.controls_delete(),
                       disabled: isSubmitting,
-                      onClick: () =>
-                        openModal(ModalName.ConfirmAction, {
-                          title: m.posture_checks_delete_confirm_title(),
-                          contentMd: m.posture_checks_delete_confirm_body({
-                            name: posture.name,
-                          }),
-                          actionPromise: () =>
-                            api.devicePosture.deleteDevicePosture(posture.id),
-                          invalidateKeys: [['device-posture'], ['network']],
-                          submitProps: {
-                            text: m.controls_delete(),
-                            variant: 'critical',
-                          },
-                          onSuccess: () => {
-                            Snackbar.default(m.posture_checks_delete_success());
-                            onDeleted?.();
-                          },
-                          onError: () => Snackbar.error(m.posture_checks_delete_failed()),
-                        }),
+                      onClick: () => {
+                        void confirmDeletePosture(
+                          posture,
+                          [['device-posture'], ['network']],
+                          onDeleted,
+                        );
+                      },
                     }
                   : undefined
               }

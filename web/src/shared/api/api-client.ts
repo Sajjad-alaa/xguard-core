@@ -1,5 +1,6 @@
 import axios from 'axios';
 import qs from 'qs';
+import { isReauthRequired, requestReauth } from '../components/ReauthModal/reauthStore';
 
 function trimStrings<T>(value: T): T {
   if (typeof value === 'string') {
@@ -59,4 +60,17 @@ client.interceptors.request.use((config) => {
     config.data = trimStrings(config.data);
   }
   return config;
+});
+
+// A change to the user's own sign-in factors may need a recent credential: ask for it, then
+// retry the request once.
+client.interceptors.response.use(undefined, async (error) => {
+  const config = error?.config;
+  if (config && !config._reauthRetried && isReauthRequired(error)) {
+    if (await requestReauth()) {
+      config._reauthRetried = true;
+      return client(config);
+    }
+  }
+  return Promise.reject(error);
 });

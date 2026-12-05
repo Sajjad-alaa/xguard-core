@@ -55,9 +55,7 @@ use tokio::{
     sync::{broadcast, mpsc},
     time::sleep,
 };
-use tower_governor::{
-    GovernorLayer, governor::GovernorConfigBuilder, key_extractor::SmartIpKeyExtractor,
-};
+use tower_governor::{GovernorLayer, governor::GovernorConfigBuilder};
 use tower_http::{
     timeout::TimeoutLayer,
     trace::{DefaultOnResponse, TraceLayer},
@@ -102,7 +100,8 @@ use crate::{
         app_info::get_app_info,
         auth::{
             authenticate, email_mfa_code, email_mfa_disable, email_mfa_enable, email_mfa_init,
-            logout, mfa_disable, mfa_enable, radius_code, recovery_code, request_email_mfa_code,
+            logout, mfa_disable, mfa_enable, radius_code, reauthenticate, recovery_code,
+            request_email_mfa_code,
             totp_code, totp_disable, totp_enable, totp_secret, webauthn_end, webauthn_finish,
             webauthn_init, webauthn_start,
         },
@@ -366,6 +365,7 @@ pub fn build_webapp_with_continuous_posture(
             .route("/auth", post(authenticate))
             .route("/auth/logout", post(logout))
             .route("/auth/mfa", put(mfa_enable).delete(mfa_disable))
+            .route("/auth/reauth", post(reauthenticate))
             .route("/auth/webauthn/init", post(webauthn_init))
             .route("/auth/webauthn/finish", post(webauthn_finish))
             .route("/auth/webauthn/start", post(webauthn_start))
@@ -798,7 +798,9 @@ pub fn build_webapp_with_continuous_posture(
         server_config.rate_limit_per_second, server_config.rate_limit_burst
     );
     let governor_config = GovernorConfigBuilder::default()
-        .key_extractor(SmartIpKeyExtractor)
+        // Forwarding headers count only from trusted proxies (`XGUARD_TRUSTED_PROXIES`), so a
+        // client cannot pick its own rate-limit bucket by sending `X-Forwarded-For`.
+        .key_extractor(handlers::TrustedClientIpKeyExtractor)
         .period(replenish_period(server_config.rate_limit_per_second))
         .burst_size(server_config.rate_limit_burst)
         .finish();

@@ -50,19 +50,25 @@ fn key(name: &str) -> String {
     name.to_lowercase()
 }
 
-/// XGuard users with their groups, and all group names.
-pub async fn load_local(pool: &PgPool) -> Result<(Vec<LocalUser>, BTreeSet<String>), sqlx::Error> {
+/// XGuard users with their groups, all group names and the names of the admin groups.
+pub async fn load_local(
+    pool: &PgPool,
+) -> Result<(Vec<LocalUser>, BTreeSet<String>, BTreeSet<String>), sqlx::Error> {
     let users = User::all(pool).await?;
     let memberships: Vec<(Id, String, bool)> = sqlx::query_as(
         r#"SELECT gu.user_id, g.name, g.is_admin FROM group_user gu JOIN "group" g ON g.id = gu.group_id"#,
     )
     .fetch_all(pool)
     .await?;
-    let groups: BTreeSet<String> = sqlx::query_scalar(r#"SELECT name FROM "group""#)
+    let all_groups: Vec<(String, bool)> = sqlx::query_as(r#"SELECT name, is_admin FROM "group""#)
         .fetch_all(pool)
-        .await?
-        .into_iter()
+        .await?;
+    let admin_groups: BTreeSet<String> = all_groups
+        .iter()
+        .filter(|(_, is_admin)| *is_admin)
+        .map(|(name, _)| name.clone())
         .collect();
+    let groups: BTreeSet<String> = all_groups.into_iter().map(|(name, _)| name).collect();
     let mut by_user: HashMap<Id, (BTreeSet<String>, bool)> = HashMap::new();
     for (user_id, group, is_admin) in memberships {
         let entry = by_user.entry(user_id).or_default();
@@ -90,7 +96,7 @@ pub async fn load_local(pool: &PgPool) -> Result<(Vec<LocalUser>, BTreeSet<Strin
             }
         })
         .collect();
-    Ok((local, groups))
+    Ok((local, groups, admin_groups))
 }
 
 /// A password nobody knows, for directory accounts XGuard creates without one. The real
@@ -135,8 +141,8 @@ async fn run_with(
     gateway_tx: &UnboundedSender<GatewayCommand>,
 ) -> Result<SyncReport, DirectoryError> {
     let snapshot = client.snapshot().await?;
-    let (local, groups) = load_local(pool).await?;
-    let plan = plan(&client.config, &local, &groups, &snapshot);
+    let (local, groups, admin_groups) = load_local(pool).await?;
+    let plan = plan(&client.config, &local, &groups, &admin_groups, &snapshot);
     if options.dry_run {
         return Ok(SyncReport {
             plan,
@@ -374,6 +380,12 @@ async fn apply_local(
             if let Some((group, user)) = step!(tx, errors, what, |conn| {
                 let user = find_user(conn, &membership.username).await?;
                 let group = find_group(conn, &membership.group).await?;
+                if group.is_admin {
+                    return Err(DirectoryError::Refused(format!(
+                        "{} is an XGuard admin group; its members are not changed by a sync",
+                        group.name
+                    )));
+                }
                 if add {
                     user.add_to_group(&mut *conn, &group).await?;
                 } else {
@@ -622,7 +634,7 @@ pub(super) async fn create_remote_user(
     Ok(created)
 }
 
-async fn record_location(pool: &PgPool, user_id: Id, dn: &str) {
+pub(super) async fn record_location(pool: &PgPool, user_id: Id, dn: &str) {
     let config = match DirectoryConfig::from_settings(&Settings::get_current_settings()) {
         Ok(config) => config,
         Err(_) => return,

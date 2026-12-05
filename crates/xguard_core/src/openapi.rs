@@ -60,6 +60,7 @@ Errors are returned as a JSON object with a `msg` field and, for some of them, a
         auth::email_mfa_code,
         auth::logout,
         auth::mfa_disable,
+        auth::reauthenticate,
         auth::mfa_enable,
         auth::recovery_code,
         auth::totp_enable,

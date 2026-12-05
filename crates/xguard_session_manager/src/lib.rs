@@ -10,6 +10,7 @@ use xguard_common::{
         Id,
         models::{
             Device, User, WireguardNetwork,
+            device_posture::DevicePosturePolicyStatus,
             vpn_client_session::{VpnClientSession, VpnClientSessionState},
         },
     },
@@ -210,6 +211,7 @@ impl SessionManager {
         // get all locations
         let locations = WireguardNetwork::all(&mut *transaction).await?;
         let locations_count = locations.len();
+        let mut firewall_changed = false;
 
         for (index, location) in locations.into_iter().enumerate() {
             debug!(
@@ -234,13 +236,14 @@ impl SessionManager {
                     "Disconnecting inactive session for user {}, device {} in location {location}",
                     session.user_id, session.device_id
                 );
-                self.disconnect_session(
-                    &mut transaction,
-                    session,
-                    &location,
-                    session_authorization_required,
-                )
-                .await?;
+                firewall_changed |= self
+                    .disconnect_session(
+                        &mut transaction,
+                        session,
+                        &location,
+                        session_authorization_required,
+                    )
+                    .await?;
             }
 
             // get all sessions which were created but have never connected
@@ -259,19 +262,26 @@ impl SessionManager {
                         "Disconnecting never connected session for user {}, device {} in location {location}",
                         session.user_id, session.device_id
                     );
-                    self.disconnect_session(
-                        &mut transaction,
-                        session,
-                        &location,
-                        session_authorization_required,
-                    )
-                    .await?;
+                    firewall_changed |= self
+                        .disconnect_session(
+                            &mut transaction,
+                            session,
+                            &location,
+                            session_authorization_required,
+                        )
+                        .await?;
                 }
             }
         }
 
         // commit DB transaction after processing all inactive sessions
         transaction.commit().await?;
+
+        // Posture statuses of devices without sessions expired: recompile the firewall, after
+        // the commit so the compiler sees the change.
+        if firewall_changed {
+            self.gateway_tx.send(GatewayCommand::FirewallRulesChanged)?;
+        }
 
         debug!("Finished processing inactive VPN sessions");
 
@@ -285,7 +295,7 @@ impl SessionManager {
         mut session: VpnClientSession<Id>,
         location: &WireguardNetwork<Id>,
         session_authorization_required: bool,
-    ) -> Result<(), SessionManagerError> {
+    ) -> Result<bool, SessionManagerError> {
         let disconnect_timestamp = Utc::now().naive_utc();
         let is_connected = session.connected_at.is_some();
         let is_mfa_session = session.is_mfa_session;
@@ -294,6 +304,12 @@ impl SessionManager {
         session.disconnected_at = Some(disconnect_timestamp);
         session.state = VpnClientSessionState::Disconnected;
         session.save(&mut *transaction).await?;
+
+        // A device with no session left keeps no posture compliance, so an old status never
+        // opens posture-gated firewall rules; it is evaluated again when the device reconnects.
+        let statuses_expired =
+            DevicePosturePolicyStatus::expire_without_session(&mut *transaction, session.device_id)
+                .await?;
 
         // fetch related objects necessary for event context
         let user = User::find_by_id(&mut *transaction, session.user_id)
@@ -323,7 +339,7 @@ impl SessionManager {
             self.session_manager_event_tx.send(event)?;
         }
 
-        Ok(())
+        Ok(statuses_expired)
     }
 
     fn send_peer_disconnect_message(

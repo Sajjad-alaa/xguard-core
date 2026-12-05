@@ -276,8 +276,9 @@ export const getFirewallLocationStatusQueryOptions = (locationId: number) =>
     queryFn: () => api.firewall.getLocationStatus(locationId),
     queryKey: ['firewall', 'status', locationId],
     select: (resp) => resp.data,
-    // Gateways report on their own schedule; keep the view fresh while it is open.
-    refetchInterval: 15_000,
+    // Each refresh compiles the location's policy on Core; gateways report on their own
+    // schedule, so once a minute is enough while the view is open.
+    refetchInterval: 60_000,
   });
 
 export const getSnatBindingsQueryOptions = queryOptions({

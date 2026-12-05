@@ -58,6 +58,21 @@ fn all<'a>(attrs: &'a HashMap<String, Vec<String>>, name: &str) -> &'a [String] 
         .map_or(&[], |(_, values)| values.as_slice())
 }
 
+/// Whether two DNs (or DN suffixes) name the same entry, ignoring case and the spaces
+/// around separators.
+#[must_use]
+pub fn same_dn(a: &str, b: &str) -> bool {
+    let mut left = a.split(',').map(str::trim);
+    let mut right = b.split(',').map(str::trim);
+    loop {
+        match (left.next(), right.next()) {
+            (None, None) => return true,
+            (Some(x), Some(y)) if x.eq_ignore_ascii_case(y) => {}
+            _ => return false,
+        }
+    }
+}
+
 /// The parent of `dn`, honouring escaped commas in the first RDN.
 #[must_use]
 pub fn parent_dn(dn: &str) -> &str {

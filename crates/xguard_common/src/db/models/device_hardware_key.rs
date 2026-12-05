@@ -277,7 +277,8 @@ impl DeviceHardwareKey {
             "UPDATE device_hardware_key SET \
              public_key_spki = $3, fingerprint = $4, backing = $5, attestation_status = $6, \
              attestation_format = $7, attestation_details = $8, \
-             registered_at = (now() AT TIME ZONE 'utc'), last_verified_at = NULL \
+             registered_at = (now() AT TIME ZONE 'utc'), last_verified_at = NULL, \
+             assertion_counter = 0 \
              WHERE device_id = $1 AND fingerprint = $2 AND revoked_at IS NULL",
         )
         .bind(device_id)
@@ -288,6 +289,28 @@ impl DeviceHardwareKey {
         .bind(attestation_status)
         .bind(attestation_format)
         .bind(attestation_details)
+        .execute(executor)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Records an Apple App Attest assertion counter for the active key `fingerprint` of
+    /// `device_id`, only if it is larger than every counter accepted before. Returns `false`
+    /// for a counter that did not increase (a replayed or cloned assertion).
+    pub async fn advance_assertion_counter<'e, E: PgExecutor<'e>>(
+        executor: E,
+        device_id: Id,
+        fingerprint: &str,
+        counter: u32,
+    ) -> sqlx::Result<bool> {
+        let result = query(
+            "UPDATE device_hardware_key SET assertion_counter = $3 \
+             WHERE device_id = $1 AND fingerprint = $2 AND revoked_at IS NULL \
+             AND assertion_counter < $3",
+        )
+        .bind(device_id)
+        .bind(fingerprint)
+        .bind(i64::from(counter))
         .execute(executor)
         .await?;
         Ok(result.rows_affected() > 0)

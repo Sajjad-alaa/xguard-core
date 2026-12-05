@@ -4,6 +4,7 @@ import type {
   ApiDevicePosture,
   ApiDevicePostureOsRule,
   CustomCheckGroup,
+  DevicePostureOsType,
   DevicePostureVersionCatalog,
   DevicePostureVersionOption,
   EditDevicePostureRequest,
@@ -12,6 +13,7 @@ import type {
 import { nameValidator } from '../../../../shared/validators';
 import {
   ageToChoice,
+  attestationVerifiable,
   CHOICE_ANY,
   CHOICE_CUSTOM,
   choiceToAge,
@@ -686,12 +688,13 @@ export const watchlistFromForm = (values: FormFields): string[] => {
  * The hardware-backed key settings of a rule. "Require verified attestation" only goes with a
  * minimum backing (the server refuses it alone).
  */
-const hwKeyRule = (choiceValue: string, attested: boolean) => {
+const hwKeyRule = (os: DevicePostureOsType, choiceValue: string, attested: boolean) => {
   const backing = choiceToHardwareKey(choiceValue);
   if (backing === null) return {};
   return {
     hardware_key_min_backing: backing,
-    ...(attested && { hardware_key_attestation_required: true }),
+    ...(attested &&
+      attestationVerifiable(os) && { hardware_key_attestation_required: true }),
   };
 };
 
@@ -716,7 +719,11 @@ export const formToRequest = (values: FormFields): EditDevicePostureRequest => {
       }),
       ad_domain_joined_required: flag(values.windows_domain),
       windows_security_update_max_age: age(values, 'windows_update_age'),
-      ...hwKeyRule(values.windows_hardware_key, values.windows_hardware_key_attested),
+      ...hwKeyRule(
+        'windows',
+        values.windows_hardware_key,
+        values.windows_hardware_key_attested,
+      ),
       ...desktopProbes(values, 'windows'),
     });
   }
@@ -731,7 +738,11 @@ export const formToRequest = (values: FormFields): EditDevicePostureRequest => {
       antivirus_required: flag(values.macos_antivirus),
       ad_domain_joined_required: flag(values.macos_domain),
       security_update_max_age: age(values, 'macos_update_age'),
-      ...hwKeyRule(values.macos_hardware_key, values.macos_hardware_key_attested),
+      ...hwKeyRule(
+        'macos',
+        values.macos_hardware_key,
+        values.macos_hardware_key_attested,
+      ),
       ...desktopProbes(values, 'macos'),
     });
   }
@@ -745,7 +756,11 @@ export const formToRequest = (values: FormFields): EditDevicePostureRequest => {
       antivirus_required: flag(values.linux_antivirus),
       ad_domain_joined_required: flag(values.linux_domain),
       security_update_max_age: age(values, 'linux_update_age'),
-      ...hwKeyRule(values.linux_hardware_key, values.linux_hardware_key_attested),
+      ...hwKeyRule(
+        'linux',
+        values.linux_hardware_key,
+        values.linux_hardware_key_attested,
+      ),
       ...desktopProbes(values, 'linux'),
     });
   }
@@ -756,7 +771,7 @@ export const formToRequest = (values: FormFields): EditDevicePostureRequest => {
       screen_lock_required: flag(values.ios_screen_lock),
       disk_encryption_required: flag(values.ios_disk_encryption),
       ...(values.ios_mdm && { mdm_enrolled_required: true }),
-      ...hwKeyRule(values.ios_hardware_key, values.ios_hardware_key_attested),
+      ...hwKeyRule('ios', values.ios_hardware_key, values.ios_hardware_key_attested),
     });
   }
   if (values.android) {
@@ -774,7 +789,11 @@ export const formToRequest = (values: FormFields): EditDevicePostureRequest => {
       ...(values.android_mdm && { mdm_enrolled_required: true }),
       ...(values.android_developer_off && { developer_mode_disabled_required: true }),
       ...(androidCustomChecks.length > 0 && { custom_check_groups: androidCustomChecks }),
-      ...hwKeyRule(values.android_hardware_key, values.android_hardware_key_attested),
+      ...hwKeyRule(
+        'android',
+        values.android_hardware_key,
+        values.android_hardware_key_attested,
+      ),
     });
   }
   return {

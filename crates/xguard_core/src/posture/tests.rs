@@ -1367,3 +1367,140 @@ fn geo_ip_evaluation_enforces_rules_fail_closed_and_without_os_rules() {
     facts.geo_ip.as_mut().unwrap().country_code = Some("DE".into());
     assert!(!evaluate(&[blocked_country_policy], Some(&facts), today()).is_pass());
 }
+
+mod stale_compliance {
+    use std::net::{IpAddr, Ipv4Addr};
+
+    use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+    use xguard_common::{
+        db::{
+            NoId,
+            models::{
+                Device, DeviceType, User, WireguardNetwork,
+                device::WireguardNetworkDevice,
+                device_posture::{DevicePosture, DevicePosturePolicyStatus, PostureAction},
+                wireguard::ServiceLocationMode,
+            },
+            setup_pool,
+        },
+        firewall::{FirewallRule, FirewallRuleAction, FirewallRuleInput},
+    };
+
+    use crate::posture::{PostureResult, check_stored_snapshot_with_geoip};
+
+    /// Attack: a device proved compliance in an earlier session, then completes MFA in a
+    /// firewall-only posture location without sending facts. The old compliance must not keep
+    /// the posture-gated rule open: it is marked failed and the firewall recompiled.
+    #[sqlx::test]
+    async fn mfa_finish_without_facts_fails_firewall_statuses(
+        _: PgPoolOptions,
+        options: PgConnectOptions,
+    ) {
+        let pool = setup_pool(options).await;
+        let location = WireguardNetwork::new(
+            "office".into(),
+            51820,
+            "vpn.xguard.local".into(),
+            None,
+            Vec::new(),
+            true,
+            true,
+            false,
+            false,
+            false,
+            ServiceLocationMode::Disabled,
+        )
+        .save(&pool)
+        .await
+        .unwrap();
+        let user = User::new("bob", None, "Test", "Bob", "bob@xguard.local", None)
+            .save(&pool)
+            .await
+            .unwrap();
+        let device = Device::new(
+            "laptop".into(),
+            "key-laptop".into(),
+            user.id,
+            DeviceType::User,
+            None,
+            true,
+        )
+        .save(&pool)
+        .await
+        .unwrap();
+        WireguardNetworkDevice::new(
+            location.id,
+            device.id,
+            vec![IpAddr::V4(Ipv4Addr::new(10, 6, 0, 3))],
+        )
+        .insert(&pool)
+        .await
+        .unwrap();
+        let mut conn = pool.acquire().await.unwrap();
+        let strict = DevicePosture::<NoId> {
+            id: NoId,
+            name: "strict".into(),
+            description: None,
+            min_desktop_client_version: None,
+            min_mobile_client_version: None,
+            allow_prerelease_client: false,
+            forbidden_processes: Vec::new(),
+            trusted_root_sha256: Vec::new(),
+            scan_interval: 5,
+            grace_reports: 2,
+            action: PostureAction::Alert,
+            geo_allowed_countries: Vec::new(),
+            geo_blocked_countries: Vec::new(),
+            geo_allowed_regions: Vec::new(),
+            geo_blocked_regions: Vec::new(),
+            geo_allow_private_ips: false,
+        }
+        .save(&mut conn)
+        .await
+        .unwrap();
+        let rule = FirewallRuleInput {
+            name: "gated".into(),
+            description: String::new(),
+            enabled: true,
+            priority: 10,
+            action: FirewallRuleAction::Allow,
+            all_locations: true,
+            locations: Vec::new(),
+            any_source: true,
+            all_users: false,
+            all_network_devices: false,
+            users: Vec::new(),
+            groups: Vec::new(),
+            devices: Vec::new(),
+            any_destination: false,
+            destinations: vec!["192.168.20.0/24".into()],
+            protocols: Vec::new(),
+            ports: Vec::new(),
+            postures: vec![strict.id],
+            expires_at: None,
+        }
+        .validate()
+        .unwrap();
+        let mut transaction = pool.begin().await.unwrap();
+        FirewallRule::create(&mut transaction, &rule).await.unwrap();
+        transaction.commit().await.unwrap();
+
+        // Compliant from an earlier session.
+        DevicePosturePolicyStatus::upsert_many(&mut conn, device.id, &[(strict.id, true, vec![])])
+            .await
+            .unwrap();
+
+        // MFA finish with no stored snapshot: the tunnel is admitted (firewall-only), but the
+        // compliance is gone and the firewall must be recompiled.
+        let check = check_stored_snapshot_with_geoip(&mut conn, location.id, device.id, None, None)
+            .await
+            .unwrap();
+        assert!(matches!(check.result, PostureResult::Pass));
+        assert!(check.firewall_changed);
+        let statuses = DevicePosturePolicyStatus::for_device_view(&mut *conn, device.id)
+            .await
+            .unwrap();
+        assert_eq!(statuses.len(), 1);
+        assert!(!statuses[0].compliant);
+    }
+}

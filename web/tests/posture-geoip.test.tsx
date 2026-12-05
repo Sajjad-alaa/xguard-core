@@ -334,6 +334,7 @@ describe('GeoIpDatabaseDrawer interactions', () => {
       size_bytes: 1_048_576,
       sha256: 'deadbeef'.repeat(8),
       uploaded_at: '2026-11-26T10:00:00Z',
+      stale: true,
     };
     const lookupRes: ApiGeoIpLookup = {
       ip: '8.8.8.8',
@@ -374,6 +375,7 @@ describe('GeoIpDatabaseDrawer interactions', () => {
     expect(within(card).getByText('GeoLite2-City.mmdb')).toBeInTheDocument();
     expect(within(card).getByText('GeoLite2-City')).toBeInTheDocument();
     expect(within(card).getByText('Uploaded via Admin UI')).toBeInTheDocument();
+    expect(screen.getByTestId('geoip-stale-warning')).toHaveTextContent(/45 days/);
 
     const fileInput = screen.getByTestId('geoip-file-input');
 
@@ -426,8 +428,13 @@ describe('GeoIpDatabaseDrawer interactions', () => {
     fireEvent.click(screen.getByTestId('geoip-lookup-submit'));
     expect(await screen.findByText('Private / Corporate LAN IP')).toBeInTheDocument();
 
-    // Delete uploaded DB.
+    // Delete uploaded DB: one click only asks (Geo-IP fails closed without a database).
     fireEvent.click(screen.getByTestId('geoip-delete-button'));
+    expect(screen.getByTestId('geoip-delete-confirmation')).toHaveTextContent(
+      /fail closed/,
+    );
+    expect(deleteSpy).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByTestId('geoip-delete-confirm'));
     await waitFor(() => {
       expect(deleteSpy).toHaveBeenCalledTimes(1);
     });

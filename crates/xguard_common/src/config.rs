@@ -222,7 +222,8 @@ pub struct XGuardConfig {
     /// The Edge adoption token: the one Edge prints at first start, or its
     /// `XGUARD_PROXY_ADOPTION_TOKEN`. Edge refuses adoption without it.
     #[arg(long, env = "XGUARD_ADOPT_EDGE_TOKEN", hide_env_values = true)]
-    pub adopt_edge_token: Option<String>,
+    #[serde(skip_serializing)]
+    pub adopt_edge_token: Option<crate::secret::SecretStringWrapper>,
 
     /// The adoption token set on the Gateway (`XGUARD_GATEWAY_ADOPTION_TOKEN`), when it has one.
     #[arg(long, env = "XGUARD_ADOPT_GATEWAY_TOKEN", hide_env_values = true)]
@@ -248,6 +249,19 @@ pub struct XGuardConfig {
     )]
     pub android_attestation_status_url: String,
 
+    /// SHA-256 digests (64 hex characters) of the signing certificates the XGuard Android app
+    /// is signed with. When set, an Android Key Attestation is only verified if the attested
+    /// app (`attestationApplicationId`) is signed with one of them, so a repackaged app with the
+    /// same package name cannot obtain a verified key. Empty: the package name alone is checked
+    /// (a warning is logged at start).
+    #[arg(
+        long,
+        env = "XGUARD_ANDROID_ATTESTATION_SIGNING_CERT_SHA256",
+        value_delimiter = ','
+    )]
+    #[serde(default)]
+    pub android_attestation_signing_cert_sha256: Vec<String>,
+
     /// Permitted Apple App Attest App IDs (`<TeamID>.<BundleID>`) verified against `rpIdHash`.
     #[arg(
         long,
@@ -261,13 +275,23 @@ pub struct XGuardConfig {
     #[arg(long, env = "XGUARD_APPLE_ATTESTATION_ALLOW_DEV", default_value_t = false)]
     pub apple_attestation_allow_dev: bool,
 
-    /// Optional PEM bundle path of trusted TPM 2.0 Attestation Key / manufacturer root CA
-    /// certificates for verifying `tpm2_certify` device key attestations.
+    /// Optional PEM bundle of extra roots trusted for certificates Edge obtains over ACME, in
+    /// addition to the public Web PKI roots (for example the Let's Encrypt staging roots when
+    /// Edge runs with `XGUARD_PROXY_ACME_STAGING`).
+    #[arg(long, env = "XGUARD_ACME_EXTRA_ROOTS_PATH")]
+    #[serde(default)]
+    pub acme_extra_roots_path: Option<String>,
+
+    /// Optional PEM bundle path of the dedicated TPM AK CA (root) certificates for verifying
+    /// `tpm2_certify` device key attestations. Use a CA that only issues Attestation Key
+    /// certificates (TCG AK extended key usage 2.23.133.8.3) after an EK-based credential
+    /// activation, not a general enterprise CA.
     #[arg(long, env = "XGUARD_TPM_ATTESTATION_ROOTS_PATH")]
     #[serde(default)]
     pub tpm_attestation_roots_path: Option<String>,
 
-    /// Optional SPKI SHA-256 hex fingerprints (64 lowercase hex) of trusted TPM 2.0 root CAs.
+    /// Optional SPKI SHA-256 hex fingerprints (64 lowercase hex) of the dedicated TPM AK CA
+    /// roots.
     #[arg(
         long,
         env = "XGUARD_TPM_ATTESTATION_ROOT_SPKI_SHA256",
@@ -480,8 +504,10 @@ impl XGuardConfig {
             rate_limit_per_second: 0,
             rate_limit_burst: 0,
             android_attestation_status_url: String::new(),
+            android_attestation_signing_cert_sha256: Vec::new(),
             apple_attestation_app_ids: vec!["82GZ7KN29J.local.xguard.mobile".to_owned()],
             apple_attestation_allow_dev: false,
+            acme_extra_roots_path: None,
             tpm_attestation_roots_path: None,
             tpm_attestation_root_spki_sha256: Vec::new(),
             trusted_proxies: Vec::new(),
@@ -578,5 +604,36 @@ mod tests {
                 .validate_adopt_flags()
                 .is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod adoption_token_tests {
+    use clap::Parser;
+
+    use super::XGuardConfig;
+
+    /// The Edge adoption token was logged in cleartext with the config (Debug at start-up)
+    /// and serialized with it.
+    #[test]
+    fn adoption_tokens_are_never_printed() {
+        let config = XGuardConfig::try_parse_from([
+            "xguard",
+            "--adopt-edge-token",
+            "edge-secret-123",
+            "--adopt-gateway-token",
+            "gateway-secret-456",
+        ])
+        .unwrap();
+        assert_eq!(
+            config.adopt_edge_token.as_ref().unwrap().expose_secret(),
+            "edge-secret-123"
+        );
+        let debug = format!("{config:?}");
+        assert!(!debug.contains("edge-secret-123"), "{debug}");
+        assert!(!debug.contains("gateway-secret-456"), "{debug}");
+        let json = serde_json::to_string(&config).unwrap();
+        assert!(!json.contains("edge-secret-123"));
+        assert!(!json.contains("gateway-secret-456"));
     }
 }

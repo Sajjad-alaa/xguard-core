@@ -194,8 +194,12 @@ describe('Enterprise UI shell & theme sync', () => {
     );
 
     expect(
-      screen.getByText('Zero-Trust Network Access, Hardware-Verified.'),
+      screen.getByText('Zero-Trust Network Access, Device-Aware.'),
     ).toBeInTheDocument();
+    // No claims the product does not back up (TLS version, FIDO2 on every tunnel).
+    expect(screen.queryByText(/TLS 1\.3/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/on every tunnel/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Hardware-Verified/)).not.toBeInTheDocument();
     expect(
       screen.getByText('XGuard Zero Trust • Enterprise Edition'),
     ).toBeInTheDocument();

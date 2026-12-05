@@ -251,11 +251,86 @@ fn decodes_pointers_and_guards_against_pointer_cycles() {
     ]);
     append_test_value(&meta_2, &mut cyclic_leaf);
 
-    let leaf_reader = MmdbReader::from_bytes(cyclic_leaf).expect("2-node tree header parses");
-    let leaf_err = leaf_reader
-        .lookup(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)))
-        .expect_err("leaf pointer cycle must fail safely");
+    // Every record the tree references is checked on load now, so a cycle reachable only from
+    // a deeper node is refused on upload too.
+    let leaf_err = MmdbReader::from_bytes(cyclic_leaf).expect_err("leaf pointer cycle fails load");
     assert!(leaf_err.0.contains("pointer chain"));
+}
+
+/// A "pointer bomb": `levels` maps of `keys` entries, every value a pointer to the next level,
+/// so a few hundred bytes describe `keys^levels` values.
+fn pointer_bomb(keys: usize, levels: usize) -> Vec<u8> {
+    fn pointer(target: usize, out: &mut Vec<u8>) {
+        out.push(0x20 | (3 << 3));
+        out.extend_from_slice(&u32::try_from(target).unwrap().to_be_bytes());
+    }
+    let mut data = Vec::new();
+    // The leaf: the string "x".
+    let mut next = data.len();
+    data.push((2 << 5) | 1);
+    data.push(b'x');
+    for _ in 0..levels {
+        let here = data.len();
+        data.push((7 << 5) | u8::try_from(keys).unwrap());
+        for key in 0..keys {
+            let key = format!("k{key}");
+            data.push((2 << 5) | u8::try_from(key.len()).unwrap());
+            data.extend_from_slice(key.as_bytes());
+            pointer(next, &mut data);
+        }
+        next = here;
+    }
+    let root = next;
+
+    let node_count = 1u32;
+    let record = (node_count + 16 + u32::try_from(root).unwrap()).to_be_bytes();
+    let mut mmdb = Vec::new();
+    mmdb.extend_from_slice(&record[1..4]);
+    mmdb.extend_from_slice(&record[1..4]);
+    mmdb.extend_from_slice(&[0u8; 16]);
+    mmdb.extend_from_slice(&data);
+    mmdb.extend_from_slice(b"\xab\xcd\xefMaxMind.com");
+    let meta = TestValue::Map(vec![
+        ("node_count".into(), TestValue::Uint32(node_count)),
+        ("record_size".into(), TestValue::Uint16(24)),
+        ("ip_version".into(), TestValue::Uint16(4)),
+        (
+            "database_type".into(),
+            TestValue::Utf8("GeoLite2-Country".into()),
+        ),
+        ("binary_format_major_version".into(), TestValue::Uint16(2)),
+        ("binary_format_minor_version".into(), TestValue::Uint16(0)),
+    ]);
+    append_test_value(&meta, &mut mmdb);
+    mmdb
+}
+
+/// Attack: an admin (or whoever holds an admin session) uploads a crafted MMDB whose record
+/// expands exponentially through pointers. It used to be accepted and then exhaust memory on
+/// lookups (and again at every start, from the stored copy). It is refused on upload, quickly.
+#[test]
+fn pointer_bomb_is_refused_on_upload() {
+    // 4^8 = 65,536 values: small enough that the old decoder accepted it.
+    let err = validate_mmdb_upload(pointer_bomb(4, 8)).expect_err("bomb refused");
+    assert!(err.0.contains("decoding budget"), "{}", err.0);
+
+    // 16^12 values: the old decoder never finished. Refused at once now.
+    let started = std::time::Instant::now();
+    let bomb = pointer_bomb(16, 12);
+    assert!(bomb.len() < 4096);
+    let err = MmdbReader::from_bytes(bomb).expect_err("bomb refused");
+    assert!(err.0.contains("decoding budget"), "{}", err.0);
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+
+    // A lookup is bounded the same way, even if a bomb got past validation.
+    let reader = MmdbReader::from_bytes_unchecked(pointer_bomb(16, 12)).unwrap();
+    let err = reader
+        .lookup(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)))
+        .expect_err("bounded lookup");
+    assert!(err.0.contains("decoding budget"), "{}", err.0);
+
+    // A harmless pointer-sharing record within the budget still loads.
+    MmdbReader::from_bytes(pointer_bomb(4, 4)).expect("small shared record loads");
 }
 
 #[test]
@@ -507,4 +582,19 @@ fn append_test_value(val: &TestValue, out: &mut Vec<u8>) {
             }
         }
     }
+}
+
+#[test]
+fn old_databases_are_reported_stale() {
+    use chrono::TimeZone;
+
+    use super::{GEOIP_STALE_AFTER_DAYS, geoip_is_stale};
+    let now = Utc.with_ymd_and_hms(2026, 12, 2, 0, 0, 0).unwrap();
+    let day = 86_400;
+    assert!(!geoip_is_stale(Some(now.timestamp() - 7 * day), now));
+    assert!(geoip_is_stale(
+        Some(now.timestamp() - (GEOIP_STALE_AFTER_DAYS + 1) * day),
+        now
+    ));
+    assert!(geoip_is_stale(None, now));
 }
