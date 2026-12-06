@@ -53,10 +53,25 @@ For details refer to the [architecture documentation](https://docs.xguard.local/
 The fastest way to evaluate XGuard is with the [one-line installer](https://docs.xguard.local/getting-started/one-line-install):
 
 ```bash
-bash <(curl -sSL https://raw.githubusercontent.com/Sajjad-alaa/xguard-deployment/main/docker-compose2.0/setup.sh)
+bash <(curl -sSL https://raw.githubusercontent.com/Sajjad-alaa/xguard-deployment/HEAD/docker-compose2.0/setup.sh)
 ```
 
+It runs Core, Edge, Gateway and PostgreSQL with docker compose (see
+[xguard-deployment](https://github.com/Sajjad-alaa/xguard-deployment) for the compose file, its
+`.env.example` and the Helm charts).
+
 ⚠️ Warning! This installation method is intended for testing, demonstrations, and evaluation purposes only. It is not recommended for production deployments. See the [deployment documentation](https://docs.xguard.local/deployment-strategies/overview) for production deployment guidance, architecture recommendations, and high-availability configurations.
+
+## Container image
+
+`ghcr.io/sajjad-alaa/xguard-core` for linux/amd64 and linux/arm64, built by
+`.github/workflows/container-image.yml` from `v*` tags (tags `X.Y.Z`, `X.Y`, `X` and `latest`;
+pre-releases only `X.Y.Z-…`). To build it yourself from a checkout with submodules:
+
+```bash
+git submodule update --init
+docker build -t xguard-core:local .
+```
 
 ## Documentation
 
